@@ -1,0 +1,51 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: .\build.bat
+        shell: cmd
+      - name: Check layouts
+        run: tests\smoke_dump.ps1 -Scenario boot_default
+        shell: pwsh
+      - name: Check content round trip
+        run: tests\smoke_roundtrip.ps1
+        shell: pwsh
+      - name: Package
+        run: .\package.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glazeline-windows-x64
+          path: build/package/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: glazeline-windows-x64
+          path: glazeline
+      - name: Publish release
+        run: |
+          Compress-Archive glazeline\* glazeline-${{ github.ref_name }}-windows-x64.zip
+          gh release create ${{ github.ref_name }} glazeline-${{ github.ref_name }}-windows-x64.zip --repo ${{ github.repository }} --title "Glazeline ${{ github.ref_name }}" --notes "See CHANGELOG.md for what is included."
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,46 @@
+{
+  "name": "Grid Asym Gaps P28",
+  "container_width": 1920,
+  "container_height": 80,
+  "brand": { "width": 0 },
+  "clock": { "width": 0 },
+  "zones": [
+    { "role": "customer_view", "id": "ag_a", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "ag_b", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "ag_c", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "ag_d", "layout_mode": "static", "align": "center" }
+  ],
+  "profile_layout": {
+    "type": "grid",
+    "rowGap": 20,
+    "columnGap": 4,
+    "columns": 2,
+    "rows": 2,
+    "children": [
+      { "zone": "ag_a" },
+      { "zone": "ag_b" },
+      { "zone": "ag_c" },
+      { "zone": "ag_d" }
+    ]
+  },
+  "typography": {
+    "family": "Geist",
+    "roles": {
+      "brand":    { "size": 26, "weight": "black", "style": "italic" },
+      "badge":    { "size": 14, "weight": "black", "style": "normal" },
+      "clock":    { "size": 26, "weight": "black", "style": "normal" },
+      "carousel": { "size": 26, "weight": "black", "style": "normal" }
+    }
+  },
+  "animation_overrides": {},
+  "brand_chrome": {
+    "padding":      { "left": 0, "right": 0 },
+    "alignment":    "center",
+    "shadow_width": 12
+  },
+  "clock_chrome": {
+    "padding":    { "left": 0, "right": 0 },
+    "alignment":  "center",
+    "fade_width": 140
+  }
+}

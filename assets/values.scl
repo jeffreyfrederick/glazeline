@@ -1,0 +1,8 @@
+<!--
+  Values for the <variable> tags in content.scl. Let a script rewrite this file
+  whenever the numbers change; the strip updates right away. Only <variable>
+  elements are allowed here.
+-->
+
+<variable token="weather.temperature">22°C</variable>
+<variable token="weather.condition">partly cloudy</variable>

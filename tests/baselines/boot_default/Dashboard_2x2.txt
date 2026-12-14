@@ -1,0 +1,13 @@
+profile: Dashboard 2x2
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=0 tree=grid containers=1 leaves=4 depth=0
+zone cell_a: x=0 y=0 w=957 h=37
+zone cell_b: x=963 y=0 w=957 h=37
+zone cell_c: x=0 y=43 w=957 h=37
+zone cell_d: x=963 y=43 w=957 h=37
+debug 0: container grid d=0 parent=-1 outer=0,0,1920,80 grid=2x2 gap=6
+debug 1: leaf d=0 parent=0 zone=cell_a outer=0,0,957,37 cell=0,0 span=1x1
+debug 2: leaf d=0 parent=0 zone=cell_b outer=963,0,957,37 cell=1,0 span=1x1
+debug 3: leaf d=0 parent=0 zone=cell_c outer=0,43,957,37 cell=0,1 span=1x1
+debug 4: leaf d=0 parent=0 zone=cell_d outer=963,43,957,37 cell=1,1 span=1x1

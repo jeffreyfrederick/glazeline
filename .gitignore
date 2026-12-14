@@ -1,0 +1,18 @@
+# Build output (build.bat writes everything here)
+/build/
+
+# Runtime state the app writes next to its data
+settings.json
+settings_bak.json
+_roundtrip_tmp.scl
+*.tmp
+*.bak
+*.log
+
+# Test run output
+/tests/_runs/
+
+# Local IDE / tool state
+/.vs/
+/.vscode/
+

@@ -1,0 +1,9 @@
+profile: Profile 1
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=0 tree=column containers=1 leaves=2 depth=0
+zone footer: x=0 y=37 w=1920 h=37
+zone main: x=0 y=0 w=1920 h=37
+debug 0: container column d=0 parent=-1 outer=0,0,1920,80
+debug 1: leaf d=0 parent=0 zone=main outer=0,0,1920,37
+debug 2: leaf d=0 parent=0 zone=footer outer=0,37,1920,37

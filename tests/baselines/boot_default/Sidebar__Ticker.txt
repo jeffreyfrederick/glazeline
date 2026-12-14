@@ -1,0 +1,9 @@
+profile: Sidebar + Ticker
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=0 tree=row containers=1 leaves=2 depth=0
+zone main: x=224 y=0 w=1696 h=80
+zone sidebar: x=0 y=0 w=220 h=80
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: leaf d=0 parent=0 zone=sidebar outer=0,0,220,80
+debug 2: leaf d=0 parent=0 zone=main outer=224,0,1696,80

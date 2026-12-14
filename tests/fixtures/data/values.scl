@@ -1,0 +1,5 @@
+<!-- Values used by the tests. -->
+
+<variable token="weather.temp_high">22</variable>
+<variable token="weather.condition">Partly Cloudy</variable>
+<variable token="brand.name">GLAZELINE</variable>

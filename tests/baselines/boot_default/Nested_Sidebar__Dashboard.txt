@@ -1,0 +1,22 @@
+profile: Nested Sidebar + Dashboard
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=1 tree=row containers=3 leaves=7 depth=1
+warning 0: layout column: fixed sizes + gaps (88.0) exceed container (80.0) — squeezed to fit (ratio=0.900)
+zone main_a: x=246 y=0 w=834 h=37
+zone main_b: x=1086 y=0 w=834 h=37
+zone main_c: x=246 y=43 w=834 h=37
+zone main_d: x=1086 y=43 w=834 h=37
+zone side_alerts: x=0 y=0 w=240 h=72
+zone side_social: x=0 y=80 w=240 h=0
+zone side_weather: x=0 y=76 w=240 h=0
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: container column d=1 parent=0 outer=0,0,240,80
+debug 2: leaf d=1 parent=1 zone=side_alerts outer=0,0,240,72
+debug 3: leaf d=1 parent=1 zone=side_weather outer=0,76,240,0
+debug 4: leaf d=1 parent=1 zone=side_social outer=0,80,240,0
+debug 5: container grid d=1 parent=0 outer=246,0,1674,80 grid=2x2 gap=6
+debug 6: leaf d=1 parent=5 zone=main_a outer=246,0,834,37 cell=0,0 span=1x1
+debug 7: leaf d=1 parent=5 zone=main_b outer=1086,0,834,37 cell=1,0 span=1x1
+debug 8: leaf d=1 parent=5 zone=main_c outer=246,43,834,37 cell=0,1 span=1x1
+debug 9: leaf d=1 parent=5 zone=main_d outer=1086,43,834,37 cell=1,1 span=1x1

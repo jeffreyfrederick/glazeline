@@ -1,0 +1,34 @@
+profile: Nested Stress
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=1 tree=row containers=3 leaves=13 depth=1
+warning 0: layout column: fixed sizes + gaps (152.0) exceed container (80.0) — squeezed to fit (ratio=0.486)
+zone ns_l_a: x=0 y=0 w=480 h=38.857
+zone ns_l_b: x=0 y=42.857 w=480 h=0
+zone ns_l_c: x=0 y=46.857 w=480 h=29.143
+zone ns_l_d: x=0 y=80 w=480 h=0
+zone ns_r_a: x=486 y=0 w=475.333 h=24
+zone ns_r_b: x=965.333 y=0 w=475.333 h=24
+zone ns_r_c: x=1444.667 y=0 w=475.333 h=24
+zone ns_r_d: x=486 y=28 w=475.333 h=24
+zone ns_r_e: x=965.333 y=28 w=475.333 h=24
+zone ns_r_f: x=1444.667 y=28 w=475.333 h=24
+zone ns_r_g: x=486 y=56 w=475.333 h=24
+zone ns_r_h: x=965.333 y=56 w=475.333 h=24
+zone ns_r_i: x=1444.667 y=56 w=475.333 h=24
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: container column d=1 parent=0 outer=0,0,480,80
+debug 2: leaf d=1 parent=1 zone=ns_l_a outer=0,0,480,38.857
+debug 3: leaf d=1 parent=1 zone=ns_l_b outer=0,42.857,480,0
+debug 4: leaf d=1 parent=1 zone=ns_l_c outer=0,46.857,480,29.143
+debug 5: leaf d=1 parent=1 zone=ns_l_d outer=0,80,480,0
+debug 6: container grid d=1 parent=0 outer=486,0,1434,80 grid=3x3 gap=4
+debug 7: leaf d=1 parent=6 zone=ns_r_a outer=486,0,475.333,24 cell=0,0 span=1x1
+debug 8: leaf d=1 parent=6 zone=ns_r_b outer=965.333,0,475.333,24 cell=1,0 span=1x1
+debug 9: leaf d=1 parent=6 zone=ns_r_c outer=1444.667,0,475.333,24 cell=2,0 span=1x1
+debug 10: leaf d=1 parent=6 zone=ns_r_d outer=486,28,475.333,24 cell=0,1 span=1x1
+debug 11: leaf d=1 parent=6 zone=ns_r_e outer=965.333,28,475.333,24 cell=1,1 span=1x1
+debug 12: leaf d=1 parent=6 zone=ns_r_f outer=1444.667,28,475.333,24 cell=2,1 span=1x1
+debug 13: leaf d=1 parent=6 zone=ns_r_g outer=486,56,475.333,24 cell=0,2 span=1x1
+debug 14: leaf d=1 parent=6 zone=ns_r_h outer=965.333,56,475.333,24 cell=1,2 span=1x1
+debug 15: leaf d=1 parent=6 zone=ns_r_i outer=1444.667,56,475.333,24 cell=2,2 span=1x1

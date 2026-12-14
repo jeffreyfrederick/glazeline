@@ -1,0 +1,45 @@
+<!--
+  Test content: every supported feature exactly once.
+
+  Profile 3 (active) only renders customer_view + customer_view_alerts.
+  All test content lives in customer_view as a single ticker slide so
+  comparison is straightforward.
+-->
+
+<zone id="customer_view">
+  <group>
+    <slide mode="ticker">
+      <text>plain</text>
+      <text color="#F0FF19" effect="breathing">gold</text>
+      <text color="linear(0,#F59E0B 0%,#EF4444 100%)">SOLO GRAD</text>
+      <text color="#FF00AA">hex-pink</text>
+      <badge type="ready" background="linear(180,#1A6B3C 0%,#88FFBA 100%)">RDY</badge>
+      <badge type="waiting" background="#7F00FF">PURPLE</badge>
+      <variable token="weather.temp_high"/>
+      <asset src="rocket.svg" width="32" height="32" margin-right="8"/>
+      <line>
+        <text color="#F0FF19">A </text>
+        <text color="#22C55E">B </text>
+        <text color="#EF4444">C</text>
+      </line>
+      <text color="#FFFFFF" effect="breathing">DEFAULT</text>
+      <text effect="breathing" speed="3" min-alpha="0.3" max-alpha="0.9">CUSTOM</text>
+      <badge type="ready" background="linear(180,#1A6B3C 0%,#88FFBA 100%)"/>
+      <line>
+        <text>STATIC </text>
+        <text color="#22C55E" effect="breathing" speed="2">PULSE EDITED</text>
+      </line>
+      <line color="linear(90,#FF0080 0%,#7C3AED 50%,#06B6D4 100%)">
+        <text>GRADIENT WIN</text>
+      </line>
+    </slide>
+  </group>
+</zone>
+
+<zone id="customer_view_alerts">
+  <group>
+    <slide mode="static">
+      <text color="#3B82F6">PARITY</text>
+    </slide>
+  </group>
+</zone>

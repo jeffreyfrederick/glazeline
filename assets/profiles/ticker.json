@@ -1,0 +1,91 @@
+{
+  "name": "Ticker",
+  "container_width": 1280,
+  "container_height": 48,
+  "brand": {
+    "width": 168
+  },
+  "clock": {
+    "width": 140
+  },
+  "zones": [
+    {
+      "role": "headlines",
+      "id": "headlines"
+    }
+  ],
+  "profile_layout": {
+    "type": "row",
+    "children": [
+      {
+        "zone": "headlines",
+        "flex": 1
+      }
+    ]
+  },
+  "typography": {
+    "family": "Geist",
+    "roles": {
+      "brand": {
+        "size": 22,
+        "weight": "black",
+        "style": "italic"
+      },
+      "badge": {
+        "size": 14,
+        "weight": "black",
+        "style": "normal"
+      },
+      "clock": {
+        "size": 20,
+        "weight": "bold",
+        "style": "normal"
+      },
+      "carousel": {
+        "size": 24,
+        "weight": "bold",
+        "style": "normal"
+      }
+    }
+  },
+  "effects": {
+    "badge_text_shadow": {
+      "offset": {
+        "x": 0,
+        "y": 1.5
+      },
+      "blur": 1,
+      "opacity": 0.95
+    },
+    "regions": {
+      "headlines": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#1B1E26 0%,#0D0F14 45%,#12151C 100%)"
+        }
+      }
+    }
+  },
+  "animation_overrides": {},
+  "brand_chrome": {
+    "image": {
+      "path": "",
+      "width": 0,
+      "alignment": "center"
+    },
+    "padding": {
+      "left": 12,
+      "right": 12
+    },
+    "alignment": "center",
+    "shadow_width": 12
+  },
+  "clock_chrome": {
+    "padding": {
+      "left": 0,
+      "right": 0
+    },
+    "alignment": "center",
+    "fade_width": 96
+  }
+}

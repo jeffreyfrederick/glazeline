@@ -1,0 +1,17 @@
+profile: Explicit Placement (P23)
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=0 tree=grid containers=1 leaves=6 depth=0
+zone ep_band: x=0 y=57.333 w=1920 h=22.667
+zone ep_corner: x=1444.5 y=0 w=475.5 h=22.667
+zone ep_fill_a: x=963 y=0 w=475.5 h=22.667
+zone ep_fill_b: x=963 y=28.667 w=475.5 h=22.667
+zone ep_fill_c: x=1444.5 y=28.667 w=475.5 h=22.667
+zone ep_main: x=0 y=0 w=957 h=51.333
+debug 0: container grid d=0 parent=-1 outer=0,0,1920,80 grid=4x3 gap=6
+debug 1: leaf d=0 parent=0 zone=ep_main outer=0,0,957,51.333 cell=0,0 span=2x2
+debug 2: leaf d=0 parent=0 zone=ep_corner outer=1444.5,0,475.5,22.667 cell=3,0 span=1x1
+debug 3: leaf d=0 parent=0 zone=ep_band outer=0,57.333,1920,22.667 cell=0,2 span=4x1
+debug 4: leaf d=0 parent=0 zone=ep_fill_a outer=963,0,475.5,22.667 cell=2,0 span=1x1
+debug 5: leaf d=0 parent=0 zone=ep_fill_b outer=963,28.667,475.5,22.667 cell=2,1 span=1x1
+debug 6: leaf d=0 parent=0 zone=ep_fill_c outer=1444.5,28.667,475.5,22.667 cell=3,1 span=1x1

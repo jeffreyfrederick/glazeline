@@ -1,0 +1,25 @@
+name: Bug report
+description: Something doesn't work as it should
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Layout or content
+      description: If it depends on a layout or content file, paste the smallest version that shows it.
+      render: text
+  - type: input
+    attributes:
+      label: Version
+      description: Release number or commit
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Windows version, display scale and number of monitors
+      placeholder: Windows 11 24H2, 150 %, two monitors

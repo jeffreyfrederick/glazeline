@@ -1,0 +1,28 @@
+# Smoke-gate baselines are byte-compared against the live glazeline.exe
+# dump output (which writes LF). Disable git's autocrlf so checkout
+# doesn't rewrite them to CRLF and break the gate on every fresh clone.
+tests/baselines/** -text
+
+# Source / build text files are LF in the index (verified uniform via
+# `git ls-files --eol`). Pin LF as the working-tree policy so newly-
+# authored files don't trigger the "LF will be replaced by CRLF"
+# warning at stage time. Byte-neutral for every tracked blob — the
+# index was already LF before this file existed; eol= affects
+# working-tree materialization only.
+#
+# *.bat is the deliberate exception: cmd.exe's batch parser can
+# misparse labels (goto/call :label) in LF-only files, so a checkout
+# that materializes build.bat as LF risks breaking the build. Pinned
+# to CRLF in the working tree; index stays LF (still byte-neutral).
+*.cpp text eol=lf
+*.h   text eol=lf
+*.ps1 text eol=lf
+*.bat text eol=crlf
+*.md  text eol=lf
+*.json text eol=lf
+*.scl text eol=lf
+*.svg text eol=lf
+*.txt text eol=lf
+*.yml text eol=lf
+src/third_party/** linguist-vendored
+assets/icons/** linguist-vendored

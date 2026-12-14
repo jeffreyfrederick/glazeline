@@ -1,0 +1,111 @@
+{
+  "name": "Stacked 10",
+  "container_width": 0,
+  "container_height": 600,
+  "brand": { "width": 0 },
+  "clock": { "width": 0 },
+  "zones": [
+    { "role": "customer_view", "id": "row_0", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "row_1", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "row_2", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "row_3", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "row_4", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "row_5", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "row_6", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "row_7", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "row_8", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "row_9", "layout_mode": "static", "align": "center" }
+  ],
+  "profile_layout": {
+    "type": "column",
+    "gap": 2,
+    "children": [
+      {
+        "zone": "row_0",
+        "flex": 1
+      },
+      {
+        "zone": "row_1",
+        "flex": 1
+      },
+      {
+        "zone": "row_2",
+        "flex": 1
+      },
+      {
+        "zone": "row_3",
+        "flex": 1
+      },
+      {
+        "zone": "row_4",
+        "flex": 1
+      },
+      {
+        "zone": "row_5",
+        "flex": 1
+      },
+      {
+        "zone": "row_6",
+        "flex": 1
+      },
+      {
+        "zone": "row_7",
+        "flex": 1
+      },
+      {
+        "zone": "row_8",
+        "flex": 1
+      },
+      {
+        "zone": "row_9",
+        "flex": 1
+      }
+    ]
+  },
+  "typography": {
+    "family": "Geist",
+    "roles": {
+      "brand":    { "size": 26, "weight": "black", "style": "italic" },
+      "badge":    { "size": 14, "weight": "black", "style": "normal" },
+      "clock":    { "size": 26, "weight": "black", "style": "normal" },
+      "carousel": { "size": 26, "weight": "black", "style": "normal" }
+    }
+  },
+  "effects": {
+    "badge_text_shadow": { "offset": { "x": 0, "y": 1.5 }, "blur": 1, "opacity": 0.95 },
+    "regions": {
+      "alerts": {
+        "background": { "enabled": true, "gradient": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)" },
+        "overlay": { "enabled": true, "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)", "opacity": 0.98 },
+        "shadow": { "enabled": true, "side": "right", "width": 14, "alpha": 0.95 }
+      },
+      "clock": {
+        "overlay": { "enabled": true, "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)", "opacity": 0.98 }
+      },
+      "footer": {
+        "background": { "enabled": true, "gradient": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)" },
+        "overlay": { "enabled": true, "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)", "opacity": 0.98 }
+      },
+      "main": {
+        "background": { "enabled": true, "gradient": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)" },
+        "overlay": { "enabled": true, "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)", "opacity": 0.98 }
+      }
+    },
+    "transitions": {
+      "brand_to_main": { "enabled": false, "width": 0, "bleed_left": 6, "bleed_right": 36, "opacity": 0.2, "gradient": "linear(90,#00000040 0%,#00000000 100%)" },
+      "main_to_clock": { "enabled": false, "width": 0, "bleed_left": 28, "bleed_right": 12, "opacity": 0.18, "gradient": "linear(90,#00000000 0%,#00000040 100%)" }
+    }
+  },
+  "animation_overrides": {},
+  "brand_chrome": {
+    "image":        { "path": "", "width": 34, "alignment": "center" },
+    "padding":      { "left": 0, "right": 0 },
+    "alignment":    "center",
+    "shadow_width": 12
+  },
+  "clock_chrome": {
+    "padding":    { "left": 0, "right": 0 },
+    "alignment":  "center",
+    "fade_width": 140
+  }
+}

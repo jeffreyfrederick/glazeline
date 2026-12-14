@@ -1,0 +1,16 @@
+profile: Padded Dashboard (P23)
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=1 tree=grid containers=1 leaves=5 depth=0
+warning 0: layout child 'p23_b' height 120.0 exceeds available 12.0 — clamped
+zone p23_a: x=24 y=24 w=618.667 h=12
+zone p23_b: x=850 y=24 w=220 h=12
+zone p23_c: x=1277.333 y=24 w=618.667 h=12
+zone p23_d: x=24 y=44 w=618.667 h=12
+zone p23_e: x=650.667 y=44 w=1245.333 h=12
+debug 0: container grid d=0 parent=-1 outer=0,0,1920,80 inner=24,24,1872,32 grid=3x2 gap=8
+debug 1: leaf d=0 parent=0 zone=p23_a outer=24,24,618.667,12 cell=0,0 span=1x1
+debug 2: leaf d=0 parent=0 zone=p23_b outer=850,24,220,12 cell=1,0 span=1x1
+debug 3: leaf d=0 parent=0 zone=p23_c outer=1277.333,24,618.667,12 cell=2,0 span=1x1
+debug 4: leaf d=0 parent=0 zone=p23_d outer=24,44,618.667,12 cell=0,1 span=1x1
+debug 5: leaf d=0 parent=0 zone=p23_e outer=650.667,44,1245.333,12 cell=1,1 span=2x1

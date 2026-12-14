@@ -1,0 +1,18 @@
+profile: Inset Card (P23)
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=4 tree=row containers=2 leaves=4 depth=1
+warning 0: layout child 'card_l' height 240.0 exceeds available 32.0 — clamped
+warning 1: layout child '<nested>' height 200.0 exceeds available 32.0 — clamped
+warning 2: layout column: fixed sizes + gaps (8.0) exceed container (0.0) — squeezed to fit (ratio=1.000)
+warning 3: layout child 'card_r' height 160.0 exceeds available 32.0 — clamped
+zone card_l: x=60 y=24 w=280 h=32
+zone card_m_bottom: x=368 y=48 w=1264 h=0
+zone card_m_top: x=840 y=40 w=320 h=0
+zone card_r: x=1660 y=24 w=200 h=32
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80 inner=60,24,1800,32
+debug 1: leaf d=0 parent=0 zone=card_l outer=60,24,280,32
+debug 2: container column d=1 parent=0 outer=352,24,1296,32 inner=368,40,1264,0
+debug 3: leaf d=1 parent=2 zone=card_m_top outer=840,40,320,0
+debug 4: leaf d=1 parent=2 zone=card_m_bottom outer=368,48,1264,0
+debug 5: leaf d=0 parent=0 zone=card_r outer=1660,24,200,32

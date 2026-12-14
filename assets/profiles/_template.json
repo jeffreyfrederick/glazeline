@@ -1,0 +1,68 @@
+{
+  "name": "_template",
+  "brand": {
+    "width": 160,
+    "margin_right": 0
+  },
+  "clock": {
+    "width": 140
+  },
+  "typography": {
+    "family": "Geist",
+    "roles": {
+      "brand": {
+        "size": 22,
+        "weight": "black",
+        "style": "italic"
+      },
+      "badge": {
+        "size": 14,
+        "weight": "black",
+        "style": "normal"
+      },
+      "clock": {
+        "size": 20,
+        "weight": "bold",
+        "style": "normal"
+      },
+      "carousel": {
+        "size": 24,
+        "weight": "bold",
+        "style": "normal"
+      }
+    }
+  },
+  "effects": {
+    "badge_text_shadow": {
+      "offset": {
+        "x": 0,
+        "y": 1.5
+      },
+      "blur": 1,
+      "opacity": 0.95
+    },
+    "regions": {}
+  },
+  "animation_overrides": {},
+  "brand_chrome": {
+    "image": {
+      "path": "",
+      "width": 0,
+      "alignment": "center"
+    },
+    "padding": {
+      "left": 12,
+      "right": 12
+    },
+    "alignment": "center",
+    "shadow_width": 12
+  },
+  "clock_chrome": {
+    "padding": {
+      "left": 0,
+      "right": 0
+    },
+    "alignment": "center",
+    "fade_width": 96
+  }
+}

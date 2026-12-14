@@ -1,0 +1,52 @@
+{
+  "brand": {
+    "background": "#CC0000",
+    "color": "#FFFFFF"
+  },
+
+  "clock": {
+    "background": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)",
+    "color": "#FFFFFF"
+  },
+
+  "column": {
+    "background": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)",
+    "color": "#FFFFFF"
+  },
+
+  "text_colors": {
+    "success": "#22C55E",
+    "warning": "#F59E0B",
+    "danger":  "#EF4444",
+    "info":    "#3B82F6",
+    "muted":   "#9CA3AF",
+    "gold":    "#F0FF19"
+  },
+
+  "badges": {
+    "delay": {
+      "background": "linear(180,#CC0000,#FFAD76)",
+      "color": "#FFFFFF"
+    },
+    "new_release": {
+      "background": "linear(180,#CC0000,#FFAD76)",
+      "color": "#FFFFFF"
+    },
+    "ready": {
+      "background": "linear(180,#1A6B3C,#88FFBA)",
+      "color": "#FFFFFF"
+    },
+    "bulletin": {
+      "background": "linear(180,#1C18FF,#6551ff)",
+      "color": "#FFFFFF"
+    },
+    "press_release": {
+      "background": "linear(180,#ff0011,#ff4848)",
+      "color": "#FFFFFF"
+    },
+    "waiting": {
+      "background": "linear(180,#1A4A8A,#9FC6FA)",
+      "color": "#FFFFFF"
+    }
+  }
+}
