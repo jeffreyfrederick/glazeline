@@ -2,7 +2,7 @@
 
 A smooth, configurable news ticker for Windows, with a built-in editor.
 
-![Glazeline running the Ticker layout](docs/images/ticker.png)
+![Glazeline running the Ticker layout](docs/images/ticker-strip.png)
 
 Glazeline puts a borderless strip on your desktop and fills it with headlines, badges, icons and
 live values. Content lives in a plain text file that updates the strip as soon as you save it. Press
@@ -70,7 +70,7 @@ which a script can rewrite at any time. See [Content](docs/content.md) for every
 
 ### Edit on the strip
 
-![The layout editor](docs/images/editor.png)
+![The layout editor](docs/images/layout-editor.png)
 
 Press **F3**. Click a zone to select it, drag it to move it, drag its handles to resize it, and use
 the panel on the right for everything else. Double-click a zone to edit what it shows. Layout changes
