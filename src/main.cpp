@@ -1940,6 +1940,14 @@ static void Render(HWND hwnd)
         g_clockFade->SetEndPoint({carouselX + carouselW, 0.0f});
     }
 
+    // A scrolling zone beside the brand panel draws its text through the gap
+    // between them (see RenderZone), so its background and overlay fill the
+    // gap too. Otherwise the text crosses a visible seam.
+    auto coverBrandGap = [&](const Zone& z, D2D1_RECT_F& r) {
+        if (z.mode == ZoneMode::Ticker && r.left > brandW && r.left <= carouselX + 0.5f)
+            r.left = brandW;
+    };
+
     auto paintZoneBg = [&](const Zone& z, const D2D1_RECT_F& natural) {
         const RegionBackground* rbp = ResolveZoneEffect(ActiveEffectsConfig().regionBackgrounds, z);
         if (!rbp || !rbp->enabled) return;
@@ -1975,6 +1983,7 @@ static void Render(HWND hwnd)
         } else {
             if (snapR) dest.right = SnappedZoneRight(natural);
             if (snapL) dest.left  = SnappedZoneLeft (natural);
+            coverBrandGap(z, dest);
         }
 
         CsBrush cb(rb.gradient, dest);
@@ -2505,6 +2514,8 @@ static void Render(HWND hwnd)
             if (z.edges.right  && !fadeR && dest.right  < artboardW - clockW) dest.right  = artboardW - clockW;
             if (z.edges.top              && dest.top    > 0.0f)              dest.top    = 0.0f;
             if (z.edges.bottom           && dest.bottom < g_windowHeight)    dest.bottom = g_windowHeight;
+        } else {
+            coverBrandGap(z, dest);
         }
 
         // Brush sampling rect: when the zone declares both horizontal edges, share the

@@ -11,7 +11,14 @@
   "zones": [
     {
       "role": "headlines",
-      "id": "headlines"
+      "id": "headlines",
+      "render": {
+        "mode": "seamless",
+        "edges": [
+          "left",
+          "right"
+        ]
+      }
     }
   ],
   "profile_layout": {
@@ -61,7 +68,19 @@
       "headlines": {
         "background": {
           "enabled": true,
-          "gradient": "linear(180,#1B1E26 0%,#0D0F14 45%,#12151C 100%)"
+          "gradient": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      },
+      "clock": {
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)",
+          "opacity": 0.98
         }
       }
     }

@@ -41,7 +41,15 @@
       "blur": 1,
       "opacity": 0.95
     },
-    "regions": {}
+    "regions": {
+      "clock": {
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      }
+    }
   },
   "animation_overrides": {},
   "brand_chrome": {

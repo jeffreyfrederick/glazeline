@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fixed a visible seam where text scrolls past the brand panel
+- Starter layouts use the original glossy black background
+
 ## 0.1.0
 
 First public release.
