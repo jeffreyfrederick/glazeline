@@ -23,12 +23,6 @@
 #include "render_d2d.h"
 
 #include "render_brushes.h"   // InvalidateGradBrushCache + MakeGradBrush for RebuildBgBrushes
-#include "../app_config.h"    // g_cfg (chrome lookup in RebuildChromeBrushes)
-
-// active-profile index for chrome lookup in RebuildChromeBrushes. Defined in main.cpp;
-// declared extern here rather than going through editor_input.h to avoid pulling editor
-// surface into the render-handle TU.
-extern int g_activeProfileIdx;
 
 // ─── ColorSpec sources owned by main.cpp ──────────────────────────────────
 // g_colBg / g_clockBg are content-domain (loaded from colors.json by
@@ -98,9 +92,7 @@ void ReleaseAssetBitmapsFor(RenderContext& ctx) {
 
 ID2D1LinearGradientBrush* g_bgBrush          = nullptr;
 ID2D1LinearGradientBrush* g_clockBgBrush     = nullptr;
-ID2D1LinearGradientBrush* g_brandShadow      = nullptr;
-ID2D1LinearGradientBrush* g_clockFade        = nullptr;
-ID2D1Layer*               g_clockFadeLayer   = nullptr;
+ID2D1Layer*               g_zoneFadeLayer    = nullptr;
 
 IDWriteTextFormat* g_fmtBrand            = nullptr;
 IDWriteTextFormat* g_fmtBadge            = nullptr;
@@ -117,9 +109,9 @@ IDWriteTextFormat* g_fmtInspectorLabel   = nullptr;  // Regular 13
 IDWriteTextFormat* g_fmtInspectorValue   = nullptr;  // Medium 13
 IDWriteTextFormat* g_fmtInspectorCaption = nullptr;  // Medium 11
 IDWriteTextFormat* g_fmtInspectorPrefix  = nullptr;  // ExtraBold 13 — in-field prefix labels
-IDWriteTextFormat* g_fmtGridSectionHeader= nullptr;  // Bold 28 "R×C" header
 IDWriteTextFormat* g_fmtHexMono          = nullptr;  // Geist Mono SemiBold 13 (N=2: picker hex field + gradient-stop list hex column)
 IDWriteTextFormat* g_fmtContentPanelBody = nullptr;
+IDWriteTextFormat* g_fmtCodeMono         = nullptr;  // Geist Mono Regular 12, wrapping (source card)
 IDWriteTypography* g_typoTnum            = nullptr;  // Tabular-figures (OpenType "tnum") — applied at layout level to numeric value draws
 
 // Per-context migration g_textBrushCache retired; lives now as
@@ -132,69 +124,26 @@ IDWriteTypography* g_typoTnum            = nullptr;  // Tabular-figures (OpenTyp
 // entries reference rects from the previous profile's zone geometry and
 // would otherwise linger unused. The cache repopulates from scratch on
 // the next render frame.
+//
+// MakeGradBrush returns nullptr for a solid spec, and startup fails without
+// g_bgBrush, so a solid color is built as a gradient of that one color.
+static ID2D1LinearGradientBrush* MakeBgBrush(const ColorSpec& cs, D2D1_RECT_F r)
+{
+    if (cs.isGradient && cs.gradStops.size() >= 2) return MakeGradBrush(cs, r);
+    ColorSpec flat;
+    flat.isGradient = true;
+    flat.gradStops  = { {0.0f, cs.solid}, {1.0f, cs.solid} };
+    return MakeGradBrush(flat, r);
+}
+
 void RebuildBgBrushes()
 {
     if (g_bgBrush)      { g_bgBrush->Release();      g_bgBrush      = nullptr; }
     if (g_clockBgBrush) { g_clockBgBrush->Release(); g_clockBgBrush = nullptr; }
     InvalidateGradBrushCache();
     if (!g_rt || g_windowHeight <= 0.0f) return;
-    g_bgBrush      = MakeGradBrush(g_colBg,   {0.0f, 0.0f, 1.0f, g_windowHeight});
-    g_clockBgBrush = MakeGradBrush(g_clockBg, {0.0f, 0.0f, 1.0f, g_windowHeight});
-}
-
-// rebuild g_brandShadow + g_clockFade against the active profile's chrome drop-shadow /
-// fade parameters (when chrome.present AND the per-region *_explicit flag is set), falling
-// back to canonical g_cfg.layout.brand.shadowWidth / g_cfg.layout.clock.fadeWidth + the
-// canonical brand-shadow alpha constant (BRAND_SHADOW_A defined in main.cpp).
-//
-// Endpoint geometry is fungible — the render path resets startPoint/endPoint every frame
-// (main.cpp brand shadow paint site), so we only need correct gradient STOPS at brush-build
-// time. The width parameter does determine the second endpoint's initial X, but that's a
-// placeholder; only the alpha stops + the relative endpoint spacing matter at build time.
-//
-// Brushes recreated rather than mutated because ID2D1LinearGradientBrush's gradient stops
-// aren't mutable on an existing brush (Direct2D contract). Same shape as RebuildBgBrushes's
-// bg/clockBg recreation.
-//
-// Wired into the same call sites as RebuildBgBrushes: InitD2D (initial build),
-// profile-switch (chrome params change), WM_SIZE (geometry might not change but consistency
-// keeps the brushes fresh).
-void RebuildChromeBrushes()
-{
-    if (g_brandShadow) { g_brandShadow->Release(); g_brandShadow = nullptr; }
-    if (g_clockFade)   { g_clockFade->Release();   g_clockFade   = nullptr; }
-    if (!g_rt) return;
-
-    // Resolve per-profile chrome shadow/fade params; defaults from g_cfg.
-    float shadowWidth = ActiveBrandChrome().shadowWidth;
-    float shadowAlpha = 0.95f;   // BRAND_SHADOW_A in main.cpp; mirrored to keep
-                                  // the constant near its sole consumer (the
-                                  // shadow paint site). Not promoted to a
-                                  // header to avoid a one-constant include.
-    float fadeWidth   = ActiveClockChrome().fadeWidth;
-    if (g_activeProfileIdx >= 0 && g_activeProfileIdx < (int)g_cfg.profiles.size()) {
-        const auto& p = g_cfg.profiles[g_activeProfileIdx];
-        if (p.chrome.present) {
-            if (p.chrome.brand.dropShadow_explicit) {
-                if (p.chrome.brand.dropShadow_width > 0.0f) shadowWidth = p.chrome.brand.dropShadow_width;
-                if (p.chrome.brand.dropShadow_alpha > 0.0f) shadowAlpha = p.chrome.brand.dropShadow_alpha;
-            }
-            if (p.chrome.clock.clockFade_explicit && p.chrome.clock.clockFade_width > 0.0f) {
-                fadeWidth = p.chrome.clock.clockFade_width;
-            }
-        }
-    }
-
-    g_brandShadow = MakeAlphaRampBrush(
-        {0.0f,        0.0f},
-        {shadowWidth, 0.0f},
-        {0.0f, 0.0f, 0.0f, shadowAlpha},
-        {0.0f, 0.0f, 0.0f, 0.0f});
-    g_clockFade = MakeAlphaRampBrush(
-        {0.0f,      0.0f},
-        {fadeWidth, 0.0f},
-        {1.0f, 1.0f, 1.0f, 1.0f},
-        {1.0f, 1.0f, 1.0f, 0.0f});
+    g_bgBrush      = MakeBgBrush(g_colBg,   {0.0f, 0.0f, 1.0f, g_windowHeight});
+    g_clockBgBrush = MakeBgBrush(g_clockBg, {0.0f, 0.0f, 1.0f, g_windowHeight});
 }
 
 // ─── TextAlign → DWRITE_TEXT_ALIGNMENT adapter ────────────────────────────

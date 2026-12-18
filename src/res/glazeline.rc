@@ -1,0 +1,36 @@
+// Glazeline program resources: the app icon, the editor's mark and the version.
+#include <winver.h>
+#include "resource.h"
+#include "../version.h"
+
+IDI_GLAZELINE       ICON "glazeline.ico"
+IDI_GLAZELINE_MARK  ICON "glazeline_mark.ico"
+
+// The exe's version (Explorer: Properties, Details), from version.h.
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     GLAZELINE_VERSION_MAJOR, GLAZELINE_VERSION_MINOR, GLAZELINE_VERSION_PATCH, 0
+PRODUCTVERSION  GLAZELINE_VERSION_MAJOR, GLAZELINE_VERSION_MINOR, GLAZELINE_VERSION_PATCH, 0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription",  "Glazeline"
+            VALUE "FileVersion",      GLAZELINE_VERSION_STRING
+            VALUE "InternalName",     "glazeline"
+            VALUE "LegalCopyright",   "Copyright (c) Jeffrey Scott Frederick"
+            VALUE "OriginalFilename", "glazeline.exe"
+            VALUE "ProductName",      "Glazeline"
+            VALUE "ProductVersion",   GLAZELINE_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

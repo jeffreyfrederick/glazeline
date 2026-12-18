@@ -51,8 +51,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     $colRectPat = 'container-rect idx=1 depth=\d+ parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $col = $null
     foreach ($line in Get-Content $tracePath) {
@@ -60,16 +58,15 @@ try {
             $col = @{ X=[int]$Matches[1]; Y=[int]$Matches[2]; W=[int]$Matches[3]; H=[int]$Matches[4] }
         }
     }
-    Click-At -Hwnd $ctx.Hwnd -X ($col.X + 30) -Y ($col.Y + 10)
-    Start-Sleep -Milliseconds 150
+    # The middle of side_alerts: clear of the brand, which sits over the strip's left edge.
+    Select-Zone -Hwnd $ctx.Hwnd -TracePath $tracePath -Zone "side_alerts" | Out-Null
 
     # Cut.
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_CUT, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 300
 
     # First paste — preferredIds restores side_alerts.
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_PASTE, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 300
+    Sync-Editor -Hwnd $ctx.Hwnd
     $v1 = Expect-Trace $tracePath "paste kind=leaf oldId='side_alerts' newId='side_alerts'" "V1"
     $results += $v1
 
@@ -78,7 +75,7 @@ try {
     # side_alerts first, finds collision in p.zones[], falls through
     # to fresh new_zone_N.
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_PASTE, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 300
+    Sync-Editor -Hwnd $ctx.Hwnd
 
     # V2: second paste's newId is fresh (NOT side_alerts).
     $secondPastePat = "paste kind=leaf oldId='side_alerts' newId='(new_zone_\d+)'"
@@ -99,7 +96,7 @@ try {
     }
 
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
 }
 finally {
     Stop-Editor -Ctx $ctx

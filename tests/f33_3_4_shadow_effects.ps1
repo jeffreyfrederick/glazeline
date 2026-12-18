@@ -8,10 +8,12 @@
 # PROFILE: Profile 1 (column layout, two leaf zones: main + footer).
 #   `main` zone has BACKGROUND + OVERLAY configured but SHADOW absent.
 #   That shape lets the SAME zone exercise both the configured-edit
-#   paths (V5-V8) AND the create-on-edit path (V10) -- V7 flips
-#   ShadowSide via dropdown, which is itself a create-on-edit because
-#   shadow has no override on main yet. The override-created trace
-#   line from V7's gesture is what V10 asserts.
+#   paths (V5-V8) AND the create-on-edit path (V10) -- turning the
+#   Shadow card's header switch on creates main's shadow, which is
+#   what V10 asserts.
+#
+# SHADOW is a card (2c step 3): a switch on its header, and Side / Width / Strength shown
+# only while the shadow is on. V12 checks they are hidden while it is off; V13 turns it on.
 #
 # V-GATE PLAN:
 #   V1-V4 plumbing -- the new field-rects emit when their containing
@@ -27,9 +29,8 @@
 #          create)
 #     V6 = commit OverlayOpacity noop=1     (Q3 effects-num no-op-as-success; the
 #          committed=1 flag is the heart of the Q3 contract)
-#     V7 = commit ShadowSide via dropdown   (dropdown branch + mutate; also create-on-edit
-#          because shadow not configured on main, but V7 asserts only the commit line --
-#          V10 asserts the side effect)
+#     V7 = commit ShadowSide by clicking its "Left edge" choice (the segmented control
+#          commits through the dropdown branch)
 #     V8 = commit OverlayEnabled toggle     (effects-toggle mutate; configured edit on
 #          overlay)
 #
@@ -41,12 +42,16 @@
 #                            V6 would emit committed=0).
 #     V9 = REFUTE commit OverlayOpacity committed=0
 #
-#   V10 create-on-edit -- V7's gesture (ShadowSide flip on a not-
-#                         configured zone) must emit the override-
-#                         created trace line. The trace only fires on
-#                         the allocate-new-entry path; if the override
-#                         pre-existed, this line would be absent.
-#     V10 = effects-override-created field=ShadowSide kind=shadow zone="main"
+#   V10 create-on-edit -- V13's gesture (switch on, on a zone with no
+#                         shadow) must emit the override-created trace
+#                         line. The trace only fires on the allocate-
+#                         new-entry path; if the override pre-existed,
+#                         this line would be absent.
+#     V10 = effects-override-created field=ShadowEnabled kind=shadow zone="main"
+#
+#   V14 = a click on the Width slider commits through the slider branch
+#   V12 = REFUTE field-rect ShadowWidth before the switch is turned on
+#   V13 = commit ShadowEnabled (effects-toggle) from the header switch
 #
 # V11 (Ctrl+Z restores not-configured state) ships as part of the interactive UI spot-check
 # rather than scripted -- Ctrl+Z via PostMessage doesn't update GetKeyState, and SendInput
@@ -84,22 +89,21 @@ try {
     #    Two ']' presses lands on `main`.
     Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → root container
     Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → main
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
 
-    # ── Expand OVERLAY + SHADOW sections. Both are defaultCollapsed=true
-    #    so their bodies (and the new editable rows) don't render until
-    #    expanded. Header-rect trace emits the header click coords; the
-    #    F33 slice added the trace specifically to make header location
-    #    scriptable (mirrors the existing field-rect emit shape).
-    $hOverlay = Get-HeaderRect -TracePath $tracePath -Key "effects.overlay"
-    if ($null -eq $hOverlay) { throw "OVERLAY header rect never emitted (selection wrong?)" }
-    Click-Field -Hwnd $ctx.Hwnd -Rect $hOverlay
-    Start-Sleep -Milliseconds 250
+    # The Overlay card has no header to open: main's overlay is on, so its body shows.
 
-    $hShadow = Get-HeaderRect -TracePath $tracePath -Key "effects.shadow"
-    if ($null -eq $hShadow) { throw "SHADOW header rect never emitted" }
-    Click-Field -Hwnd $ctx.Hwnd -Rect $hShadow
-    Start-Sleep -Milliseconds 400
+    # ── V12: main has no shadow, so the Shadow card shows only its switch.
+    $results += Refute-Trace $tracePath `
+        'field-rect field=ShadowWidth profile=\d+ zone="main"' "V12"
+
+    # ── V13: the header switch turns the shadow on (creating it: V10).
+    $rSwitch = Get-FieldRect -TracePath $tracePath -FieldId "ShadowEnabled" -Zone "main"
+    if ($null -eq $rSwitch) { throw "Shadow switch rect never emitted" }
+    Click-Field -Hwnd $ctx.Hwnd -Rect $rSwitch
+    Sync-Editor -Hwnd $ctx.Hwnd
+    $results += Expect-Trace $tracePath `
+        'commit field=ShadowEnabled.*branch=effects-toggle committed=1 mutated=1' "V13"
 
     # ── V1-V4: plumbing. After expansion, all four field types render
     #    field-rects to the trace.
@@ -112,58 +116,82 @@ try {
     $results += Expect-Trace $tracePath `
         'field-rect field=OverlayEnabled profile=\d+ zone="main"' "V4"
 
-    # ── V5: commit OverlayOpacity with a real change (0.98 → 0.50).
+    # ── V5: commit OverlayOpacity with a real change (98% → 50%; typed in percent).
     #    Profile 1's main.overlay.opacity is 0.98 (configured), so the
     #    commit hits the effects-num path WITHOUT create-on-edit
     #    (haveOverride=true at the call site).
-    $rOpacity = Get-FieldRect -TracePath $tracePath -FieldId "OverlayOpacity" -Zone "main"
+    $rOpacity = Get-SliderValueRect -TracePath $tracePath -FieldId "OverlayOpacity" -Zone "main"
     Click-Field -Hwnd $ctx.Hwnd -Rect $rOpacity
-    Start-Sleep -Milliseconds 200
+    Sync-Editor -Hwnd $ctx.Hwnd
     for ($i = 0; $i -lt 6; ++$i) { Press-Key -Hwnd $ctx.Hwnd -Vk $VK_BACK }
-    Type-Text -Hwnd $ctx.Hwnd -Text "0.50"
+    Type-Text -Hwnd $ctx.Hwnd -Text "50"
     Press-Key -Hwnd $ctx.Hwnd -Vk $VK_RETURN
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
     $results += Expect-Trace $tracePath `
         'commit field=OverlayOpacity.*branch=effects-num committed=1 mutated=1 noop=0' "V5"
 
-    # ── V6: commit OverlayOpacity with the SAME value (0.50 → 0.50).
+    # ── V6: commit OverlayOpacity with the SAME value (50% → 50%).
     #    After V5, stored value is 0.50. Re-click + Enter without typing.
-    #    Buffer pre-seeds with "0.50" (formatted current). Pre-bufferDirty
+    #    Buffer pre-seeds with "50" (formatted current). Pre-bufferDirty
     #    this returned committed=1 noop=1 via the effects-num branch's
     #    value-comparison short-circuit; post-bufferDirty (focus-no-draft
     #    gate slice) the !bufferDirty primary gate fires FIRST and short-
     #    circuits to the universal `no-edit` branch before effects-num
     #    ever dispatches. Same contract (committed=1 mutated=0 noop=1,
     #    focus retained), stronger gate.
-    $rOpacity = Get-FieldRect -TracePath $tracePath -FieldId "OverlayOpacity" -Zone "main"
+    $rOpacity = Get-SliderValueRect -TracePath $tracePath -FieldId "OverlayOpacity" -Zone "main"
     Click-Field -Hwnd $ctx.Hwnd -Rect $rOpacity
-    Start-Sleep -Milliseconds 200
+    Sync-Editor -Hwnd $ctx.Hwnd
     Press-Key -Hwnd $ctx.Hwnd -Vk $VK_RETURN
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
     $results += Expect-Trace $tracePath `
         'commit field=OverlayOpacity.*branch=no-edit committed=1 mutated=0 noop=1' "V6"
 
-    # ── V7: flip ShadowSide via dropdown. On `main`, shadow is NOT
-    #    configured, so this gesture is ALSO a create-on-edit. V7's
-    #    assertion targets the dropdown commit line; V10 separately
-    #    asserts the create-on-edit side effect.
-    $rSide = Get-FieldRect -TracePath $tracePath -FieldId "ShadowSide" -Zone "main"
-    Click-Field -Hwnd $ctx.Hwnd -Rect $rSide
-    Start-Sleep -Milliseconds 300
-    # Popup is up with "right" focused (current value). Down + Enter
-    # picks "left" (cmd=2) per InspectorOpenDropdownPopup item order.
-    Press-Key -Hwnd $ctx.Hwnd -Vk $VK_DOWN
-    Start-Sleep -Milliseconds 100
-    Press-Key -Hwnd $ctx.Hwnd -Vk $VK_RETURN
-    Start-Sleep -Milliseconds 400
+    # ── V7: Cast from "Left edge" (the new shadow starts on Right).
+    $rLeft = Get-SegmentRect -TracePath $tracePath -FieldId "ShadowSide" -Choice "Left edge" -Zone "main"
+    if ($null -eq $rLeft) { throw "Shadow Cast from 'Left edge' segment never emitted" }
+    Click-Field -Hwnd $ctx.Hwnd -Rect $rLeft
+    Sync-Editor -Hwnd $ctx.Hwnd
     $results += Expect-Trace $tracePath `
         'commit field=ShadowSide.*branch=dropdown committed=1 mutated=1' "V7"
+
+    # ── V14: a click on the Width slider's middle sets the width there (14 px -> about
+    #    half the slider's range), one slider commit.
+    $rWidth = Get-FieldRect -TracePath $tracePath -FieldId "ShadowWidth" -Zone "main"
+    Click-Field -Hwnd $ctx.Hwnd -Rect $rWidth
+    Sync-Editor -Hwnd $ctx.Hwnd
+    $results += Expect-Trace $tracePath `
+        'commit field=ShadowWidth.*branch=slider committed=1 mutated=1' "V14"
+
+    # ── V15: Strength typed in percent: click the "95%" above the slider, type 80.
+    $rStr = Get-SliderValueRect -TracePath $tracePath -FieldId "ShadowAlpha" -Zone "main"
+    if ($null -eq $rStr) { throw "Strength value rect never emitted" }
+    Click-Field -Hwnd $ctx.Hwnd -Rect $rStr
+    Sync-Editor -Hwnd $ctx.Hwnd
+    for ($i = 0; $i -lt 6; ++$i) { Press-Key -Hwnd $ctx.Hwnd -Vk $VK_BACK }
+    Type-Text -Hwnd $ctx.Hwnd -Text "80"
+    Press-Key -Hwnd $ctx.Hwnd -Vk $VK_RETURN
+    Sync-Editor -Hwnd $ctx.Hwnd
+    $results += Expect-Trace $tracePath `
+        'commit field=ShadowAlpha buffer="80".*branch=effects-num committed=1 mutated=1' "V15"
+
+    # ── V16: Width typing is limited like the slider: 500 becomes 64.
+    $rW = Get-SliderValueRect -TracePath $tracePath -FieldId "ShadowWidth" -Zone "main"
+    Click-Field -Hwnd $ctx.Hwnd -Rect $rW
+    Sync-Editor -Hwnd $ctx.Hwnd
+    for ($i = 0; $i -lt 6; ++$i) { Press-Key -Hwnd $ctx.Hwnd -Vk $VK_BACK }
+    Type-Text -Hwnd $ctx.Hwnd -Text "500"
+    Press-Key -Hwnd $ctx.Hwnd -Vk $VK_RETURN
+    Sync-Editor -Hwnd $ctx.Hwnd
+    $results += Expect-Trace $tracePath `
+        'commit field=ShadowWidth buffer="64".*branch=effects-num committed=1 mutated=1' "V16"
+    Press-Key -Hwnd $ctx.Hwnd -Vk 0x1B   # Esc: leave the field
 
     # ── V8: toggle OverlayEnabled. Pre-state: enabled=true (configured).
     #    Click flips to enabled=false. effects-toggle branch + mutated=1.
     $rEnabled = Get-FieldRect -TracePath $tracePath -FieldId "OverlayEnabled" -Zone "main"
     Click-Field -Hwnd $ctx.Hwnd -Rect $rEnabled
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
     $results += Expect-Trace $tracePath `
         'commit field=OverlayEnabled.*branch=effects-toggle committed=1 mutated=1' "V8"
 
@@ -184,7 +212,7 @@ try {
     #    the create-on-edit path got accidentally bypassed in some
     #    future refactor), this line would be absent.
     $results += Expect-Trace $tracePath `
-        'effects-override-created field=ShadowSide profile=\d+ zone="main" kind=shadow' "V10"
+        'effects-override-created field=ShadowEnabled profile=\d+ zone="main" kind=shadow' "V10"
 }
 finally {
     Stop-Editor -Ctx $ctx

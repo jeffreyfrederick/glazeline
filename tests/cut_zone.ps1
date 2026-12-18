@@ -56,8 +56,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     # Click side_alerts to select it (column's top leaf, canvas y 0-72).
     $colRectPat = 'container-rect idx=1 depth=\d+ parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $col = $null
@@ -70,11 +68,11 @@ try {
         Write-Host "  SETUP FAIL  no container-rect for column"
         $results += $false
     } else {
-        Click-At -Hwnd $ctx.Hwnd -X ($col.X + 30) -Y ($col.Y + 10)
-        Start-Sleep -Milliseconds 150
+        # The middle of side_alerts: clear of the brand, which sits over the strip's left edge.
+        Select-Zone -Hwnd $ctx.Hwnd -TracePath $tracePath -Zone "side_alerts" | Out-Null
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_CUT, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $v1 = Expect-Trace $tracePath "cut kind=leaf id='side_alerts' wasPopulated=0" "V1"
         $results += $v1
@@ -86,7 +84,7 @@ try {
         $results += $v3
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {

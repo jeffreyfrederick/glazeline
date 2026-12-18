@@ -2,24 +2,27 @@ profile: Stacked 10
 window: 1920 80
 mode: layout
 report: valid errors=0 warnings=0 tree=column containers=1 leaves=10 depth=0
-zone row_0: x=0 y=0 w=1920 h=6.2
-zone row_1: x=0 y=8.2 w=1920 h=6.2
-zone row_2: x=0 y=16.4 w=1920 h=6.2
-zone row_3: x=0 y=24.6 w=1920 h=6.2
-zone row_4: x=0 y=32.8 w=1920 h=6.2
-zone row_5: x=0 y=41 w=1920 h=6.2
-zone row_6: x=0 y=49.2 w=1920 h=6.2
-zone row_7: x=0 y=57.4 w=1920 h=6.2
-zone row_8: x=0 y=65.6 w=1920 h=6.2
-zone row_9: x=0 y=73.8 w=1920 h=6.2
-debug 0: container column d=0 parent=-1 outer=0,0,1920,80
-debug 1: leaf d=0 parent=0 zone=row_0 outer=0,0,1920,6.2
-debug 2: leaf d=0 parent=0 zone=row_1 outer=0,8.2,1920,6.2
-debug 3: leaf d=0 parent=0 zone=row_2 outer=0,16.4,1920,6.2
-debug 4: leaf d=0 parent=0 zone=row_3 outer=0,24.6,1920,6.2
-debug 5: leaf d=0 parent=0 zone=row_4 outer=0,32.8,1920,6.2
-debug 6: leaf d=0 parent=0 zone=row_5 outer=0,41,1920,6.2
-debug 7: leaf d=0 parent=0 zone=row_6 outer=0,49.2,1920,6.2
-debug 8: leaf d=0 parent=0 zone=row_7 outer=0,57.4,1920,6.2
-debug 9: leaf d=0 parent=0 zone=row_8 outer=0,65.6,1920,6.2
-debug 10: leaf d=0 parent=0 zone=row_9 outer=0,73.8,1920,6.2
+zone row_0: x=60 y=0 w=1720 h=6
+zone row_1: x=60 y=8 w=1720 h=6
+zone row_2: x=60 y=16 w=1720 h=7
+zone row_3: x=60 y=25 w=1720 h=6
+zone row_4: x=60 y=33 w=1720 h=6
+zone row_5: x=60 y=41 w=1720 h=6
+zone row_6: x=60 y=49 w=1720 h=6
+zone row_7: x=60 y=57 w=1720 h=7
+zone row_8: x=60 y=66 w=1720 h=6
+zone row_9: x=60 y=74 w=1720 h=6
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: leaf d=0 parent=0 widget=brand outer=0,0,60,80
+debug 2: container column d=1 parent=0 outer=60,0,1720,80
+debug 3: leaf d=1 parent=2 zone=row_0 outer=60,0,1720,6
+debug 4: leaf d=1 parent=2 zone=row_1 outer=60,8,1720,6
+debug 5: leaf d=1 parent=2 zone=row_2 outer=60,16,1720,7
+debug 6: leaf d=1 parent=2 zone=row_3 outer=60,25,1720,6
+debug 7: leaf d=1 parent=2 zone=row_4 outer=60,33,1720,6
+debug 8: leaf d=1 parent=2 zone=row_5 outer=60,41,1720,6
+debug 9: leaf d=1 parent=2 zone=row_6 outer=60,49,1720,6
+debug 10: leaf d=1 parent=2 zone=row_7 outer=60,57,1720,7
+debug 11: leaf d=1 parent=2 zone=row_8 outer=60,66,1720,6
+debug 12: leaf d=1 parent=2 zone=row_9 outer=60,74,1720,6
+debug 13: leaf d=0 parent=0 widget=clock outer=1780,0,140,80

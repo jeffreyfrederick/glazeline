@@ -59,8 +59,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     $colRectPat = 'container-rect idx=1 depth=\d+ parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $col = $null
     foreach ($line in Get-Content $tracePath) {
@@ -68,25 +66,25 @@ try {
             $col = @{ X=[int]$Matches[1]; Y=[int]$Matches[2]; W=[int]$Matches[3]; H=[int]$Matches[4] }
         }
     }
-    Click-At -Hwnd $ctx.Hwnd -X ($col.X + 30) -Y ($col.Y + 10)
-    Start-Sleep -Milliseconds 150
+    # The middle of side_alerts: clear of the brand, which sits over the strip's left edge.
+    Select-Zone -Hwnd $ctx.Hwnd -TracePath $tracePath -Zone "side_alerts" | Out-Null
 
     # Cut.
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_CUT, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 300
+    Sync-Editor -Hwnd $ctx.Hwnd
     $v1 = Expect-Trace $tracePath "cut kind=leaf id='side_alerts' wasPopulated=0" "V1"
     $results += $v1
 
     # Paste — preferredIds=oldIds (cut-source), original id is free
     # (just deleted), so paste restores side_alerts exactly.
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_PASTE, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 300
+    Sync-Editor -Hwnd $ctx.Hwnd
 
     $v2 = Expect-Trace $tracePath "paste kind=leaf oldId='side_alerts' newId='side_alerts'" "V2"
     $results += $v2
 
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
 }
 finally {
     Stop-Editor -Ctx $ctx

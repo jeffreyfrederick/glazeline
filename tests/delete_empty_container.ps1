@@ -48,8 +48,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     # Select root via root tab. The root's tab idx=0 per the existing
     # nested_container_tab_select baseline.
     $tabPat = 'tab-rect idx=0 depth=0 isContainer=1 parentIdx=-1 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
@@ -64,24 +62,24 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         # Add empty container into root.
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_ADD_C, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $v1 = Expect-Trace $tracePath "add-container parent=[0-9A-Fa-f]+ newChild=[0-9A-Fa-f]+ selectIdx=(-?\d+)" "V1"
         $results += $v1
 
         # The add handler auto-selects the new container. Delete it.
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_DELETE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $v2 = Expect-Trace $tracePath "delete kind=container id='' wasPopulated=0 parentSelectIdx=\d+" "V2"
         $results += $v2
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {

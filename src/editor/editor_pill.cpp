@@ -27,6 +27,7 @@
 #include <algorithm>                     // std::min for SolidLerp alpha clamp
 
 #include "editor_theme.h"               // EditorTheme — gradient tokens read here
+#include "editor_surface.h"             // Editor_DrawGlass — Glass variant
 #include "../render/render_d2d.h"        // g_rt + g_dynBrush
 #include "../render/render_brushes.h"    // MakeAlphaRampBrush for the gradient fill
 
@@ -41,6 +42,14 @@ namespace {
 constexpr float kPillSolidLerpHoverMix       = 0.55f;
 constexpr float kPillSolidLerpPressDarkenK   = 0.30f;
 constexpr float kPillSolidLerpPressAlphaBoost = 0.10f;
+
+// ─── Glass policy constants ───────────────────────────────────
+// Disabled glass pills and labels dim by the same factors the Gradient variant and the
+// toolbar labels already use, so a disabled control reads the same in both styles.
+constexpr float kPillGlassDisabledAlpha      = 0.45f;
+constexpr float kPillGlassDisabledLabelAlpha = 0.55f;
+// A pressed pill sinks: its drop shadow flattens toward this fraction of full strength.
+constexpr float kPillGlassPressShadowFlatten = 0.60f;
 }
 
 
@@ -116,12 +125,118 @@ static void DrawSolidLerp(const PillBackgroundSpec& spec,
     g_rt->FillRoundedRectangle(rr, g_dynBrush);
 }
 
+// ─── Glass variant ────────────────────────────────────────────
+
+static D2D1_COLOR_F LerpColor(D2D1_COLOR_F a, const D2D1_COLOR_F& b, float t) {
+    a.r += (b.r - a.r) * t;  a.g += (b.g - a.g) * t;
+    a.b += (b.b - a.b) * t;  a.a += (b.a - a.a) * t;
+    return a;
+}
+
+static EditorShadow LerpShadow(EditorShadow a, const EditorShadow& b, float t) {
+    a.offsetY += (b.offsetY - a.offsetY) * t;
+    a.blur    += (b.blur    - a.blur)    * t;
+    a.alpha   += (b.alpha   - a.alpha)   * t;
+    return a;
+}
+
+static EditorGlassRecipe LerpGlass(EditorGlassRecipe a, const EditorGlassRecipe& b, float t) {
+    if (t <= 0.0f) return a;
+    a.fillTop          = LerpColor(a.fillTop,          b.fillTop,          t);
+    a.fillBottom       = LerpColor(a.fillBottom,       b.fillBottom,       t);
+    a.edge             = LerpColor(a.edge,             b.edge,             t);
+    a.innerTopLight    = LerpColor(a.innerTopLight,    b.innerTopLight,    t);
+    a.innerBottomShade = LerpColor(a.innerBottomShade, b.innerBottomShade, t);
+    a.dropFar          = LerpShadow(a.dropFar,  b.dropFar,  t);
+    a.dropNear         = LerpShadow(a.dropNear, b.dropNear, t);
+    return a;
+}
+
+// The white pill shows when the spec asks for it, and for a toggle only while it is on.
+static bool GlassShowsPrimary(const PillBackgroundSpec& spec, const PillBackgroundState& state) {
+    return spec.glassPrimary && (!spec.glassToggle || state.isActive);
+}
+
+static void DrawGlassPill(const PillBackgroundSpec& spec,
+                          const PillBackgroundState& state,
+                          const EditorTheme& theme)
+{
+    float fade = state.fade * (state.isDisabled ? kPillGlassDisabledAlpha : 1.0f);
+    const bool primary = GlassShowsPrimary(spec, state);
+
+    EditorGlassRecipe recipe;
+    if (primary) {
+        recipe = theme.surfaceActive;
+    } else if (spec.zeroAlphaIdle) {
+        // Menu titles: nothing at idle; the pill fades in on hover and holds while open.
+        recipe = theme.surfacePill;
+        fade *= state.isActive ? 1.0f : state.hoverT;
+    } else if (spec.glassToggle) {
+        // Three states. On: the bright toggle glass, white label. Off: a plain pill (still
+        // reads as clickable) with a grey label. Unavailable: the off pill dimmed by
+        // isDisabled above.
+        recipe = state.isActive
+                     ? theme.surfaceToggleOn
+                     : LerpGlass(theme.surfacePill, theme.surfacePillHover, state.hoverT);
+    } else {
+        recipe = LerpGlass(theme.surfacePill, theme.surfacePillHover, state.hoverT);
+    }
+    if (fade <= 0.0f) return;
+
+    if (state.pressT > 0.0f) {
+        const float k = 1.0f - kPillGlassPressShadowFlatten * state.pressT;
+        recipe.dropFar.alpha  *= k;
+        recipe.dropNear.alpha *= k;
+    }
+
+    const float radius = Editor_PillRadius(spec.rect);
+    Editor_DrawGlass(spec.rect, radius, recipe, fade);
+
+    // The white pill's soft inner shade along the bottom: clear above, the theme's shade
+    // color at the bottom edge, over EditorDepth::activeInner's offset plus half its blur.
+    if (primary && theme.activeInnerShade.a > 0.0f) {
+        const float depth = EditorDepth::activeInner.offsetY + 0.5f * EditorDepth::activeInner.blur;
+        D2D1_COLOR_F clear = theme.activeInnerShade;  clear.a = 0.0f;
+        ID2D1LinearGradientBrush* grad = MakeAlphaRampBrush(
+            {spec.rect.left, spec.rect.bottom - depth}, {spec.rect.left, spec.rect.bottom},
+            clear, theme.activeInnerShade);
+        if (grad) {
+            grad->SetOpacity(fade);
+            g_rt->FillRoundedRectangle({spec.rect, radius, radius}, grad);
+            grad->Release();
+        }
+    }
+}
+
+D2D1_COLOR_F Editor_PillButton_LabelColor(const PillBackgroundSpec& spec,
+                                          const PillBackgroundState& state,
+                                          const EditorTheme& theme)
+{
+    D2D1_COLOR_F c;
+    if (GlassShowsPrimary(spec, state)) {
+        c = theme.activeText;
+    } else if (spec.glassToggle && !state.isActive) {
+        // Off toggles sit grey and brighten under the pointer.
+        c = LerpColor(theme.chromeTextSecondary, theme.chromeText, state.hoverT);
+    } else {
+        c = theme.chromeText;
+    }
+    if (state.isDisabled) c.a *= kPillGlassDisabledLabelAlpha;
+    c.a *= state.fade;
+    return c;
+}
+
+
 void Editor_PillButton_DrawBackground(const PillBackgroundSpec& spec,
                                        const PillBackgroundState& state,
                                        const EditorTheme& theme)
 {
     if (spec.variant == PillVariant::SolidLerp) {
         DrawSolidLerp(spec, state);
+        return;
+    }
+    if (spec.variant == PillVariant::Glass) {
+        DrawGlassPill(spec, state, theme);
         return;
     }
     // PillVariant::Gradient is the only other variant today.

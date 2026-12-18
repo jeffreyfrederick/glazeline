@@ -1,0 +1,9 @@
+profile: Shipped Ticker
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=0 tree=row containers=1 leaves=1 depth=0
+zone headlines: x=168 y=0 w=1612 h=80
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: leaf d=0 parent=0 widget=brand outer=0,0,168,80
+debug 2: leaf d=0 parent=0 zone=headlines outer=168,0,1612,80
+debug 3: leaf d=0 parent=0 widget=clock outer=1780,0,140,80

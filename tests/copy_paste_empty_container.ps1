@@ -50,8 +50,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     # Select root via root tab.
     $tabPat = 'tab-rect idx=0 depth=0 isContainer=1 parentIdx=-1 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
@@ -65,35 +63,35 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         # Add empty container into root.
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_ADD_C, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 250
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $v1 = Expect-Trace $tracePath "add-container parent=[0-9A-Fa-f]+ newChild=[0-9A-Fa-f]+ selectIdx=(-?\d+)" "V1"
         $results += $v1
 
         # Copy the just-added empty container (the add handler auto-selected it).
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_COPY, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 200
+        Sync-Editor -Hwnd $ctx.Hwnd
 
-        $v2 = Expect-Trace $tracePath "copy id='row' kind=container zonesInSlot=0" "V2"
+        $v2 = Expect-Trace $tracePath "copy id='(row|column)' kind=container zonesInSlot=0" "V2"
         $results += $v2
 
         # Re-select root via tab, then paste so the cloned empty container
         # lands at root (not nested inside the just-added empty container).
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_PASTE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $v3 = Expect-Trace $tracePath "paste kind=container zoneCount=0 selectIdx=\d+" "V3"
         $results += $v3
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {

@@ -1,0 +1,83 @@
+<!--
+  What the strip shows. Edit this file in any text editor and save: the app
+  picks up changes right away. Or press F3 and double-click a zone.
+
+  A <zone> holds one or more <group>s, a <group> holds <slide>s, and a slide
+  holds text, badges, images and lines. Slides play in order; a ticker slide
+  wider than its zone scrolls all the way through before the next one.
+
+  The zone id is matched against the "role" of the zones in assets/profiles.
+-->
+
+<zone id="headlines">
+  <group>
+    <slide mode="ticker">
+      <badge type="bulletin">WELCOME</badge>
+      <text>Glazeline is running</text>
+      <asset src="pencil.svg" width="22" height="22" margin-left="40" margin-right="12"/>
+      <text>Press F3 to edit the layout, then double-click a zone to change its content</text>
+      <asset src="mouse-pointer-click.svg" width="22" height="22" margin-left="40" margin-right="12"/>
+      <text color="#9CA3AF">Right-click anywhere for layouts and options</text>
+    </slide>
+    <slide mode="ticker">
+      <badge type="new_release">NEW</badge>
+      <text>Put several headlines in a row, each with its own badge, icon and color</text>
+      <badge type="ready">LIVE</badge>
+      <text color="linear(90,#60A5FA 0%,#A78BFA 50%,#F472B6 100%)">Text can use gradients</text>
+      <text color="#F59E0B" effect="breathing">or pulse to catch the eye</text>
+    </slide>
+    <slide mode="ticker">
+      <asset src="cloud-sun.svg" width="24" height="24" margin-right="8"/>
+      <line>
+        <text>Outside it is </text>
+        <variable token="weather.temperature"/>
+        <text> and </text>
+        <variable token="weather.condition"/>
+      </line>
+      <text color="#9CA3AF">These values come from assets/values.gzl</text>
+    </slide>
+  </group>
+</zone>
+
+<zone id="alerts">
+  <group>
+    <slide mode="static">
+      <text color="#F59E0B">TEAM LUNCH 12:30</text>
+    </slide>
+    <slide mode="static">
+      <text color="#22C55E">ALL SYSTEMS UP</text>
+    </slide>
+    <slide mode="static">
+      <text color="#60A5FA">DEMO AT 3 PM</text>
+    </slide>
+  </group>
+</zone>
+
+<zone id="weather">
+  <group>
+    <slide mode="static">
+      <asset src="cloud-sun.svg" width="40" height="40" margin-right="12"/>
+      <variable token="weather.temperature"/>
+    </slide>
+    <slide mode="static">
+      <variable token="weather.condition"/>
+    </slide>
+  </group>
+</zone>
+
+<zone id="markets">
+  <group>
+    <slide mode="static">
+      <line>
+        <text>SALES </text>
+        <text color="#22C55E">+4.2%</text>
+      </line>
+    </slide>
+    <slide mode="static">
+      <line>
+        <text>COSTS </text>
+        <text color="#EF4444">-1.3%</text>
+      </line>
+    </slide>
+  </group>
+</zone>

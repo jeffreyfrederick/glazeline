@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <cwchar>
 #include <cstdio>
-#include <fstream>
 #include <string>
 #include <vector>
 
@@ -22,12 +21,14 @@
 #include "editor_constants.h"         // Editor_StepFade, Editor_EaseOutCubic
 #include "editor_design_system.h"     // EditorTiming::pressFadeSec
 #include "editor_theme.h"             // EditorTheme
+#include "editor_surface.h"       // Editor_DrawFloatingGlass — glass style panel
 #include "editor_overlay.h"           // g_editorTheme extern
 #include "editor_shell.h"             // g_editorMode for runtime margin relax
 #include "editor_scrollbar.h"         // shared scrollbar primitive
 #include "../render/render_d2d.h"     // g_rt, g_dynBrush, g_fmtPillCenter,
                                        //  g_fmtInspectorVal
 #include "../render/render_assets.h"  // g_assetBitmaps for chevron-right SVG
+#include "editor_inspector.h"         // Editor_TraceAppend
 
 // ─── Tunables ──────────────────────────────────────────────────────────────
 // Entry / exit speed —: kPopupOpenSec / kPopupCloseSec retired, now source the foundation
@@ -228,19 +229,7 @@ std::wstring                         s_traceLogPath;
 void Trace(const wchar_t* line) {
     if (!s_traceEnabled) return;
     OutputDebugStringW(line);
-    if (!s_traceLogPath.empty()) {
-        std::ofstream f(s_traceLogPath, std::ios::binary | std::ios::app);
-        if (f.is_open()) {
-            // Quick UTF-16 → UTF-8 transcode for the file sink (mirrors the
-            // GLAZELINE_WMCLOSE_TRACE pattern in main.cpp).
-            int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
-            if (n > 0) {
-                std::string buf((size_t)n - 1, '\0');
-                WideCharToMultiByte(CP_UTF8, 0, line, -1, buf.data(), n, nullptr, nullptr);
-                f << buf;
-            }
-        }
-    }
+    if (!s_traceLogPath.empty()) Editor_TraceAppend(line);
 }
 
 // Logical row height (pre-scroll) for an item. Separator rows are
@@ -588,12 +577,10 @@ void Editor_ShowPopup(HWND hwnd,
 
     // Native top-level popup window opens for:
     //   (a) runtime mode — popups can float outside the ticker bounds.
-    //   (b) editor mode but invoker != main (the U3d dock-hosted path). Main HWND is
-    //       identified by class name "GlazelineTicker" (set in main.cpp). Dock is
-    //       "GlazelineDock"; anything else (future peer surfaces) gets native too, by
-    //       exclusion.
-    // Inspector dropdowns invoke with main HWND → in-window render preserved (existing
-    // behavior unchanged).
+    //   (b) editor mode but invoker != main. Main HWND is identified by class name
+    //       "GlazelineTicker" (set in main.cpp); anything else gets native, by exclusion.
+    // Editor-mode callers (inspector dropdowns, Content mode) invoke with main HWND →
+    // in-window render.
     s_usingNativeWindow = false;
     bool wantNativeWindow = (g_editorMode != EditorMode::LayoutEdit);
     if (!wantNativeWindow) {
@@ -886,89 +873,11 @@ void Editor_Popup_StepAnim(float dt) {
 
 namespace {
 
-// geometric-difference ring stroke for popup + profile-menu panels. Replaces
-// DrawEditorPanel's centered DrawRoundedRectangle stroke — D2D's stroke-on-curve synthesis
-// path can produce a thicker apparent stroke at corner curves than the requested 1-px
-// width, which the user perceives as "corners look bolder than straight edges." The ring is
-// the geometric difference of an outer rounded rect at the silhouette and an inner rounded
-// rect inset by stroke_width: a 1-px-wide band entirely INSIDE the silhouette, rendered via
-// FillGeometry — fill rasterizer, no stroke synthesis, mathematically uniform width along
-// the curve (outer + inner share the same arc centers, radii differ by 1).
-//
-// The 1-px inward shift of the visible outer edge is intentional and perceptually
-// negligible; outward compensation would push the silhouette into sub-pixel AA territory,
-// recreating the artifact this fix addresses. The panel fill is rendered at full silhouette
-// before the ring is filled, so the stroke band overdraws the fill in place — no canvas
-// bleed at corner curves.
-//
-// Modal + the 13 other DrawEditorPanel call sites are explicitly untouched — only the popup
-// main panel and submenu (both flow through DrawPanel) route through this helper. Modal
-// corner perception remains under DrawEditorPanel's centered-stroke path, which the user
-// rates acceptable.
-void DrawPopupPanelWithGeometricStroke(const D2D1_RECT_F& rect,
-                                       float radius,
-                                       const D2D1_COLOR_F& fillColor,
-                                       const D2D1_COLOR_F& strokeColor)
-{
-    if (!g_rt || !g_dynBrush || !g_factory) return;
-    constexpr float kStrokeWidth = 1.0f;
-
-    // Panel fill — full silhouette. The stroke band overdraws this in place.
-    const D2D1_ROUNDED_RECT rrOuter = {rect, radius, radius};
-    g_dynBrush->SetColor(fillColor);
-    g_rt->FillRoundedRectangle(rrOuter, g_dynBrush);
-
-    if (strokeColor.a <= 0.0f) return;
-
-    ID2D1RoundedRectangleGeometry* outerGeom = nullptr;
-    if (FAILED(g_factory->CreateRoundedRectangleGeometry(rrOuter, &outerGeom))
-        || !outerGeom) return;
-
-    const D2D1_RECT_F innerRect = {rect.left   + kStrokeWidth,
-                                   rect.top    + kStrokeWidth,
-                                   rect.right  - kStrokeWidth,
-                                   rect.bottom - kStrokeWidth};
-    const float innerRadius = radius - kStrokeWidth;
-    const D2D1_ROUNDED_RECT rrInner = {innerRect, innerRadius, innerRadius};
-    ID2D1RoundedRectangleGeometry* innerGeom = nullptr;
-    if (FAILED(g_factory->CreateRoundedRectangleGeometry(rrInner, &innerGeom))
-        || !innerGeom) {
-        outerGeom->Release();
-        return;
-    }
-
-    ID2D1PathGeometry* ringGeom = nullptr;
-    if (FAILED(g_factory->CreatePathGeometry(&ringGeom)) || !ringGeom) {
-        innerGeom->Release();
-        outerGeom->Release();
-        return;
-    }
-    ID2D1GeometrySink* sink = nullptr;
-    if (FAILED(ringGeom->Open(&sink)) || !sink) {
-        ringGeom->Release();
-        innerGeom->Release();
-        outerGeom->Release();
-        return;
-    }
-    outerGeom->CombineWithGeometry(innerGeom, D2D1_COMBINE_MODE_EXCLUDE,
-                                    nullptr,
-                                    D2D1_DEFAULT_FLATTENING_TOLERANCE,
-                                    sink);
-    sink->Close();
-    sink->Release();
-
-    g_dynBrush->SetColor(strokeColor);
-    g_rt->FillGeometry(ringGeom, g_dynBrush);
-
-    ringGeom->Release();
-    innerGeom->Release();
-    outerGeom->Release();
-}
 
 // +: rounded clip around the row loop only — fixes mechanism B (row-fill bleeding into
 // corner-triangle slivers). Pre-Slice-19 the stroke was centered on the silhouette and the
 // clip matched at half-width; both geometries had to update together.
-// DrawPopupPanelWithGeometricStroke renders BEFORE the push so its ring fill isn't clipped.
+// The panel glass (Editor_DrawFloatingGlass) renders BEFORE the push so its edge isn't clipped.
 // Per-push lifetime matches main.cpp.
 void PushRoundedPanelClip(const D2D1_RECT_F& rect, float radius,
                           ID2D1Layer** layer,
@@ -1035,11 +944,9 @@ void DrawRow(const D2D1_RECT_F& r, const PopupItem& it,
     if (isSubmenuOpen && highlightT < 1.0f) highlightT = 1.0f;
 
     // Row background (highlight fade).
+    // Glass style: the highlighted row is raised glass, as in the mockups' lists.
     if (highlightT > 0.0f) {
-        D2D1_COLOR_F bg = th.toolbarPillHoverBg;
-        bg.a *= highlightT;
-        g_dynBrush->SetColor(alpha(bg, fade));
-        g_rt->FillRectangle(r, g_dynBrush);
+        Editor_DrawGlass(r, EditorRadius::md, th.surfaceRowSelected, fade * highlightT);
     }
     // Pressed darken (FLOOR family — EditorTiming::rowPress* tokens).
     // See editor_design_system.h's row-press-darken block for the formula
@@ -1055,7 +962,7 @@ void DrawRow(const D2D1_RECT_F& r, const PopupItem& it,
         bg.b *= (1.0f - k);
         bg.a = std::max(bg.a, darkAlphaFloor);
         g_dynBrush->SetColor(alpha(bg, fade));
-        g_rt->FillRectangle(r, g_dynBrush);
+        g_rt->FillRoundedRectangle({r, EditorRadius::md, EditorRadius::md}, g_dynBrush);
     }
 
     // Checked accent bar (left edge, vertically inset). persistent-toggle items
@@ -1157,13 +1064,16 @@ void DrawPanel(const D2D1_RECT_F& panelRect,
                const EditorTheme& th, float fade)
 {
     auto alpha = [&](D2D1_COLOR_F c, float k) { c.a *= k; return c; };
-    // ring-fill stroke (entirely inside silhouette) replaces DrawEditorPanel's centered
-    // DrawRoundedRectangle synthesis for popup + profile-menu corner crispness. Multiplier
-    // dropped — token value IS the rendered alpha (× fade for tween only).
-    DrawPopupPanelWithGeometricStroke(panelRect,
-                                      kPopupCornerRadius,
-                                      alpha(th.glassPanel, fade),
-                                      alpha(th.floatingPanelEdge.solid, fade));
+    // Glass style: glass over an opaque black base. The drop shadow is drawn by the caller
+    // (DrawFloatingPanelShadow, sized to fit the native popup window), so the recipe's own
+    // shadows are dropped here. The glass edge is drawn inside the silhouette, which keeps
+    // the corner crispness the geometric stroke was introduced for.
+    {
+        EditorGlassRecipe glass = th.surfacePanel;
+        glass.dropFar  = EditorDepth::none;
+        glass.dropNear = EditorDepth::none;
+        Editor_DrawFloatingGlass(panelRect, kPopupCornerRadius, glass, th.chromeWindowBg, fade);
+    }
 
     // rounded clip around row loop — see helper header.
     ID2D1Layer*                     clipLayer = nullptr;
@@ -1788,8 +1698,8 @@ static bool NativePopup_EnsureClass() {
 }
 
 static bool NativePopup_EnsureHwnd(HWND owner) {
-    // An owned window dies with its owner, so a popup made for the dock can't
-    // be reused for the main window or for the next dock.
+    // An owned window dies with its owner, so a popup made for one owner can't
+    // be reused for another.
     if (s_popupHwnd && s_popupOwner == owner) return true;
     if (s_popupHwnd) DestroyWindow(s_popupHwnd);
     if (!NativePopup_EnsureClass()) return false;
@@ -1806,8 +1716,8 @@ static bool NativePopup_EnsureHwnd(HWND owner) {
 static void NativePopup_ReleaseRTAndBitmap() {
     // Release any popup-RT-bound asset bitmaps BEFORE dropping the RT
     // reference. ReleaseAssetBitmapsFor is idempotent and safe on an
-    // empty map (no entries cached yet on first call). Mirrors the dock
-    // peer-context teardown pattern; pair with the EnsureBitmap-side
+    // empty map (no entries cached yet on first call). Mirrors the picker's
+    // peer-context teardown; pair with the EnsureBitmap-side
     // population so cross-show recycling doesn't accumulate stale
     // device-bound bitmaps.
     ReleaseAssetBitmapsFor(s_popupCtx);
@@ -1818,6 +1728,7 @@ static void NativePopup_ReleaseRTAndBitmap() {
     // future popup-side gradient/text-cache consumer gets cleanup
     // wired automatically.
     ReleaseBrushCachesFor(s_popupCtx);
+    Editor_Surface_ReleaseDeviceResourcesFor(s_popupRT);   // shadow masks made for its device
     s_popupCtx.rtBase   = nullptr;
     s_popupCtx.rtHwnd   = nullptr;
     s_popupCtx.dynBrush = nullptr;

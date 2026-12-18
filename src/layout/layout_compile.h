@@ -32,6 +32,11 @@
 
 namespace LayoutCompile {
 
+// The smallest an item should be on either axis: every zone, container, widget and the
+// strip. The compiler never enforces it (a file is laid out as written); the editor keeps
+// its own edits at or above it and the status line names anything under it.
+inline constexpr float kMinItemPx = 24.0f;
+
 // Sub-rect carried through recursion. Same coordinate space as ZoneConfig
 // (top-left origin, pixel units at compile time).
 struct Rect { float x, y, w, h; };
@@ -147,25 +152,67 @@ void CompileLayoutNode(DisplayProfile& p, const ProfileLayout& pl, Rect containe
 // inspector consume it). All current callers pass p.debugRects; the parameter is kept
 // explicit so the function's outputs are obvious at the call site. (Historical: introduced
 // an authored-resolution side-cache that aliased a sibling vector here, reverted.)
+// ─── Brand and clock widths ─────────────────────────────────
+// A widget's width: its strip item's Fixed width, rounded to whole pixels; 0 when the widget
+// is not on the strip or its width is Fill (its compiled rect says how wide it is then).
+float StripWidgetWidth(const DisplayProfile& p, StripWidget w);
+
+// Whether the layout's own root (DisplayProfile::layout) is the strip's own items, so its
+// rects are recorded straight under the strip and a format 2 file writes its items as the
+// strip's: the strip's content item is plain (Fill, no margin, start) and either
+//   • no widget is on the strip, the strip has no padding and the root is a row or column
+//     (the root's direction, gap and padding are the strip's), or
+//   • the root has the strip's direction and gap, and no padding.
+// Otherwise the root is one group inside the strip. A format 1 strip is a plain row, so
+// this is the rule format 1 files were laid out by: beside a widget only a row with no gap
+// and no padding joins (the widgets never take a root's gap or padding).
+bool RootJoinsStrip(const DisplayProfile& p);
+
+// ─── Widget shadows ─────────────────────────────────────────
+// The dark band a widget casts over the content beside it (toward the content; no side
+// key). effects.regions.brand.shadow / effects.regions.clock.shadow {enabled, width, alpha}
+// when the layout sets it; otherwise off, reported with RegionShadow's default width and
+// strength. (A format 1 layout's older brand shadow keys are carried into
+// effects.regions.brand.shadow on load, with kBrandShadowCarryAlpha when no strength was
+// set.) fx is the effects the layout draws with (its own block, else the template's).
+inline constexpr float kBrandShadowCarryAlpha = 0.95f;
+struct WidgetShadow { bool enabled; float width; float alpha; bool fromKey; };
+WidgetShadow ResolveBrandShadow(const DisplayProfile& p, const EffectsConfig& fx);
+WidgetShadow ResolveClockShadow(const DisplayProfile& p, const EffectsConfig& fx);
+
+// ─── Widget fades ───────────────────────────────────────────
+// The content beside a widget thins out to nothing toward the widget's inner edge, over
+// `width` px (no side key: the edge is the side facing the content).
+// effects.regions.brand.fade / effects.regions.clock.fade {enabled, width} when the layout
+// sets it; on when enabled and width > 0. Otherwise off, reported with kDefaultFadeWidth. (A
+// format 1 layout's older clock fade keys are carried into effects.regions.clock.fade on
+// load.)
+struct WidgetFade { bool enabled; float width; bool fromKey; };
+WidgetFade ResolveBrandFade(const DisplayProfile& p, const EffectsConfig& fx);
+WidgetFade ResolveClockFade(const DisplayProfile& p, const EffectsConfig& fx);
+
+// A zone's own Fade (effects.regions.<role or id>.fade, role first, as every region
+// effect binds), or nullptr when it has none, it is turned off, or its width is not > 0.
+const RegionFade* FindZoneFade(const EffectsConfig& fx, const std::wstring& role,
+                               const std::wstring& id);
+
+//
+// The compiled tree's root is the stored strip (DisplayProfile::strip, the whole artboard),
+// read as it is: its brand and clock items and the content item holding the layout's own
+// root. Every rect goes to p.stripRects; debugTarget gets the editor's view of the same
+// compile (the layout's own root first, its outer rect the whole strip, no widget items).
 void CompileProfileLayout(DisplayProfile& p, float winW, float winH,
                           std::vector<LayoutDebugRect>& debugTarget);
 
-// ─── chrome-aware available area ──────────────────────────
-// Returns the rect the layout solver should compile against. For a profile with no chrome
-// section (chrome.present == false) → returns {0,0,winW,winH} (byte-identical to
-// pre-Slice-2 CompileProfileLayout behavior).
-//
-// brand reserves a LEFT strip when chrome.brand.hasRect && visible. clock reserves a RIGHT
-// strip under the same conditions. Strip width = the declared chrome region's width
-// (chrome.brand.width / chrome.clock.width). Hidden regions (visible == false) or non-rect
-// regions (hasRect == false) reserve nothing — they inherit canonical implicit chrome which
-// is NOT layout-reserved (legacy behavior preserves the today's "static zones span under
-// chrome" semantics for non-chrome-aware profiles).
-//
-// Callers: CompileActiveProfileLayoutForWindow (runtime) + DumpProfileToStream (dump-mode).
-// Both wrap the existing CompileProfileLayout(p, winW, winH, debugTarget) call with this
-// helper applied to its outer rect (the layout compile traversal still takes a Rect; this
-// helper computes which Rect to pass).
-Rect AvailableLayoutRect(const DisplayProfile& p, float winW, float winH);
+// A layout with no tree to compile (FAILED): places only the brand and clock in the strip
+// (p.widgets, p.stripRects), so they draw as they would around any layout.
+void CompileStripOnly(DisplayProfile& p, float winW, float winH);
+
+// The plain-words note for a strip whose brand and clock items (with any chrome rect's
+// offset) need more room than it has, naming only the widgets the strip holds:
+// "The brand and clock are wider than the strip (300 of 280 px)." Written into out (cap
+// characters). The compiler warns with it; the editor's status line shows it. A warning
+// only: the layout still compiles (the content gets no room, the end of the clock is cut).
+void DescribeStripOverflow(const DisplayProfile& p, float need, float have, wchar_t* out, size_t cap);
 
 }  // namespace LayoutCompile

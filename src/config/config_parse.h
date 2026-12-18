@@ -122,43 +122,15 @@ struct EditorViewportSettings {
 
 struct EditorSettings {
     EditorViewportSettings viewport;
-};
-
-// Dock window user-state. Captures the editor dock's geometry across app launches: last
-// windowed position + size, plus a maximized flag for the work-area-snap state.
-//
-// PINNED INVARIANT — position/size ALWAYS hold the windowed rect:
-//   • ToggleDockMaximize writes maximized=true with NO rect change on the maximize branch;
-//     rect is rewritten only on the restore branch.
-//   • WM_EXITSIZEMOVE only ever fires from a WINDOWED sizemove because edges are dead while
-//     at work area (DockWndProc WM_NCHITTEST skips edge zones when at-work-area;
-//     HTCAPTION-while-maximized goes through 3.6c drag-restore which un-maximizes mid-drag
-//     before any EXITSIZEMOVE fires).
-//   • Open's maximized-branch seeds s_dockPreMaxRect from the persisted windowed rect and
-//     creates the dock directly at work area. The invariant is what makes this seeding
-//     correct: the persisted rect IS the trustworthy pre-max rect.
-//
-// Degenerate case (accepted, doc-commented at WM_EXITSIZEMOVE): if the user manually
-// pixel-perfect-resizes a windowed dock to land EXACTLY at work-area dimensions,
-// WM_EXITSIZEMOVE will read at-work-area=true without a prior toggle. The handler then
-// flips maximized=true while leaving position/size untouched (invariant preserved). The
-// dock then behaves as maximized but s_dockPreMaxRect carries whatever was last seeded —
-// recoverable: any subsequent drag-restore or windowed-resize reestablishes a useful
-// pre-max rect.
-//
-// First-run sentinel: size==(0,0) → centered 720×520 default at Editor_DockWindow_Open.
-// Mirrors the editor viewport's sentinel at main.cpp.
-struct DockSettings {
-    WinPos  position;
-    WinSize size;
-    bool    maximized = false;
+    // Inspector cards the user opened (true) or closed (false), by card key; a card not
+    // listed uses its default. Key "cards_open".
+    std::map<std::wstring, bool> cardsOpen;
 };
 
 struct UserSettings {
     int            version = 1;
     WindowSettings window;
     EditorSettings editor;
-    DockSettings   dock;
     std::wstring   profile;  // active profile name; empty → first profile in g_cfg.profiles
 };
 
@@ -270,15 +242,41 @@ std::wstring                       DeriveProfileSlug(const std::wstring& name);
 // would otherwise miss the first key.
 void                               StripUtf8Bom(std::string& bytes);
 
-// Per-profile full-document serializer. Emits the entire authored surface of a
-// DisplayProfile inside a top-level `{ "name": ..., ... }` envelope. Field order is fixed;
-// floats use the same %g-style emit. Round-trip stable: parse → re-emit → byte-identical.
+// Layout file formats. Format 1 (no "format" key): profile_layout plus the brand / clock /
+// chrome keys. Format 2 ("format": 2): the strip itself (docs/layouts.md). Format 1 files
+// are read and turned into the strip on load; every save writes format 2.
+inline constexpr int kLayoutFormat1 = 1;
+inline constexpr int kLayoutFormat2 = 2;
+
+// Per-profile full-document serializer, in format 2: "format", "name", "strip", "zones",
+// "typography", "effects", "animation_overrides", in that order, laid out for reading (an
+// object or array goes on one line when it is short and at most one level deep). Round-trip
+// stable: parse → re-emit → byte-identical. A format 1 file whose profile_layout didn't
+// parse is returned as it was read (it can't be written in format 2).
 std::wstring                       SerializeProfileToFile(const DisplayProfile& current);
 
-// Parse a single-profile JSON document into `out`. Returns true on success;
-// false on parse error (errors collected into out.layout.errors[] for the
-// validation report path). The file's `name` field becomes out.name; the
-// `profile_layout` block parses via the existing role-strict parser.
+// The layout-file text for one selection (p.debugRects[debugRectIdx]), the same settings the
+// file writer saves, laid out for reading: one setting per line, 2-space indent, LF newlines
+// (short arrays of plain values stay on one line). The file format itself is not affected.
+// Sections, in order:
+//   "zones":   [ the zone's entry ]                  — leaf zones only
+//   "layout":  the child's entry, nested children included; the root shows
+//              "profile_layout" instead (the whole block, under the file's key)
+//   "effects": { "regions": { ... } }                — leaf zones with region effects
+//              under their role or id
+// Returns "{}\n" for an index out of range or a selection with nothing to show.
+std::wstring                       SerializeZoneSource(const DisplayProfile& p, int debugRectIdx);
+
+// One-line summary of the same selection's source for the closed card: the section names
+// present, joined by " · " (e.g. "zones · layout · effects", "layout", "profile_layout").
+// Returns "" when SerializeZoneSource would return "{}\n".
+std::wstring                       SummarizeZoneSource(const DisplayProfile& p, int debugRectIdx);
+
+// Parse a single-profile JSON document (format 1 or 2) into `out`. Returns true on success;
+// false when the file can't be read, is a later format, or has no name. Layout errors are
+// collected into out.layout.errors[] for the validation report path. A format 1 file's
+// widget keys and profile_layout become the stored strip here, once (needs g_cfg's window
+// size and the template's widths and effects, so the template loads first).
 bool                               LoadProfileFromFile(const wchar_t* path,
                                                        DisplayProfile& out);
 
@@ -294,7 +292,7 @@ bool                               WriteProfileFile(const wchar_t* path,
 bool                               LoadProfilesFromDirectory(const wchar_t* dir,
                                                              AppConfig& cfg);
 
-// Parse `_template.json` and populate cfg.{typography, animation, effects,
+// Parse `_template.json` (format 1 or 2) and populate cfg.{typography, animation, effects,
 // layout.brand, layout.clock} as the bootstrap source for new profiles.
 // Returns true on success. Falls back silently to struct defaults if file
 // missing — the template is convenience, not a hard requirement.
@@ -312,3 +310,17 @@ extern ColorSpec                            g_brandText;
 extern ColorSpec                            g_clockText;
 extern ColorSpec                            g_colText;
 extern std::map<std::wstring, D2D1_COLOR_F> g_textColors;
+// The brand's and the clock's text color. Each layout may set its own (brand.color /
+// clock.color on its widget items); one that doesn't uses colors.json brand.color /
+// clock.color, kept in g_brandTextShared / g_clockTextShared (LoadColors sets them, nothing
+// else does; the editor never writes colors.json). g_brandText / g_clockText above are what
+// the strip draws: the active layout's, set by ResolveActiveWidgetTextColors whenever the
+// active layout is applied or its color changes, never per frame.
+extern ColorSpec                            g_brandTextShared;
+extern ColorSpec                            g_clockTextShared;
+const ColorSpec&                            BrandTextColorFor(const BrandChromeDetails& b);
+const ColorSpec&                            ClockTextColorFor(const ClockChromeDetails& c);
+void                                        ResolveActiveWidgetTextColors();
+// colors.json clock.background. The strip never paints it (the clock has no panel unless its
+// layout sets effects.regions.clock.background); a new clock Background card starts from it.
+extern ColorSpec                            g_clockBg;

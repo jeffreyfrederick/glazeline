@@ -12,8 +12,8 @@
 //     render thread, then triggers ApplyFullLayoutPipeline so Variable elements re-resolve
 //     to the new values.
 //
-// The PARSER for values.scl lives in markup_compile.{h,cpp} (ParseValuesScl) — it reuses
-// MParseMarkup and stays next to its sibling content parser. This TU calls ParseValuesScl
+// The PARSER for values.gzl lives in markup_compile.{h,cpp} (ParseValuesGzl) — it reuses
+// MParseMarkup and stays next to its sibling content parser. This TU calls ParseValuesGzl
 // but never duplicates its primitives.
 //
 // Threading: g_variableValues is RENDER-THREAD-EXCLUSIVE. The values worker publishes its

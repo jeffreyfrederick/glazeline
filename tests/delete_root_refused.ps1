@@ -30,8 +30,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     $tabPat = 'tab-rect idx=0 depth=0 isContainer=1 parentIdx=-1 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
     foreach ($line in Get-Content $tracePath) {
@@ -44,13 +42,13 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $v1 = Expect-Trace $tracePath 'tab-select idx=0 prev=-?\d+ depth=0 isContainer=1 parentIdx=-1' "V1"
         $results += $v1
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_DELETE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 250
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $v2 = Expect-Trace $tracePath 'delete-refused reason=root' "V2"
         $results += $v2

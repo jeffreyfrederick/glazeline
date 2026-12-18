@@ -47,6 +47,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 struct AppConfig;
 
@@ -71,6 +72,9 @@ void Editor_Undo_Begin(int profileIdx);
 // post-revert recompile rebuilds debugRects. Empty string OK; container
 // selections (which have no zoneId) clear on undo/redo, matching the
 // existing post-recompile invalidation contract.
+//
+// The selected widget (brand / clock) is kept too: the one selected at Begin is selected
+// again by Undo, the one selected at Commit by Redo (when the layout then shows it).
 void Editor_Undo_Commit(int profileIdx, const std::wstring& selectionZoneId);
 
 // Discard the pending pre without pushing. Called from every drag-cancel
@@ -78,6 +82,17 @@ void Editor_Undo_Commit(int profileIdx, const std::wstring& selectionZoneId);
 // branch + Editor_CommitDrag's early-bail guards). Idempotent: a no-op
 // when no pre is pending.
 void Editor_Undo_Abort();
+
+// ─── One step over several layouts (Apply to all layouts) ──────────────────
+// BeginMany captures each listed layout (the active one is always included). The caller then
+// changes them; CommitMany pushes ONE step on the active layout's stack that holds the active
+// layout's before and after, plus the before and after of every other listed layout that
+// changed. Undo (from the active layout) puts each of them back, Redo applies them again. A
+// layout changed in the meantime (edited after a switch, saved over, discarded) is not
+// touched by that Undo or Redo: it keeps what it has, and the status line names it. Nothing
+// is pushed when no layout changed.
+void Editor_Undo_BeginMany(const std::vector<int>& profileIdxs);
+void Editor_Undo_CommitMany();
 
 // ─── Apply / revert ────────────────────────────────────────────────────────
 // Pop the top of profile idx's undo stack, push it onto the redo stack
@@ -99,6 +114,18 @@ bool Editor_Redo(HWND hwnd);
 bool Editor_Undo_CanUndo(int profileIdx);
 bool Editor_Undo_CanRedo(int profileIdx);
 
+// A number that changes whenever any layout's history does: a step pushed (Commit), Undo,
+// Redo, a clear or a drop. Lets a note tied to one step (Editor_Widget_StripNote)
+// go away at the next change.
+unsigned long long Editor_Undo_Version();
+
+// ─── Read-only layouts ─────────────────────────────────────────────────────
+// A layout that can't be saved (IsLayoutReadOnly: an older file whose layout section can't
+// be read) takes no edits. Returns true, with a trace line, when profile idx is one; the
+// caller then changes nothing. Commit is the backstop for every other edit: on a read-only
+// layout it puts the snapshot taken at Begin back and pushes nothing.
+bool Editor_RefuseReadOnly(int profileIdx, const wchar_t* what);
+
 // ─── Clear (called from drafts on save / discard) ──────────────────────────
 // Drop profile idx's undo + redo stacks AND any pending pre. Save and Discard both call
 // this:
@@ -109,3 +136,11 @@ bool Editor_Undo_CanRedo(int profileIdx);
 //   • Discard: the user asked for "throw all my edits away" — that includes the undo/redo
 //     history of the discarded edits.
 void Editor_Undo_ClearForProfile(int profileIdx);
+
+// ─── Marks (Content mode's Discard / Don't save) ───────────────────────────
+// A mark names "the history as it is now". Dropping since a mark removes every undo step
+// pushed after it, so the history reads as if those steps never happened, and empties the
+// redo stack. Used when Content mode puts its Timing changes back: the steps it made go
+// with them.
+unsigned long long Editor_Undo_Mark();
+void               Editor_Undo_DropSince(int profileIdx, unsigned long long mark);

@@ -75,7 +75,7 @@
 // every hex commit, every palette click. The callback receives the current composed color
 // (NOT the inherit flag — preview is purely the color value). Optional; pass nullptr to
 // preserve 5d-1 (commit-on-dismiss only). Consumers using snapshot undo + live preview
-// through a dock-hosted picker pass a real callback; Inspector passes nullptr.
+// pass a real callback (Content mode's color swatch); Inspector passes nullptr.
 //
 // onCancel — NEW. Fires on cancel-shaped teardowns: Esc, click-outside-without-pending,
 // native WM_KILLFOCUS, Editor_ColorPicker_Dismiss Immediate. Mirrors the popup's onCancel
@@ -100,15 +100,13 @@
 // editingSpec persists as the "remembered" color for inherit mode's commit path (the swatch
 // shows the remembered color when inherit-state is restored). Callbacks receive ColorSpec
 // verbatim — consumers wrap or unwrap as needed (the inspector stop-color consumer reads
-// .solid; the dock window-color consumer passes the ColorSpec to WriteWindowColor
-// directly). The picker is a three-way segmented control at panel top: Inherit | Solid |
+// .solid; the content panel stores the ColorSpec as given). The picker is a three-way segmented control at panel top: Inherit | Solid |
 // Gradient. Mode switches apply seeding rules and fire onValueChange (preview semantics);
 // Enter commits the active mode; Esc / click-out cancels (stash-revert covers mode
 // changes).
 //
 // MIGRATION CONSUMERS (audit,
-//   • editor_content_panel.cpp (dock-hosted swatch onChoice) → receives ColorSpec verbatim,
-//     passes to WriteWindowColor.
+//   • editor_content_panel.cpp (swatch onChoice) → receives ColorSpec verbatim.
 //   • editor_content_panel.cpp (onValueChange) → same.
 //   • editor_inspector.cpp (inspector gradient-stop color) → consumes chosen.solid.r/.g/.b
 //     only; gradient stops have no gradient-on-gradient concept.
@@ -120,7 +118,7 @@ void Editor_ColorPicker_Show(HWND hwnd,
                              std::function<void(ColorSpec)> onValueChange = nullptr,
                              std::function<void()> onCancel = nullptr);
 
-// U3c-2 — synchronous teardown for re-anchor / host-going-away contexts (dock WM_MOVE /
+// U3c-2 — synchronous teardown for re-anchor / host-going-away contexts (host WM_MOVE /
 // WM_ENTERSIZEMOVE / WM_DESTROY). Mirror of Editor_ Popup_DismissImmediate (U3d-1). Fires
 // onCancel exactly once if set; drops onChoice + onValueChange without invoking; tears down
 // state synchronously (no close tween — the host needs the picker GONE this frame).
@@ -236,7 +234,7 @@ float Editor_GradientEditor_Render(const D2D1_RECT_F& outer,
 
 // gradient stop-list mutation primitives. Promoted from editor_inspector.cpp file-static
 // helpers (InspectorGradientInsertStop / InspectorSortGradStops) to shared exports here
-// because the picker now uses them too (gradient mode in the dock-hosted picker). Both
+// because the picker now uses them too (the picker's gradient mode). Both
 // operate on cs in-place; identity / position invariants documented at the inspector-side
 // use sites still hold.
 //
@@ -257,3 +255,25 @@ void Gradient_SortStops (ColorSpec& cs);
 // ≥2-stops invariant is the caller's responsibility (the formula accepts any non-negative
 // count).
 float Editor_GradientEditor_MeasureHeight(int stopCount);
+
+// Card-style gradient editor for the inspector's glass cards (editor redesign). Same
+// controls, same hits and drags as Editor_GradientEditor_Render, drawn in the glass style:
+// the bar in a sunk pill well with round stop knobs above it, the angle disc plus the four
+// presets as a full-width segmented control, then a "Stops" line with a round + and one
+// quiet row per stop. `outer` is the card's content column; its width is used as given.
+// Fills GradientEditorHitLayout the same way, except there is no swatch above the selected
+// handle (hasSelectedSwatch stays false). Returns Editor_GradientEditor_MeasureCardHeight
+// for a gradient, or EditorSize::fieldHeight (just the bar) for a solid color.
+float Editor_GradientEditor_RenderCard(const D2D1_RECT_F& outer,
+                                       const ColorSpec& src,
+                                       float fade,
+                                       int selectedStopIdx,
+                                       D2D1_POINT_2F mouseClient,
+                                       GradientEditorHitLayout* outHits);
+
+// Height of the card-style editor for a gradient with `stopCount` stops. Pure, so a
+// caller can size its layout row before rendering.
+float Editor_GradientEditor_MeasureCardHeight(int stopCount);
+// The height either editor takes for this spec (gradient or solid), so a layout row can be
+// sized before drawing. card = the card style (RenderCard), else the classic one (Render).
+float Editor_GradientEditor_MeasureSpecHeight(const ColorSpec& src, bool card);

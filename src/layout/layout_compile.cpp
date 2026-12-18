@@ -22,6 +22,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -62,8 +63,8 @@ std::wstring DescribeCrossAxis(const LayoutChild& ch, AlignAxes axes,
                                float availCrossW, float availCrossH)
 {
     wchar_t buf[192];
-    const bool hasW = ch.hasWidth  && (axes == AlignAxes::Column || axes == AlignAxes::Grid);
-    const bool hasH = ch.hasHeight && (axes == AlignAxes::Row    || axes == AlignAxes::Grid);
+    const bool hasW = ch.w.IsFixed() && (axes == AlignAxes::Column || axes == AlignAxes::Grid);
+    const bool hasH = ch.h.IsFixed() && (axes == AlignAxes::Row    || axes == AlignAxes::Grid);
     if (!hasW && !hasH) {
         if (axes == AlignAxes::Row)
             swprintf_s(buf, L"cross: full-fill height=%.0fpx", availCrossH);
@@ -75,13 +76,13 @@ std::wstring DescribeCrossAxis(const LayoutChild& ch, AlignAxes axes,
     }
     if (hasW && hasH) {
         _snwprintf_s(buf, _TRUNCATE, L"cross: width=%.0f height=%.0f align=%ls",
-                   ch.width, ch.height, AlignStr(ch.align));
+                   ch.w.value, ch.h.value, AlignStr(ch.align));
     } else if (hasW) {
         _snwprintf_s(buf, _TRUNCATE, L"cross: width=%.0f (avail %.0f) align=%ls",
-                   ch.width, availCrossW, AlignStr(ch.align));
+                   ch.w.value, availCrossW, AlignStr(ch.align));
     } else {
         _snwprintf_s(buf, _TRUNCATE, L"cross: height=%.0f (avail %.0f) align=%ls",
-                   ch.height, availCrossH, AlignStr(ch.align));
+                   ch.h.value, availCrossH, AlignStr(ch.align));
     }
     return buf;
 }
@@ -158,6 +159,18 @@ static void BindChildRect(DisplayProfile& p, const LayoutChild& ch, Rect r,
 {
     ApplyCrossAxis(p, ch, axes, r);
 
+    // The strip's content item holds the layout's own root (owned by p.layout, not by the
+    // strip): it is compiled into the span between the widgets, as a nested container.
+    // A layout with no valid tree (manual coordinates, FAILED) leaves its zones untouched.
+    if (ch.stripContent) {
+        p.widgets.bandL = r.x;
+        p.widgets.bandR = r.x + r.w;
+        if (p.layout.validateOk && p.layout.type != LayoutType::Unset)
+            CompileLayoutNode(p, p.layout, r, depth + 1, gridCoord, parentIdx,
+                              &ch, &parentLayout, childIdx, debugTarget);
+        return;
+    }
+
     // Debug overlay capture: a leaf records its final rect; a container's
     // rect is recorded by CompileLayoutNode at the start of recursion.
     if (!ch.nested) {
@@ -167,6 +180,7 @@ static void BindChildRect(DisplayProfile& p, const LayoutChild& ch, Rect r,
         d.type        = LayoutType::Unset;  // leaf marker
         d.depth       = depth;
         d.zoneId      = ch.zoneId;
+        d.widget      = ch.widget;
         d.isContainer = false;
         d.gridCol     = gridCoord.col;
         d.gridRow     = gridCoord.row;
@@ -188,6 +202,18 @@ static void BindChildRect(DisplayProfile& p, const LayoutChild& ch, Rect r,
                           &ch, &parentLayout, childIdx, debugTarget);
         return;
     }
+    // A brand or clock item: where the renderer and the editor find the widget. An item past
+    // the strip's end (the brand and clock wider than the strip) is cut there, like any
+    // overflow, so nothing draws off the strip; one wholly past it is not shown.
+    if (ch.widget != StripWidget::None) {
+        CompiledWidget& w = (ch.widget == StripWidget::Brand) ? p.widgets.brand : p.widgets.clock;
+        const float left  = std::max(r.x, 0.0f);
+        const float right = std::min(r.x + r.w, p.widgets.stripW);
+        w.shown = right > left;
+        w.x = left; w.y = r.y; w.w = std::max(0.0f, right - left); w.h = r.h;
+        w.ownHeight = ch.h.IsFixed() || ch.margin.top != 0.0f || ch.margin.bottom != 0.0f;
+        return;
+    }
     ZoneConfig* z = FindZoneById(p, ch.zoneId);
     if (!z) return;  // closed-mapping should prevent this; defensive.
     z->x = r.x; z->y = r.y; z->width = r.w; z->height = r.h;
@@ -201,11 +227,11 @@ static void BindChildRect(DisplayProfile& p, const LayoutChild& ch, Rect r,
 static void ApplyCrossAxis(DisplayProfile& p, const LayoutChild& ch,
                            AlignAxes axes, Rect& r)
 {
-    const bool clipW = ch.hasWidth  && (axes == AlignAxes::Column || axes == AlignAxes::Grid);
-    const bool clipH = ch.hasHeight && (axes == AlignAxes::Row    || axes == AlignAxes::Grid);
+    const bool clipW = ch.w.IsFixed() && (axes == AlignAxes::Column || axes == AlignAxes::Grid);
+    const bool clipH = ch.h.IsFixed() && (axes == AlignAxes::Row    || axes == AlignAxes::Grid);
 
     if (clipW) {
-        float w = ch.width;
+        float w = ch.w.value;
         if (w > r.w + 0.5f) {
             wchar_t m[256];
             _snwprintf_s(m, _TRUNCATE, L"layout child '%ls' width %.1f exceeds available %.1f — clamped",
@@ -223,7 +249,7 @@ static void ApplyCrossAxis(DisplayProfile& p, const LayoutChild& ch,
         r.w  = w;
     }
     if (clipH) {
-        float h = ch.height;
+        float h = ch.h.value;
         if (h > r.h + 0.5f) {
             wchar_t m[256];
             _snwprintf_s(m, _TRUNCATE, L"layout child '%ls' height %.1f exceeds available %.1f — clamped",
@@ -244,7 +270,7 @@ static void ApplyCrossAxis(DisplayProfile& p, const LayoutChild& ch,
 
 // Row / column share the same algorithm modulo axis. axisIsX = true for row.
 //
-//   1. Sum fixed sizes (children with hasSize) and flex weights (hasFlex).
+//   1. Sum the Fixed main sizes and the Fill weights.
 //   2. Available flex space = max(0, container.major - Σsize - (n-1)·gap).
 //   3. Emit overflow warning if Σsize + Σgap > container along the major axis.
 //   4. Walk children in declaration order; advance cursor by each child's size + gap.
@@ -262,12 +288,18 @@ static void CompileLinear(DisplayProfile& p, const ProfileLayout& pl, Rect conta
     const float majorLen = axisIsX ? container.w : container.h;
     const float crossLen = axisIsX ? container.h : container.w;
 
+    // A child's margins along the axis are room it keeps, Fixed whatever its size; across
+    // the axis they shrink the extent it gets.
+    auto marginBefore = [axisIsX](const LayoutChild& c) { return axisIsX ? c.margin.left  : c.margin.top;    };
+    auto marginAfter  = [axisIsX](const LayoutChild& c) { return axisIsX ? c.margin.right : c.margin.bottom; };
     float sumFixed = 0.0f;
     float sumFlex  = 0.0f;
     int   nFlex    = 0;
     for (const auto& ch : pl.children) {
-        if (ch.hasSize) sumFixed += ch.size;
-        if (ch.hasFlex) { sumFlex += ch.flex; ++nFlex; }
+        const AxisSize& m = axisIsX ? ch.w : ch.h;
+        if (m.IsFixed()) sumFixed += m.value;
+        else             { sumFlex += m.value; ++nFlex; }
+        sumFixed += marginBefore(ch) + marginAfter(ch);
     }
     const int   n        = (int)pl.children.size();
     // Row containers consume columnGap (X stride between siblings); Column containers
@@ -277,49 +309,55 @@ static void CompileLinear(DisplayProfile& p, const ProfileLayout& pl, Rect conta
     const float totalGap = (n > 0) ? (float)(axisGap * (n - 1)) : 0.0f;
     float       aFlex    = std::max(0.0f, majorLen - sumFixed - totalGap);
 
-    // V15-3 — Flag.A squeeze (GLOBAL). When fixed-size siblings + gaps exceed container
-    // along the major axis, scale every fixed-size child proportionally so the row / column
-    // fits within majorLen. Authored ch.size is UNTOUCHED on the LayoutChild — squeeze is a
-    // per-recompile derivation only. On egress (subsequent cross-container move), the
-    // unsqueezed authored value re-emerges in the new container.
-    //
-    // It fires only via cross-container drag commit that pushes the destination over
-    // majorLen — exactly the V15 #1/#2 user defect this slice resolves.
-    //
-    // Flex children at aFlex=0 collapse to zero major (pre-V15-3 behavior preserved at this
-    // edge): when squeeze applies, the fixed pool consumes the entire available major, so
-    // any flex child gets zero leftover. V15-4 will reject drops that produce any child
-    // below kMinLeafReadableHeightPx; V15-3 ships the squeeze unconditionally (R3 —
-    // squeeze, not reject).
-    float squeezeRatio = 1.0f;
-    const bool squeezeActive = (sumFixed + totalGap > majorLen + 0.5f);
-    if (squeezeActive) {
-        const float availForFixed = std::max(0.0f, majorLen - totalGap);
-        squeezeRatio = (sumFixed > 0.0f) ? availForFixed / sumFixed : 1.0f;
+    // Fixed sizes are exact, in rows and columns alike: they never shrink. When Fixed sizes
+    // + gaps overflow the container, Fixed keep their size, Fill get 0, and the overflow is
+    // cut at the container's inner edge (RecordOverflowClips), the widget edge or the strip
+    // end. (Until 2026-12-15 an overflowing row or column scaled its Fixed children down to
+    // fit, so the file and the screen disagreed.)
+    constexpr float kOverflowTolerancePx = 0.5f;   // under half a pixel is rounding
+    const bool overflow = (sumFixed + totalGap > majorLen + kOverflowTolerancePx);
+    if (overflow) {
         aFlex = 0.0f;
         wchar_t m[256];
-        _snwprintf_s(m, _TRUNCATE,
-            L"layout %ls: fixed sizes + gaps (%.1f) exceed container (%.1f) — squeezed to fit (ratio=%.3f)",
-            axisIsX ? L"row" : L"column",
-            sumFixed + totalGap, majorLen, squeezeRatio);
+        if (&pl == &p.strip) {
+            // The strip's only Fixed items are the brand and clock: say so in plain words.
+            DescribeStripOverflow(p, sumFixed + totalGap, majorLen, m, _countof(m));
+        } else {
+            _snwprintf_s(m, _TRUNCATE,
+                L"layout %ls: fixed sizes + gaps (%.1f) exceed container (%.1f) — %.1f px cut off",
+                axisIsX ? L"row" : L"column",
+                sumFixed + totalGap, majorLen, sumFixed + totalGap - majorLen);
+        }
         EmitWarning(p, m);
     }
-    if (nFlex > 0 && aFlex <= 0.0f && !squeezeActive) {
+    if (nFlex > 0 && aFlex <= 0.0f && !overflow) {
         EmitWarning(p, axisIsX
             ? std::wstring(L"row layout has flex children but no leftover space (flex children get 0)")
             : std::wstring(L"column layout has flex children but no leftover space (flex children get 0)"));
     }
 
     const AlignAxes axes = axisIsX ? AlignAxes::Row : AlignAxes::Column;
+    // Child edges along the major axis are whole pixels, rounded from the running total
+    // (edge = round(accumulated)), so neighbors share the exact same edge and no
+    // half-covered column shows between them.
+    const float origin = axisIsX ? container.x : container.y;
     float cursor = 0.0f;
     for (const auto& ch : pl.children) {
+        const AxisSize& m = axisIsX ? ch.w : ch.h;
         float major = 0.0f;
-        if      (ch.hasSize)                     major = ch.size * squeezeRatio;
-        else if (ch.hasFlex && sumFlex > 0.0f)   major = (ch.flex / sumFlex) * aFlex;
+        if      (m.IsFixed())     major = m.value;
+        else if (sumFlex > 0.0f)  major = (m.value / sumFlex) * aFlex;
 
+        cursor += marginBefore(ch);
+        const float startEdge = std::round(origin + cursor);
+        const float endEdge   = std::round(origin + cursor + major);
+        const float snapped   = endEdge - startEdge;
+        const float crossBefore = axisIsX ? ch.margin.top    : ch.margin.left;
+        const float crossAfter  = axisIsX ? ch.margin.bottom : ch.margin.right;
+        const float crossSize   = std::max(0.0f, crossLen - crossBefore - crossAfter);
         Rect childRect = axisIsX
-            ? Rect{ container.x + cursor, container.y, major,    crossLen }
-            : Rect{ container.x,          container.y + cursor, crossLen, major };
+            ? Rect{ startEdge,                 container.y + crossBefore, snapped,   crossSize }
+            : Rect{ container.x + crossBefore, startEdge,                 crossSize, snapped   };
 
         // build the rationale at the point where we know the sizing context. Format:
         //   "row[1/3] size=200px | cross: ..."
@@ -327,35 +365,23 @@ static void CompileLinear(DisplayProfile& p, const ProfileLayout& pl, Rect conta
         //   "row[2/3] flex=2/5 of 800.0px leftover = 320.0px | cross: ..."
         wchar_t rbuf[320];
         const int childIdx = (int)(&ch - pl.children.data());
-        if (ch.hasSize) {
-            // V15-3 — when squeeze is active, surface both the authored value and the
-            // squeezed render value so the inspector readout matches what's on screen.
-            // Pre-V15-3 single-value format preserved on the non-squeeze path
-            // (steady-state, no behavior change).
-            if (squeezeActive) {
-                _snwprintf_s(rbuf, _TRUNCATE, L"%ls[%d/%d] size=%.0fpx (squeezed %.1fpx, ratio=%.3f) | %ls",
-                           axisIsX ? L"row" : L"column",
-                           childIdx + 1, (int)pl.children.size(),
-                           ch.size, major, squeezeRatio,
-                           DescribeCrossAxis(ch, axes, container.w, container.h).c_str());
-            } else {
-                _snwprintf_s(rbuf, _TRUNCATE, L"%ls[%d/%d] size=%.0fpx | %ls",
-                           axisIsX ? L"row" : L"column",
-                           childIdx + 1, (int)pl.children.size(),
-                           ch.size,
-                           DescribeCrossAxis(ch, axes, container.w, container.h).c_str());
-            }
+        if (m.IsFixed()) {
+            _snwprintf_s(rbuf, _TRUNCATE, L"%ls[%d/%d] size=%.0fpx | %ls",
+                       axisIsX ? L"row" : L"column",
+                       childIdx + 1, (int)pl.children.size(),
+                       m.value,
+                       DescribeCrossAxis(ch, axes, container.w, container.h).c_str());
         } else {
             _snwprintf_s(rbuf, _TRUNCATE, L"%ls[%d/%d] flex=%.0f/%.0f of %.1fpx leftover = %.1fpx | %ls",
                        axisIsX ? L"row" : L"column",
                        childIdx + 1, (int)pl.children.size(),
-                       ch.flex, sumFlex, aFlex, major,
+                       m.value, sumFlex, aFlex, snapped,
                        DescribeCrossAxis(ch, axes, container.w, container.h).c_str());
         }
 
         BindChildRect(p, ch, childRect, depth, axes, kNoGridCoord, parentIdx, rbuf,
                       pl, childIdx, debugTarget);
-        cursor += major + (float)axisGap;
+        cursor += major + marginAfter(ch) + (float)axisGap;
     }
 }
 
@@ -425,11 +451,12 @@ static void CompileGrid(DisplayProfile& p, const ProfileLayout& pl, Rect contain
             if (cursorC >= cols) { cursorC = 0; ++cursorR; }
         }
 
+        // A child's margins keep room inside its cells on each side.
         Rect childRect{
-            container.x + placedC * (colW + columnGap),
-            container.y + placedR * (rowH + rowGap),
-            ch.colSpan * colW + (ch.colSpan - 1) * columnGap,
-            ch.rowSpan * rowH + (ch.rowSpan - 1) * rowGap
+            container.x + placedC * (colW + columnGap) + ch.margin.left,
+            container.y + placedR * (rowH + rowGap)    + ch.margin.top,
+            ch.colSpan * colW + (ch.colSpan - 1) * columnGap - ch.margin.left - ch.margin.right,
+            ch.rowSpan * rowH + (ch.rowSpan - 1) * rowGap    - ch.margin.top  - ch.margin.bottom
         };
 
         // rationale. Format:
@@ -604,6 +631,199 @@ void CompileLayoutNode(DisplayProfile& p, const ProfileLayout& pl, Rect containe
     }
 }
 
+// Rows and columns never shrink Fixed sizes, so a zone can stick out past the inner edge of a
+// container it sits in. Its clip is the overlap of every ancestor's inner rect; a zone that
+// fits gets none (zones are reset each compile, so a fix in the file clears it).
+static void RecordOverflowClips(DisplayProfile& p, const std::vector<LayoutDebugRect>& rects)
+{
+    constexpr float kClipTolerancePx = 0.5f;   // under half a pixel is rounding
+    for (auto& z : p.zones) z.clipped = false;
+    for (const auto& d : rects) {
+        if (d.isContainer || d.zoneId.empty()) continue;
+        float l = d.outerX, r = d.outerX + d.outerW;
+        float t = d.outerY, b = d.outerY + d.outerH;
+        for (int a = d.parentIdx; a >= 0 && a < (int)rects.size(); a = rects[a].parentIdx) {
+            l = std::max(l, rects[a].innerX);
+            r = std::min(r, rects[a].innerX + rects[a].innerW);
+            t = std::max(t, rects[a].innerY);
+            b = std::min(b, rects[a].innerY + rects[a].innerH);
+        }
+        if (l <= d.outerX + kClipTolerancePx && r >= d.outerX + d.outerW - kClipTolerancePx &&
+            t <= d.outerY + kClipTolerancePx && b >= d.outerY + d.outerH - kClipTolerancePx) continue;
+        if (ZoneConfig* z = FindZoneById(p, d.zoneId)) {
+            z->clipped    = true;
+            z->clipLeft   = l;
+            z->clipRight  = std::max(l, r);
+            z->clipTop    = t;
+            z->clipBottom = std::max(t, b);
+        }
+    }
+}
+
+// ─── The strip ──────────────────────────────────────────────
+// The compiled tree's root is the stored strip (DisplayProfile::strip): the artboard's size,
+// holding the brand and clock items and the content item (the layout's own root). It is read
+// as it is; nothing here rebuilds it. A format 1 file's widget keys became its items on load
+// (config_parse).
+//
+// The widget gap (the item's "gap") is not geometry: zones start at the widget's edge and only
+// resting text keeps that gap (Render), so it is not a margin here.
+
+// Room the brand and clock items take along the strip, margins included (the strip's
+// overflow note), and which way each widget's inner edge faces: a widget before the content
+// item faces right. A widget off the strip keeps the end it remembers.
+static void PrepareStripWidgets(DisplayProfile& p, float winW)
+{
+    p.widgets = CompiledWidgets{};
+    p.widgets.brand.facesRight = p.brandChrome.side == WidgetSide::Left;
+    p.widgets.clock.facesRight = p.clockChrome.side == WidgetSide::Left;
+    const ProfileLayout& s = p.strip;
+    const bool across = s.type != LayoutType::Column;
+    const bool hasContent = StripContentIndex(p) >= 0;
+    bool beforeContent = true;
+    float need = 0.0f;
+    for (const LayoutChild& c : s.children) {
+        if (c.stripContent) { beforeContent = false; continue; }
+        if (c.widget == StripWidget::None) continue;
+        CompiledWidget& w = (c.widget == StripWidget::Brand) ? p.widgets.brand : p.widgets.clock;
+        if (hasContent) w.facesRight = beforeContent;
+        const AxisSize& main = across ? c.w : c.h;
+        if (main.IsFixed()) need += main.value;
+        need += across ? c.margin.left + c.margin.right : c.margin.top + c.margin.bottom;
+    }
+    p.widgets.stripW = winW;
+    p.widgets.needW  = need;
+}
+
+bool RootJoinsStrip(const DisplayProfile& p)
+{
+    const int ci = StripContentIndex(p);
+    if (ci < 0) return false;
+    const LayoutChild& content = p.strip.children[(size_t)ci];
+    if (!content.w.IsFill() || !content.h.IsFill() || content.margin != LayoutMargin{} ||
+        content.align != LayoutAlign::Start)
+        return false;
+    const ProfileLayout& L = p.layout;
+    const ProfileLayout& S = p.strip;
+    if (!IsLinearLayout(L.type)) return false;
+    bool widgets = false;
+    for (const LayoutChild& c : S.children) if (c.widget != StripWidget::None) widgets = true;
+    if (!widgets)
+        return S.padLeft == 0 && S.padRight == 0 && S.padTop == 0 && S.padBottom == 0;
+    const bool padded = L.padLeft || L.padRight || L.padTop || L.padBottom;
+    const int  gapL   = (L.type == LayoutType::Row) ? L.columnGap : L.rowGap;
+    const int  gapS   = (S.type == LayoutType::Row) ? S.columnGap : S.rowGap;
+    return L.type == S.type && gapL == gapS && !padded;
+}
+
+void DescribeStripOverflow(const DisplayProfile& p, float need, float have, wchar_t* out, size_t cap)
+{
+    bool brand = false, clock = false;   // the widget items the strip holds
+    for (const LayoutChild& c : p.strip.children) {
+        if (c.widget == StripWidget::Brand) brand = true;
+        if (c.widget == StripWidget::Clock) clock = true;
+    }
+    const wchar_t* what = (brand && clock) ? L"The brand and clock are"
+                        : brand            ? L"The brand is"
+                                           : L"The clock is";
+    _snwprintf_s(out, cap, _TRUNCATE, L"%ls wider than the strip (%.0f of %.0f px).", what, need, have);
+}
+
+// Compile the strip against the whole artboard into p.stripRects; the content item compiles
+// the layout's own root (BindChildRect) and the widget items fill p.widgets.
+static void CompileStrip(DisplayProfile& p, float winW, float winH)
+{
+    PrepareStripWidgets(p, winW);
+    p.stripRects.clear();
+    CompileLayoutNode(p, p.strip, Rect{0.0f, 0.0f, winW, winH},
+                      /*depth=*/0, kNoGridCoord, /*parentIdx=*/-1,
+                      /*owningChild=*/nullptr, /*parentOfOwner=*/nullptr, /*owningChildIdx=*/-1,
+                      p.stripRects);
+    p.widgets.valid = true;
+}
+
+// The content item's record in p.stripRects and the end of its subtree (records are in
+// depth-first order, so the subtree is the run after it whose parents are inside it).
+// Returns false when the layout's root was not compiled.
+static bool FindContentRecords(const std::vector<LayoutDebugRect>& rects, int& first, int& end,
+                               std::vector<char>& inSubtree)
+{
+    first = -1;
+    for (int i = 0; i < (int)rects.size(); ++i)
+        if (rects[(size_t)i].editChild && rects[(size_t)i].editChild->stripContent) { first = i; break; }
+    if (first < 0) return false;
+    inSubtree.assign(rects.size(), 0);
+    inSubtree[(size_t)first] = 1;
+    end = first + 1;
+    while (end < (int)rects.size()) {
+        const int par = rects[(size_t)end].parentIdx;
+        if (par < first || !inSubtree[(size_t)par]) break;
+        inSubtree[(size_t)end] = 1;
+        ++end;
+    }
+    return true;
+}
+
+// The editor's view of the compile: the layout's own root and its subtree, re-rooted (index,
+// parent and depth), with no widget items, exactly as the editor has always seen it. The
+// root's outer rect is the whole strip (the editor selects, centers and resizes the strip by
+// it); its inner rect is where its children were laid out: between the widgets, inside its
+// padding.
+static void ExtractEditorView(DisplayProfile& p, float winW, std::vector<LayoutDebugRect>& out)
+{
+    out.clear();
+    int first = -1, end = -1;
+    std::vector<char> inSubtree;
+    if (!FindContentRecords(p.stripRects, first, end, inSubtree)) return;
+    out.reserve((size_t)(end - first));
+    for (int i = first; i < end; ++i) {
+        LayoutDebugRect d = p.stripRects[(size_t)i];
+        d.depth    -= 1;
+        d.parentIdx = (i == first) ? -1 : d.parentIdx - first;
+        out.push_back(std::move(d));
+    }
+    LayoutDebugRect& root = out[0];
+    root.outerX       = 0.0f;
+    root.outerW       = winW;
+    root.editChild    = nullptr;
+    root.editParent   = &p.layout;
+    root.editChildIdx = -1;
+}
+
+// A joined root's items are the strip's own: its record merges into the strip's (the strip
+// takes its kind and gaps; its inner rect is inside both paddings, one of which is zero) and
+// its children hang straight under the strip.
+static void MergeContentIntoStrip(DisplayProfile& p)
+{
+    std::vector<LayoutDebugRect>& rects = p.stripRects;
+    int first = -1, end = -1;
+    std::vector<char> inSubtree;
+    if (!FindContentRecords(rects, first, end, inSubtree) || rects.empty()) return;
+    const LayoutDebugRect content = rects[(size_t)first];
+    LayoutDebugRect& strip = rects[0];
+    strip.type      = content.type;
+    strip.columns   = content.columns;
+    strip.rows      = content.rows;
+    strip.rowGap    = content.rowGap;
+    strip.columnGap = content.columnGap;
+    strip.rationale = content.rationale;
+    const ProfileLayout& L = p.layout;
+    const ProfileLayout& S = p.strip;
+    const int padL = L.padLeft + S.padLeft, padR = L.padRight  + S.padRight;
+    const int padT = L.padTop  + S.padTop,  padB = L.padBottom + S.padBottom;
+    strip.innerX = strip.outerX + (float)padL;
+    strip.innerY = strip.outerY + (float)padT;
+    strip.innerW = std::max(0.0f, strip.outerW - (float)(padL + padR));
+    strip.innerH = std::max(0.0f, strip.outerH - (float)(padT + padB));
+    for (int i = first + 1; i < (int)rects.size(); ++i) {
+        LayoutDebugRect& d = rects[(size_t)i];
+        if (inSubtree[(size_t)i]) d.depth -= 1;
+        if (d.parentIdx == first)     d.parentIdx = 0;
+        else if (d.parentIdx > first) d.parentIdx -= 1;
+    }
+    rects.erase(rects.begin() + first);
+}
+
 // ─── Step 5: top-level compile entry point ─────────────────
 // Pure compile work. Editor-state invalidation (g_selectedRectIdx + drag state reset) was
 // previously inline at the bottom of this function; it now lives at the editor-context call
@@ -630,27 +850,16 @@ void CompileProfileLayout(DisplayProfile& p, float winW, float winH,
     // layout-managed leaves. No LayoutChild tree exists for manual-coord, so editChild /
     // editParent / editChildIdx stay at their struct defaults (nullptr / -1). Identity
     // travels on zoneId. Out of scope here: resize handles (gated on editChild != nullptr
-    // at consumer sites) and free-drag itself. Canvas math parallels RecomputeCanvas's bbox
-    // over zone authored values, scaled into AvailableLayoutRect's chrome-aware rect so the
-    // editor outline aligns with what the renderer paints.
+    // at consumer sites) and free-drag itself. The renderer draws a zone exactly at its
+    // x/y/width/height, so the editor outline is that same rect.
     if (p.layout.type == LayoutType::Unset) {
         debugTarget.clear();
-        float cw = 0.0f, ch = 0.0f;
-        for (const auto& z : p.zones) {
-            cw = std::max(cw, z.x + z.width);
-            ch = std::max(ch, z.y + z.height);
-        }
-        if (cw <= 0.0f) cw = 1.0f;
-        if (ch <= 0.0f) ch = 1.0f;
-        const Rect avail = AvailableLayoutRect(p, winW, winH);
-        const float sx = avail.w / cw;
-        const float sy = avail.h / ch;
         for (const auto& z : p.zones) {
             LayoutDebugRect d{};
-            d.outerX = avail.x + z.x * sx;
-            d.outerY = avail.y + z.y * sy;
-            d.outerW = z.width  * sx;
-            d.outerH = z.height * sy;
+            d.outerX = z.x;
+            d.outerY = z.y;
+            d.outerW = z.width;
+            d.outerH = z.height;
             d.innerX = d.outerX; d.innerY = d.outerY;
             d.innerW = d.outerW; d.innerH = d.outerH;
             d.zoneId    = z.id;
@@ -661,61 +870,91 @@ void CompileProfileLayout(DisplayProfile& p, float winW, float winH,
             d.rowSpan   = 1;
             debugTarget.push_back(std::move(d));
         }
+        CompileStrip(p, winW, winH);   // the brand and clock (zones keep their coords)
         return;
     }
     debugTarget.clear();
-    // chrome-aware outer rect. AvailableLayoutRect returns {0,0,winW,winH} when
-    // chrome.present==false (byte-identical to pre-Slice-2 behavior), or the chrome-reduced
-    // rect otherwise.
-    Rect outer = AvailableLayoutRect(p, winW, winH);
-    CompileLayoutNode(p, p.layout,
-                      outer,
-                      /*depth=*/0, kNoGridCoord,
-                      /*parentIdx=*/-1,
-                      /*owningChild=*/nullptr,
-                      /*parentOfOwner=*/nullptr,
-                      /*owningChildIdx=*/-1,
-                      debugTarget);
+    CompileStrip(p, winW, winH);
+    ExtractEditorView(p, winW, debugTarget);
+    if (RootJoinsStrip(p)) MergeContentIntoStrip(p);
+    RecordOverflowClips(p, debugTarget);
 }
 
-// strip-reservation rule (option A from the audit). Chrome regions declare arbitrary
-// x/y/w/h for visual placement, but the layout solver reserves a FULL-window-height strip
-// at the chrome's edge. This keeps the layout compiler operating on a rectangle (no L-shape
-// handling) while still respecting chrome's WIDTH reservation. The renderer paints chrome
-// at the declared rect, so visually chrome can be shorter than full height — the cost is
-// that the bottom-of-strip area is reserved but invisible.
-//
-// Only chrome.brand reserves on the LEFT; chrome.clock reserves on the RIGHT. The
-// reservation requires hasRect && visible && width > 0. Hidden or rect-less regions reserve
-// nothing — they fall through to canonical implicit chrome behavior, which preserves the
-// legacy "static zones span under chrome" semantics.
-//
-// The brand.marginRight gap from g_cfg.layout.brand isn't applied here — that's a
-// render-time gap between brand and the carousel, used by ZoneActualRect's carouselX
-// computation. Layout reservation treats the strip as starting AT chrome.brand.right; the
-// marginRight gap remains a render-time concern (consistent with how today's implicit
-// chrome handles it). A future slice can revisit this if the gap-vs-reservation mismatch
-// causes practical issues.
-Rect AvailableLayoutRect(const DisplayProfile& p, float winW, float winH)
+void CompileStripOnly(DisplayProfile& p, float winW, float winH)
 {
-    if (winW <= 0.0f || winH <= 0.0f) return Rect{0.0f, 0.0f, winW, winH};
-    if (!p.chrome.present)            return Rect{0.0f, 0.0f, winW, winH};
+    if (winW <= 0.0f || winH <= 0.0f) return;
+    CompileStrip(p, winW, winH);
+}
 
-    float leftStrip  = 0.0f;
-    float rightStrip = 0.0f;
-    if (p.chrome.brand.hasRect && p.chrome.brand.visible && p.chrome.brand.width > 0.0f)
-        leftStrip = p.chrome.brand.width;
-    if (p.chrome.clock.hasRect && p.chrome.clock.visible && p.chrome.clock.width > 0.0f)
-        rightStrip = p.chrome.clock.width;
+float StripWidgetWidth(const DisplayProfile& p, StripWidget w)
+{
+    const LayoutChild* c = FindStripWidget(p, w);
+    if (!c || !c->w.IsFixed()) return 0.0f;
+    return std::round(std::max(0.0f, c->w.value));   // widget edges are whole pixels
+}
 
-    float reservedW = leftStrip + rightStrip;
-    if (reservedW >= winW) {
-        // Degenerate: chrome consumes the entire width. Return a zero-width
-        // available rect rather than negative; the layout solver will produce
-        // collapsed zones, which is the correct visible behavior.
-        return Rect{leftStrip, 0.0f, 0.0f, winH};
-    }
-    return Rect{leftStrip, 0.0f, winW - reservedW, winH};
+static bool FindWidgetShadowKey(const EffectsConfig& fx, const wchar_t* key, WidgetShadow& out)
+{
+    auto it = fx.regionShadows.find(key);
+    if (it == fx.regionShadows.end() || !it->second.explicitConfig) return false;
+    out = { it->second.enabled && it->second.width > 0.0f, it->second.width, it->second.alpha, true };
+    return true;
+}
+
+// No key: off (a format 1 layout's older keys were carried into the key on load).
+static WidgetShadow WidgetShadowOff()
+{
+    const RegionShadow defaults;
+    return { false, defaults.width, defaults.alpha, false };
+}
+
+WidgetShadow ResolveBrandShadow(const DisplayProfile& /*p*/, const EffectsConfig& fx)
+{
+    WidgetShadow s{};
+    if (FindWidgetShadowKey(fx, L"brand", s)) return s;
+    return WidgetShadowOff();
+}
+
+WidgetShadow ResolveClockShadow(const DisplayProfile& /*p*/, const EffectsConfig& fx)
+{
+    WidgetShadow s{};
+    if (FindWidgetShadowKey(fx, L"clock", s)) return s;
+    return WidgetShadowOff();
+}
+
+// ─── Widget fades ────────────────────────────────────────────
+
+static bool FindWidgetFadeKey(const EffectsConfig& fx, const wchar_t* key, WidgetFade& out)
+{
+    auto it = fx.regionFades.find(key);
+    if (it == fx.regionFades.end() || !it->second.explicitConfig) return false;
+    out = { it->second.enabled && it->second.width > 0.0f, it->second.width, true };
+    return true;
+}
+
+WidgetFade ResolveBrandFade(const DisplayProfile& /*p*/, const EffectsConfig& fx)
+{
+    WidgetFade f{};
+    if (FindWidgetFadeKey(fx, L"brand", f)) return f;
+    return { false, kDefaultFadeWidth, false };
+}
+
+WidgetFade ResolveClockFade(const DisplayProfile& /*p*/, const EffectsConfig& fx)
+{
+    WidgetFade f{};
+    if (FindWidgetFadeKey(fx, L"clock", f)) return f;
+    return { false, kDefaultFadeWidth, false };   // as the brand (older keys: see the header)
+}
+
+const RegionFade* FindZoneFade(const EffectsConfig& fx, const std::wstring& role,
+                               const std::wstring& id)
+{
+    auto it = fx.regionFades.find(role);
+    if (it == fx.regionFades.end() && id != role) it = fx.regionFades.find(id);
+    if (it == fx.regionFades.end()) return nullptr;
+    const RegionFade& rf = it->second;
+    if (!rf.explicitConfig || !rf.enabled || rf.width <= 0.0f) return nullptr;
+    return &rf;
 }
 
 }  // namespace LayoutCompile

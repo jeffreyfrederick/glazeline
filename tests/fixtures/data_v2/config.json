@@ -1,0 +1,26 @@
+{
+  "global": {
+    "window": {
+      "min_width":     320,
+      "resize_border": 6,
+      "snap_distance": 30,
+      "defaults": {
+        "snap_enabled":  true,
+        "always_on_top": false
+      }
+    },
+
+    "spacing": {
+      "badge": {
+        "padding":       { "x": 8, "y": 5 },
+        "corner_radius": 14,
+        "gap":           { "left": 40, "right": 12 }
+      },
+      "text_gap": 40
+    },
+
+    "runtime_window": { "width": 800, "height": 40 }
+  }
+
+
+}

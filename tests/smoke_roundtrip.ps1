@@ -5,9 +5,9 @@
 # window, no message loop). The gate inside the exe exercises the serializer's two
 # load-bearing properties end-to-end:
 #
-#   G1 (round-trip equivalence): parse(serialize(parse(content.scl)))
+#   G1 (round-trip equivalence): parse(serialize(parse(content.gzl)))
 #                                produces a Zone tree equivalent to
-#                                parse(content.scl), AND the captured
+#                                parse(content.gzl), AND the captured
 #                                header matches verbatim.
 #
 #   G2 (idempotence):            serialize round 2 == serialize round 1
@@ -18,9 +18,9 @@
 #   0  PASS (both gates green)
 #   3  G1 mismatch (round-trip equivalence violated)
 #   4  G2 mismatch (idempotence byte-diff between serializations)
-#   5  setup failure (can't open content.scl, can't write temp file)
+#   5  setup failure (can't open content.gzl, can't write temp file)
 #
-# The gate intentionally leaves fixtures/data/_roundtrip_tmp.scl behind on success for
+# The gate intentionally leaves fixtures/data/_roundtrip_tmp.gzl behind on success for
 # visual inspection (format / CRLF / indent / attribute order / preserved header). Add it
 # to .gitignore if you commit.
 #
@@ -53,6 +53,6 @@ switch ($exitCode) {
     0 { Write-Output "PASS: content roundtrip -- G1 (equivalence) + G2 (idempotence) green"; exit 0 }
     3 { Write-Output "FAIL: G1 round-trip mismatch -- serializer broke parse equivalence"; exit 1 }
     4 { Write-Output "FAIL: G2 idempotence -- second serialization differs from first"; exit 1 }
-    5 { Write-Output "FAIL: setup -- cannot open content.scl or write temp file"; exit 2 }
+    5 { Write-Output "FAIL: setup -- cannot open content.gzl or write temp file"; exit 2 }
     default { Write-Output "FAIL: unexpected exit code $exitCode"; exit 2 }
 }

@@ -38,11 +38,19 @@
 #                    Get-FieldRect / Get-HeaderRect return); translates
 #                    via ClientToScreen so the crop matches the rect the
 #                    inspector trace named.
+#   Get-StripLayout  $TracePath
+#                    The newest zone-rect / zone-drawn block plus the brand
+#                    and clock chrome-rects and the zoom (see its comment).
 #   Expect-Trace     $TracePath $Pattern [$VName]
 #   Refute-Trace     $TracePath $Pattern [$VName]
 #                    Assertion helpers. Both print a labeled PASS/FAIL
 #                    line and return $true/$false so the scenario can
 #                    collect results and emit a summary.
+#   Sync-Editor      $Hwnd                 wait until the editor has handled
+#                    everything posted so far and its rects are still
+#   Wait-Trace       $TracePath $Pattern [-Since N]   wait for a trace line
+#   Wait-Until       { condition }          wait for anything else
+#                    (see "Waiting on the app instead of sleeping")
 # ──────────────────────────────────────────────────────────────────────
 
 # P/Invoke surface for synthetic Win32 input + screen-region capture.
@@ -69,18 +77,6 @@ public static class SmokeP {
     [DllImport("user32.dll")]
     public static extern IntPtr SetForegroundWindow(IntPtr h);
 
-    // dock title verification. The dock's title
-    // string ("Edit content — <zoneId>") is the provable-hit
-    // signal for content-edit scenarios: a successful AttachTo
-    // Dock + DockOpen sets it via the DockWindowDescriptor's
-    // title field, so a title-match against the expected zone-id
-    // fragment is the "the c2 code path was reached" assertion
-    // the v6 vacuous-gate lesson codified. Returns the character
-    // count written; the caller wraps in a StringBuilder pattern
-    // (mirrors GetClassName / GetWindowText idioms).
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
-    public static extern int GetWindowTextW(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
-
     // Capture-primitive plumbing. GetWindowRect for full-window snapshots;
     // ClientToScreen translates a client-coord trace rect (Get-FieldRect /
     // Get-HeaderRect output) into the screen coords CopyFromScreen needs.
@@ -89,26 +85,12 @@ public static class SmokeP {
     [DllImport("user32.dll")]
     public static extern bool ClientToScreen(IntPtr h, ref POINT p);
 
-    // SendInput + foreground verification ─────────────
-    // Synthetic-keyboard-input plumbing for modifier-key combos that
-    // PostMessage can't deliver (PostMessage doesn't update the
-    // GetKeyState table that main.cpp:4097's Ctrl+Shift+D handler reads
-    // via GetKeyState(VK_CONTROL) & 0x8000). SendInput goes through the
-    // hardware-input path and DOES update GetKeyState. Hazards:
-    //   1. SendInput delivers to whatever window is FOREGROUND, not to
-    //      a specific HWND target. Send-KeyCombo verifies foreground
-    //      before any inject (INFRA-exit if foreground can't be
-    //      acquired) so Ctrl+Shift+D never sprays into arbitrary apps.
-    //   2. Mid-combo death (throw, ctrl+C) between modifier-down and
-    //      modifier-up leaves Ctrl/Shift stuck for the next foreground
-    //      app. Send-KeyCombo wraps the down/up sequence in try/finally
-    //      so modifier-up always fires.
+    // SendInput: real keyboard input, for the Alt tap in Request-Foreground. It goes to the
+    // foreground window, not to a chosen HWND.
     [DllImport("user32.dll")]
     public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")]
-    public static extern bool IsWindowEnabled(IntPtr h);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT  { public int Left, Top, Right, Bottom; }
@@ -157,6 +139,27 @@ public static class SmokeP {
 }
 '@ -ErrorAction SilentlyContinue
 
+# The top-level window of a class that belongs to one process (FindWindow alone returns
+# whichever window of that class it meets first).
+Add-Type -ErrorAction SilentlyContinue @'
+using System;
+using System.Runtime.InteropServices;
+public static class SmokeWin {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    public static IntPtr FindForProcess(string cls, uint pid) {
+        IntPtr h = IntPtr.Zero;
+        while ((h = FindWindowExW(IntPtr.Zero, h, cls, null)) != IntPtr.Zero) {
+            uint p; GetWindowThreadProcessId(h, out p);
+            if (p == pid) return h;
+        }
+        return IntPtr.Zero;
+    }
+}
+'@
+
 # System.Drawing for Bitmap + Graphics.CopyFromScreen. Loaded once at
 # helper-import time so capture helpers don't pay a per-call Add-Type.
 Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
@@ -175,7 +178,6 @@ $script:MK_LBUTTON     = 0x0001
 $script:WM_APP            = 0x8000
 $script:WM_APP_TEST_UNDO  = 0x8001   # WM_APP + 1
 $script:WM_APP_TEST_REDO  = 0x8002   # WM_APP + 2
-$script:WM_APP_TEST_DOCK  = 0x8003   # WM_APP + 3 (dock-open dispatch)
 $script:VK_RETURN      = 0x0D
 $script:VK_ESCAPE      = 0x1B
 $script:VK_TAB         = 0x09
@@ -187,11 +189,9 @@ $script:VK_BACK        = 0x08
 $script:VK_DELETE      = 0x2E
 $script:VK_HOME        = 0x24
 $script:VK_END         = 0x23
-# modifier keys + dock keybind primary. Used by Send-KeyCombo for Ctrl+Shift+D dispatch
-# (PostMessage can't deliver — see SmokeP doc-comment).
+# Modifier keys. PostMessage can't make them count as held (GetKeyState).
 $script:VK_SHIFT       = 0x10
 $script:VK_CONTROL     = 0x11
-$script:VK_D           = 0x44
 
 # Globalize for scenarios that dot-source.
 $Global:WM_LBUTTONDOWN = $script:WM_LBUTTONDOWN
@@ -214,7 +214,112 @@ $Global:VK_HOME        = $script:VK_HOME
 $Global:VK_END         = $script:VK_END
 $Global:VK_SHIFT       = $script:VK_SHIFT
 $Global:VK_CONTROL     = $script:VK_CONTROL
-$Global:VK_D           = $script:VK_D
+
+# ─── Waiting on the app instead of sleeping ───────────────────────────
+# Tests wait for the line the app writes when something has happened, not for a fixed time.
+#   Get-TraceMark  $TracePath            the trace's length now; pass it as -Since so a wait
+#                                         only sees lines written after this point
+#   Wait-Trace     $TracePath $Pattern [-Since N] [-TimeoutMs N] [-Count N] [-NoThrow]
+#                  polls the trace for a line matching $Pattern (written after -Since) and
+#                  returns the newest match's $Matches. On timeout it prints a WAIT TIMEOUT line
+#                  and throws (the test fails), or with -NoThrow returns $null.
+#   Sync-Editor    $Hwnd [-TimeoutMs N]
+#                  posts the test sync key (F24 key-up, GLAZELINE_INSPECTOR_TRACE only) and
+#                  waits for its "[test] sync n=N" answer: every message posted before it is
+#                  handled, a whole frame has been drawn since, and the trace has gone quiet
+#                  (no rect still moving). Throws on timeout like Wait-Trace.
+#   Wait-Until     { condition } [-TimeoutMs N] [-What text] [-NoThrow]
+#                  polls a script block until it returns true (files written, pixels shown).
+$script:TRACE_POLL_MS = 20   # how often waits look again
+
+function Get-TraceMark {
+    param([Parameter(Mandatory=$true)][string]$TracePath)
+    if (-not (Test-Path $TracePath)) { return [long]0 }
+    return [long]([System.IO.FileInfo]::new($TracePath).Length)
+}
+
+# The complete lines written to the trace after byte $Since.
+function Read-TraceSince([string]$TracePath, [long]$Since) {
+    if (-not (Test-Path $TracePath)) { return @() }
+    $fs = [System.IO.File]::Open($TracePath, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        if ($fs.Length -le $Since) { return @() }
+        $fs.Seek($Since, 'Begin') | Out-Null
+        $buf = New-Object byte[] ($fs.Length - $Since)
+        $n = $fs.Read($buf, 0, $buf.Length)
+    } finally { $fs.Dispose() }
+    $text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $n)
+    $end = $text.LastIndexOf("`n")
+    if ($end -lt 0) { return @() }
+    return $text.Substring(0, $end).Split("`n") | ForEach-Object { $_.TrimEnd("`r") }
+}
+
+function Wait-Trace {
+    param(
+        [Parameter(Mandatory=$true)][string]$TracePath,
+        [Parameter(Mandatory=$true)][string]$Pattern,
+        [long]$Since = 0,
+        [int]$TimeoutMs = 5000,
+        [int]$Count = 1,
+        [switch]$NoThrow
+    )
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    while ($true) {
+        $found = 0; $last = $null
+        foreach ($line in (Read-TraceSince $TracePath $Since)) {
+            if ($line -match $Pattern) { ++$found; $last = $Matches.Clone() }
+        }
+        if ($found -ge $Count) { return $last }
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Milliseconds $script:TRACE_POLL_MS   # poll interval
+    }
+    $msg = "WAIT TIMEOUT: /$Pattern/ x$Count not in the trace within $TimeoutMs ms ($TracePath)"
+    Write-Host "  $msg"
+    if ($NoThrow) { return $null }
+    throw $msg
+}
+
+function Wait-Until {
+    param(
+        [Parameter(Mandatory=$true)][scriptblock]$Condition,
+        [int]$TimeoutMs = 5000,
+        [string]$What = "condition",
+        [switch]$NoThrow
+    )
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    while ($true) {
+        if (& $Condition) { return $true }
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Milliseconds $script:TRACE_POLL_MS   # poll interval
+    }
+    $msg = "WAIT TIMEOUT: $What not met within $TimeoutMs ms"
+    Write-Host "  $msg"
+    if ($NoThrow) { return $false }
+    throw $msg
+}
+
+# Editors booted by Boot-Editor in this process: window -> @{ Trace; N } for Sync-Editor.
+if ($null -eq $Global:GlzSync) { $Global:GlzSync = @{} }
+$script:VK_F24 = 0x87
+
+function Sync-Editor {
+    param([Parameter(Mandatory=$true)][IntPtr]$Hwnd, [int]$TimeoutMs = 5000)
+    $s = $Global:GlzSync[[int64]$Hwnd]
+    if ($null -eq $s) { throw "Sync-Editor: no editor booted for this window" }
+    $s.N++
+    $mark = Get-TraceMark $s.Trace
+    # Key-up only: lParam bit 31 (transition) and 30 (was down) set, repeat count 1.
+    [SmokeP]::PostMessageW($Hwnd, $script:WM_KEYUP, [IntPtr]$script:VK_F24, [IntPtr]0xC0000001) | Out-Null
+    $null = Wait-Trace -TracePath $s.Trace -Pattern ("^\[test\] sync n=" + $s.N + "$") -Since $mark -TimeoutMs $TimeoutMs
+}
+
+# After input: Sync-Editor when this process booted the window (Boot-Editor), else the fixed
+# pause the helper always had (a window started some other way has no sync bookkeeping).
+function Settle-Editor {
+    param([IntPtr]$Hwnd, [int]$FallbackMs)
+    if ($Global:GlzSync.ContainsKey([int64]$Hwnd)) { Sync-Editor -Hwnd $Hwnd }
+    else { Start-Sleep -Milliseconds $FallbackMs }   # no sync for this window: the old pause
+}
 
 function MakeLParam([int]$x, [int]$y) {
     return [IntPtr](($y -shl 16) -bor ($x -band 0xFFFF))
@@ -225,19 +330,33 @@ function Boot-Editor {
         [Parameter(Mandatory=$true)][string]$ProfileName,
         [Parameter(Mandatory=$true)][string]$TracePath,
         [int]$WindowW = 1920,
-        [int]$WindowH = 600
+        [int]$WindowH = 600,
+        # The editor starts with Overlay off and the strip centered and fitted. Older scripts
+        # find zones by Overlay's name tabs and click fixed screen positions, so by default
+        # the harness turns Overlay on and keeps the old placement (100%, top left).
+        # -AutoFit boots with the real placement; -NoOverlay with Overlay off.
+        [switch]$AutoFit,
+        [switch]$NoOverlay,
+        # -DeveloperView boots with Developer view on (ids, flex and pixel math, fps).
+        [switch]$DeveloperView,
+        # -DataDir reads and writes another copy of the data (GLAZELINE_DATA_DIR) instead of
+        # fixtures\data. Never point it at assets.
+        [string]$DataDir
     )
     $here = $PSScriptRoot
     $exe  = (Resolve-Path (Join-Path $here "..\build\glazeline.exe")).Path
     $settingsPath = Join-Path $here "fixtures\data\settings.json"
+    if ($DataDir) {
+        $env:GLAZELINE_DATA_DIR = $DataDir
+        $settingsPath = Join-Path $DataDir "settings.json"
+    }
     $settingsPath = [System.IO.Path]::GetFullPath($settingsPath)
 
     # ── Target-monitor resolution (PART 1a, ────────────────
     # GLAZELINE_TEST_MONITOR=N selects display N (1-indexed; matches Windows Settings UI
     # convention). Unset → primary. The target's WorkingArea becomes the anchor for the
     # editor's startup position and is exported in the returned $ctx so scenarios can
-    # derive geometry from it (dock_persistence's distinct-pos test, future
-    # maximize-against-work-area assertions, etc.). Primary-monitor geometry assumptions in
+    # derive geometry from it (maximize-against-work-area assertions, etc.). Primary-monitor geometry assumptions in
     # scenarios = portability bug; derive from $ctx.WorkArea instead.
     #
     # System.Windows.Forms.Screen.AllScreens is loaded once here so every Boot-Editor
@@ -281,6 +400,12 @@ function Boot-Editor {
     $env:GLAZELINE_EDITOR_MODE     = "1"
     $env:GLAZELINE_INSPECTOR_TRACE = "1"
     $env:GLAZELINE_TRACE_LOG       = $TracePath
+    if ($NoOverlay) { Remove-Item env:GLAZELINE_DEBUG_OVERLAY -ErrorAction SilentlyContinue }
+    else            { $env:GLAZELINE_DEBUG_OVERLAY = "1" }
+    if ($AutoFit) { Remove-Item env:GLAZELINE_TEST_NO_AUTOFIT -ErrorAction SilentlyContinue }
+    else          { $env:GLAZELINE_TEST_NO_AUTOFIT = "1" }
+    if ($DeveloperView) { $env:GLAZELINE_DEVELOPER_VIEW = "1" }
+    else                { Remove-Item env:GLAZELINE_DEVELOPER_VIEW -ErrorAction SilentlyContinue }
 
     $proc = Start-Process -FilePath $exe -PassThru
     # Poll for the window. Editor boot includes config parse + first
@@ -288,10 +413,13 @@ function Boot-Editor {
     # cold runs. Use [NullString]::Value (not $null) for the window-name
     # parameter -- PowerShell marshals $null to "" which makes FindWindow
     # search for windows with empty titles instead of any-title.
+    # Only this process's window counts: another glazeline (a different checkout, or one
+    # left open) must never be the window a test drives or captures.
     $hwnd = [IntPtr]::Zero
-    for ($i = 0; $i -lt 80; ++$i) {
-        Start-Sleep -Milliseconds 100
-        $hwnd = [SmokeP]::FindWindowW("GlazelineTicker", [NullString]::Value)
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 20   # poll interval
+        $hwnd = [SmokeWin]::FindForProcess("GlazelineTicker", [uint32]$proc.Id)
         if ($hwnd -ne [IntPtr]::Zero) { break }
     }
     if ($hwnd -eq [IntPtr]::Zero) {
@@ -305,10 +433,12 @@ function Boot-Editor {
     $mwX = $workArea.X + 80
     $mwY = $workArea.Y + 80
     [SmokeP]::MoveWindow($hwnd, $mwX, $mwY, $WindowW, $WindowH, $true) | Out-Null
-    [SmokeP]::SetForegroundWindow($hwnd) | Out-Null
+    Request-Foreground -Hwnd $hwnd
     # Settle: post-MoveWindow recompile + at least one render frame so
     # field-rect emits are in the trace before any Get-FieldRect lookup.
-    Start-Sleep -Milliseconds 700
+    $Global:GlzSync[[int64]$hwnd] = @{ Trace = $TracePath; N = 0 }
+    try { Sync-Editor -Hwnd $hwnd -TimeoutMs 10000 }
+    catch { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; throw }
 
     return @{
         Hwnd           = $hwnd
@@ -328,8 +458,9 @@ function Stop-Editor {
     param([Parameter(Mandatory=$true)]$Ctx)
     if ($Ctx.Process -and -not $Ctx.Process.HasExited) {
         Stop-Process -Id $Ctx.Process.Id -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 200
+        $null = $Ctx.Process.WaitForExit(3000)
     }
+    if ($Ctx.Hwnd) { $Global:GlzSync.Remove([int64]$Ctx.Hwnd) }
     if ($null -ne $Ctx.SettingsBackup) {
         Set-Content -Path $Ctx.SettingsPath -Value $Ctx.SettingsBackup -Encoding UTF8 -NoNewline
     } elseif (Test-Path $Ctx.SettingsPath) {
@@ -340,6 +471,8 @@ function Stop-Editor {
     Remove-Item env:GLAZELINE_EDITOR_MODE     -ErrorAction SilentlyContinue
     Remove-Item env:GLAZELINE_INSPECTOR_TRACE -ErrorAction SilentlyContinue
     Remove-Item env:GLAZELINE_TRACE_LOG       -ErrorAction SilentlyContinue
+    Remove-Item env:GLAZELINE_DEBUG_OVERLAY   -ErrorAction SilentlyContinue
+    Remove-Item env:GLAZELINE_TEST_NO_AUTOFIT -ErrorAction SilentlyContinue
 }
 
 function Get-FieldRect {
@@ -393,37 +526,80 @@ function Get-HeaderRect {
     return $latest
 }
 
+# A slider's typed value (the number on the line above the slider), from the latest
+# slider-value-rect trace line. Returns @{X;Y;W;H} or $null.
+function Get-SliderValueRect {
+    param(
+        [Parameter(Mandatory=$true)][string]$TracePath,
+        [Parameter(Mandatory=$true)][string]$FieldId,
+        [string]$Zone = $null
+    )
+    if (-not (Test-Path $TracePath)) { return $null }
+    $zonePat = if ($Zone) { [regex]::Escape($Zone) } else { '[^"]*' }
+    $pattern = "slider-value-rect field=$FieldId zone=`"$zonePat`" x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"
+    $latest = $null
+    foreach ($line in Get-Content $TracePath) {
+        if ($line -match $pattern) {
+            $latest = @{ X = [int]$Matches[1]; Y = [int]$Matches[2]; W = [int]$Matches[3]; H = [int]$Matches[4] }
+        }
+    }
+    return $latest
+}
+
+# One choice of an inspector segmented control (e.g. Shadow Side "Left"), from the latest
+# segment-rect trace line. Returns @{X;Y;W;H;Chosen} or $null.
+function Get-SegmentRect {
+    param(
+        [Parameter(Mandatory=$true)][string]$TracePath,
+        [Parameter(Mandatory=$true)][string]$FieldId,
+        [Parameter(Mandatory=$true)][string]$Choice,
+        [string]$Zone = $null
+    )
+    if (-not (Test-Path $TracePath)) { return $null }
+    $zonePat = if ($Zone) { [regex]::Escape($Zone) } else { '[^"]*' }
+    $choicePat = [regex]::Escape($Choice)
+    $pattern = "segment-rect field=$FieldId choice=`"$choicePat`" chosen=(\d) zone=`"$zonePat`" x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"
+    $latest = $null
+    foreach ($line in Get-Content $TracePath) {
+        if ($line -match $pattern) {
+            $latest = @{
+                Chosen = [int]$Matches[1]
+                X = [int]$Matches[2]
+                Y = [int]$Matches[3]
+                W = [int]$Matches[4]
+                H = [int]$Matches[5]
+            }
+        }
+    }
+    return $latest
+}
+
 function Click-At {
     param([IntPtr]$Hwnd, [int]$X, [int]$Y)
     $lp = MakeLParam $X $Y
     [SmokeP]::PostMessageW($Hwnd, $script:WM_LBUTTONDOWN, [IntPtr]$script:MK_LBUTTON, $lp) | Out-Null
-    Start-Sleep -Milliseconds 60
+    Start-Sleep -Milliseconds 60    # input pacing: a press held as long as a hand holds it
     [SmokeP]::PostMessageW($Hwnd, $script:WM_LBUTTONUP, [IntPtr]0, $lp) | Out-Null
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 200   # input pacing: every test's clicks keep the same rhythm
 }
 
 # ─── PART 1b — WM_APP test-command posters ────────────────────────────
-# Replace Send-KeyCombo Ctrl+Z/Y/Ctrl+Shift+D in scenarios. PostMessageW targets MAIN HWND
-# (not the dock or focused window) — main.cpp's WndProc owns the WM_APP gate. Dispatch
+# Ctrl+Z / Ctrl+Y for the content editor, without SendInput. PostMessageW targets the main
+# HWND — main.cpp's WndProc owns the WM_APP gate. Dispatch
 # self-gates on Editor_InspectorTraceEnabled (= GLAZELINE_INSPECTOR_TRACE env); Boot-Editor
 # sets that env every run, so the gate is always open under F42.
 #
-# Each helper sleeps 200ms post-post to give the editor a frame to render the result before
-# the scenario's next assertion.
+# Each helper waits for the editor (Settle-Editor) so the result is drawn before the
+# scenario's next assertion.
 function Post-TestCommand-Undo {
     param([IntPtr]$Hwnd)
     [SmokeP]::PostMessageW($Hwnd, $script:WM_APP_TEST_UNDO, [IntPtr]0, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 200
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 200
 }
 function Post-TestCommand-Redo {
     param([IntPtr]$Hwnd)
     [SmokeP]::PostMessageW($Hwnd, $script:WM_APP_TEST_REDO, [IntPtr]0, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 200
-}
-function Post-TestCommand-DockOpen {
-    param([IntPtr]$Hwnd)
-    [SmokeP]::PostMessageW($Hwnd, $script:WM_APP_TEST_DOCK, [IntPtr]0, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 200
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 200
 }
 
 function Click-Field {
@@ -434,21 +610,38 @@ function Click-Field {
     Click-At -Hwnd $Hwnd -X $cx -Y $cy
 }
 
+# Mouse wheel over a client point: notches > 0 scroll up, < 0 down (WM_MOUSEWHEEL takes
+# screen coordinates).
+function Scroll-Wheel {
+    param([IntPtr]$Hwnd, [int]$X, [int]$Y, [int]$Notches)
+    $pt = New-Object SmokeP+POINT
+    $pt.X = $X; $pt.Y = $Y
+    [SmokeP]::ClientToScreen($Hwnd, [ref]$pt) | Out-Null
+    $delta = if ($Notches -lt 0) { -120 } else { 120 }
+    $wp = [IntPtr](([int64]($delta -band 0xFFFF)) -shl 16)
+    $lp = [IntPtr](([int64]($pt.Y -band 0xFFFF) -shl 16) -bor ($pt.X -band 0xFFFF))
+    for ($i = 0; $i -lt [Math]::Abs($Notches); ++$i) {
+        [SmokeP]::SendMessageW($Hwnd, 0x020A, $wp, $lp) | Out-Null
+        Start-Sleep -Milliseconds 40   # input pacing: one notch at a time, as a wheel turns
+    }
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 300
+}
+
 function Press-Key {
     param([IntPtr]$Hwnd, [int]$Vk)
     [SmokeP]::PostMessageW($Hwnd, $script:WM_KEYDOWN, [IntPtr]$Vk, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 30
+    Start-Sleep -Milliseconds 30   # input pacing: key held
     [SmokeP]::PostMessageW($Hwnd, $script:WM_KEYUP,   [IntPtr]$Vk, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 80
+    Start-Sleep -Milliseconds 80   # input pacing: between keys
 }
 
 function Type-Text {
     param([IntPtr]$Hwnd, [string]$Text)
     foreach ($ch in $Text.ToCharArray()) {
         [SmokeP]::PostMessageW($Hwnd, $script:WM_CHAR, [IntPtr][int]$ch, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 30
+        Start-Sleep -Milliseconds 30   # input pacing: typing speed
     }
-    Start-Sleep -Milliseconds 100
+    Start-Sleep -Milliseconds 100      # input pacing: after the last character
 }
 
 # ── Pixel-capture primitives ──────────────────────────────────────────
@@ -487,7 +680,7 @@ function Capture-Window {
     )
     # Settle one render frame so any post-input invalidation has flushed
     # before the screenshot lands (mirrors Click-At's 200ms post-settle).
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 200   # capture window: fades that write no trace line finish
 
     $r = New-Object SmokeP+RECT
     [SmokeP]::GetWindowRect($Hwnd, [ref]$r) | Out-Null
@@ -526,7 +719,7 @@ function Capture-Rect {
             throw "Capture-Rect: Rect must have X/Y/W/H keys (missing $k; got: $($Rect.Keys -join ','))"
         }
     }
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 200   # capture window: fades that write no trace line finish
 
     $pt = New-Object SmokeP+POINT
     $pt.X = [int]$Rect.X
@@ -578,181 +771,435 @@ function Refute-Trace {
     return $ok
 }
 
-# ── modifier-key combos via SendInput ─────────────────────
-#
-# Send-KeyCombo delivers a real hardware-input key sequence (modifier down → primary key
-# down/up → modifier up) via SendInput. Used for the Ctrl+Shift+D dock keybind at main.cpp,
-# whose handler reads GetKeyState(VK_CONTROL/SHIFT) & 0x8000 — a state PostMessage cannot
-# update.
-#
-# HAZARD 1 — FOREGROUND VERIFICATION:
-#   SendInput delivers to whatever window is currently FOREGROUND, not
-#   to a specific HWND target. If the test machine has another app in
-#   the foreground when we inject Ctrl+Shift+D, those modifier-laden
-#   shortcuts get sprayed into the other app (Ctrl+Shift+D is bound to
-#   "duplicate line" in many IDEs, "bookmark all tabs" in browsers,
-#   etc. — silent destruction). This helper REFUSES to inject if it
-#   can't confirm GetForegroundWindow == target after a brief retry
-#   loop. Caller should treat the throw as INFRA failure (exit 2),
-#   distinct from a scenario-logic failure (exit 1).
-#
-# HAZARD 2 — MODIFIER RELEASE ON DEATH:
-#   If the script dies (throw, Ctrl+C, parent kill) between the
-#   modifier-down events and the modifier-up events, the OS keeps
-#   Ctrl/Shift held down for the NEXT foreground app — a sticky modifier
-#   bug that can corrupt typing in whatever runs next. The down/up
-#   sequence is wrapped in try/finally so modifier-up always fires,
-#   even if the primary key-down/up throws.
-function Send-KeyCombo {
-    param(
-        [Parameter(Mandatory=$true)][IntPtr]$Hwnd,
-        [Parameter(Mandatory=$true)][int[]]$Modifiers,   # e.g., @($VK_CONTROL, $VK_SHIFT)
-        [Parameter(Mandatory=$true)][int]$Vk             # primary key (e.g., $VK_D)
-    )
-    # Foreground acquisition with retry. SetForegroundWindow can fail
-    # silently on Win10+ (foreground-lock rules, taskbar interactions);
-    # the retry loop covers transient blocks. 10 × 50ms = 500ms ceiling.
+# The clipboard belongs to the person at the computer. A test that copies saves every
+# format on it first and puts them back after, so a run never leaves it changed.
+# Save-UserClipboard returns a snapshot; Restore-UserClipboard puts it back.
+function Save-UserClipboard {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+    $snap = New-Object System.Windows.Forms.DataObject
+    $src = [System.Windows.Forms.Clipboard]::GetDataObject()
+    if ($null -eq $src) { return $snap }
+    foreach ($fmt in $src.GetFormats($false)) {
+        try {
+            $data = $src.GetData($fmt, $false)
+            if ($null -ne $data) { $snap.SetData($fmt, $false, $data) }
+        } catch { }   # some formats only the owning app can render; skip them
+    }
+    return $snap
+}
+function Restore-UserClipboard {
+    param($Snapshot)
+    if ($null -eq $Snapshot) { return }
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+    if ($Snapshot.GetFormats().Length -eq 0) { [System.Windows.Forms.Clipboard]::Clear(); return }
+    # copy=$true keeps the data after this process exits; retry while another app holds it.
+    [System.Windows.Forms.Clipboard]::SetDataObject($Snapshot, $true, 10, 100)
+}
+
+# Windows refuses SetForegroundWindow from a process that hasn't had the
+# last input (the foreground lock), e.g. when the run is started from a
+# terminal nobody is typing in. A lone Alt tap counts as input and lifts
+# the lock; it is sent only when the plain call didn't take.
+function Request-Foreground {
+    param([Parameter(Mandatory=$true)][IntPtr]$Hwnd)
     [SmokeP]::SetForegroundWindow($Hwnd) | Out-Null
-    $fg = [IntPtr]::Zero
-    for ($i = 0; $i -lt 10; ++$i) {
-        $fg = [SmokeP]::GetForegroundWindow()
-        if ($fg -eq $Hwnd) { break }
-        Start-Sleep -Milliseconds 50
-        [SmokeP]::SetForegroundWindow($Hwnd) | Out-Null
-    }
-    if ($fg -ne $Hwnd) {
-        throw "Send-KeyCombo INFRA: failed to acquire foreground (have $fg, want $Hwnd) — refusing to inject keys"
-    }
-
-    # Modifier down → primary down/up → modifier up, with try/finally
-    # guaranteeing the up events fire on death. Modifiers released in
-    # REVERSE order (LIFO) so the hardware-input log mirrors normal
-    # human keypress release patterns.
-    $modsDown = @()
-    try {
-        foreach ($mod in $Modifiers) {
-            [SmokeP]::SendKeyEvent([uint16]$mod, $false) | Out-Null
-            $modsDown += $mod
-            Start-Sleep -Milliseconds 20
-        }
-        [SmokeP]::SendKeyEvent([uint16]$Vk, $false) | Out-Null
-        Start-Sleep -Milliseconds 30
-        [SmokeP]::SendKeyEvent([uint16]$Vk, $true)  | Out-Null
-    }
-    finally {
-        for ($i = $modsDown.Length - 1; $i -ge 0; --$i) {
-            [SmokeP]::SendKeyEvent([uint16]$modsDown[$i], $true) | Out-Null
-            Start-Sleep -Milliseconds 20
-        }
-    }
-    # Post-settle so the WndProc handler completes + any downstream
-    # state changes land before the caller probes them.
-    Start-Sleep -Milliseconds 200
-}
-
-# ── dock-lifecycle polling helpers ────────────────────────
-#
-# Polling-only async primitives — no fixed sleeps for warp-completion waits.
-# FindWindowW("GlazelineDock", null) returns non-null while the dock HWND exists in the
-# system window list; null after DockOnClose Complete's DestroyWindow lands. Generous
-# timeouts cover both warp directions (warpOpenSec / warpCloseSec = 300ms each +
-# first-paint + teardown work).
-#
-# Wait-DockOpen returns the dock HWND on success, IntPtr.Zero on timeout. Wait-DockClosed
-# returns $true on success (HWND vanished within timeout), $false on timeout.
-
-function Wait-DockOpen {
-    param(
-        [int]$TimeoutMs  = 3000,
-        [int]$IntervalMs = 50
-    )
-    $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
-    while ((Get-Date) -lt $deadline) {
-        $h = [SmokeP]::FindWindowW("GlazelineDock", [NullString]::Value)
-        if ($h -ne [IntPtr]::Zero) { return $h }
-        Start-Sleep -Milliseconds $IntervalMs
-    }
-    return [IntPtr]::Zero
-}
-
-function Wait-DockClosed {
-    param(
-        [int]$TimeoutMs  = 3000,
-        [int]$IntervalMs = 50
-    )
-    $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
-    while ((Get-Date) -lt $deadline) {
-        $h = [SmokeP]::FindWindowW("GlazelineDock", [NullString]::Value)
-        if ($h -eq [IntPtr]::Zero) { return $true }
-        Start-Sleep -Milliseconds $IntervalMs
-    }
-    return $false
-}
-
-# ── dock-content provable-hit primitives ────────────────
-#
-# Get-DockTitle reads the dock's window title (the provable-hit signal for content-edit
-# scenarios; descriptor.title = L"Edit content — " + zoneId, so a title that contains the
-# expected zone-id fragment proves the dblclk reached AttachToDock + Open).
-#
-# Discover-CanvasLeaf finds the client-space (x, y) that selects a named leaf zone on the
-# canvas. The canvas viewport transform (scale + centerOrigin) varies per profile + window
-# dims, so the c3 scenarios can't hardcode click coords; instead they spray a candidate
-# grid through Click-At and parse the inspector trace for the most recent ZoneId field-rect
-# bearing the target zone name — that signals which click selected the leaf. The same coord
-# then doubles as the dblclk target (the renamed-zone path in dock_rename_dblclk's v6
-# lineage proved this works deterministically across the rename mutation).
-#
-# CandidateGrid: y-band sweeps the typical canvas y-range first (Profile 3 ticker is a thin
-# row at client y≈80-119), then x sweeps left-to-right covering the row. Caller can
-# override both lists; default covers Profile 3's "main" zone with ample margin. Returns
-# @{X; Y} on hit, $null on miss.
-
-function Get-DockTitle {
-    param([IntPtr]$Hwnd)
-    $sb = New-Object System.Text.StringBuilder 512
-    [SmokeP]::GetWindowTextW($Hwnd, $sb, 512) | Out-Null
-    return $sb.ToString()
-}
-
-function Discover-CanvasLeaf {
-    param(
-        [Parameter(Mandatory=$true)] [IntPtr]$MainHwnd,
-        [Parameter(Mandatory=$true)] [string]$TracePath,
-        [Parameter(Mandatory=$true)] [string]$ZoneName,
-        [int[]]$YBand = @(95, 90, 100, 85, 105, 110),
-        [int[]]$XBand = @(500, 700, 400, 600, 800, 350, 850, 1000, 1200)
-    )
-    foreach ($y in $YBand) {
-        foreach ($x in $XBand) {
-            Click-At -Hwnd $MainHwnd -X $x -Y $y
-            Start-Sleep -Milliseconds 200
-            $rect = Get-FieldRect -TracePath $TracePath -FieldId "ZoneId" -Zone $ZoneName
-            if ($null -ne $rect) {
-                return @{ X = $x; Y = $y }
-            }
-        }
-    }
-    return $null
+    if ([SmokeP]::GetForegroundWindow() -eq $Hwnd) { return }
+    $VK_MENU = 0x12
+    [SmokeP]::SendKeyEvent([uint16]$VK_MENU, $false) | Out-Null
+    [SmokeP]::SendKeyEvent([uint16]$VK_MENU, $true)  | Out-Null
+    [SmokeP]::SetForegroundWindow($Hwnd) | Out-Null
 }
 
 # Dblclk via the LBDOWN-LBUP-LBDBLCLK-LBUP PostMessage sequence the v6 harness validated.
 # CS_DBLCLKS is set on the editor's window class (main.cpp), so WM_LBUTTONDBLCLK reaches
-# WndProc unmodified. Returns nothing — caller polls via Wait-DockOpen + Get-DockTitle for
-# the provable-hit assertion.
+# WndProc unmodified. Returns nothing; a double-click on a zone in Design enters Content
+# mode, so callers read the "[editor] mode=" trace (Get-EditorMode).
 function DblClick-At {
     param([IntPtr]$Hwnd, [int]$X, [int]$Y)
     $WM_LBUTTONDBLCLK = 0x0203
     $lp = MakeLParam $X $Y
     [SmokeP]::PostMessageW($Hwnd, $script:WM_LBUTTONDOWN,
         [IntPtr]$script:MK_LBUTTON, $lp) | Out-Null
-    Start-Sleep -Milliseconds 30
+    Start-Sleep -Milliseconds 30   # double-click interval: inside the system's double-click time
     [SmokeP]::PostMessageW($Hwnd, $script:WM_LBUTTONUP,
         [IntPtr]0, $lp) | Out-Null
-    Start-Sleep -Milliseconds 30
+    Start-Sleep -Milliseconds 30   # double-click interval
     [SmokeP]::PostMessageW($Hwnd, $WM_LBUTTONDBLCLK,
         [IntPtr]$script:MK_LBUTTON, $lp) | Out-Null
-    Start-Sleep -Milliseconds 50
+    Start-Sleep -Milliseconds 50   # double-click interval
     [SmokeP]::PostMessageW($Hwnd, $script:WM_LBUTTONUP,
         [IntPtr]0, $lp) | Out-Null
+}
+
+# ─── Free sizing (2b) ─────────────────────────────────────────────────
+# Latest zone-rect trace line for a zone (Editor_TraceZoneRects): its client rect and
+# what its file says about its size. Main = "flex:1.000" / "size:100" / "auto" / "root";
+# CW / CH = authored cross width / height, or "-".
+function Get-ZoneRect {
+    param(
+        [Parameter(Mandatory=$true)][string]$TracePath,
+        [Parameter(Mandatory=$true)][string]$Zone
+    )
+    if (-not (Test-Path $TracePath)) { return $null }
+    $zonePat = [regex]::Escape($Zone)
+    $pattern = "zone-rect idx=(\d+) zone=`"$zonePat`" parent=(-?\d+) slot=(-?\d+) main=(\S+) cw=(\S+) ch=(\S+) x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)(?: span=(\d+)x(\d+))?"
+    $latest = $null
+    foreach ($line in Get-Content $TracePath) {
+        if ($line -match $pattern) {
+            $latest = @{
+                Idx = [int]$Matches[1]; Parent = [int]$Matches[2]; Slot = [int]$Matches[3]
+                Main = $Matches[4]; CW = $Matches[5]; CH = $Matches[6]
+                X = [int]$Matches[7]; Y = [int]$Matches[8]
+                W = [int]$Matches[9]; H = [int]$Matches[10]
+                ColSpan = $(if ($Matches[11]) { [int]$Matches[11] } else { 1 })
+                RowSpan = $(if ($Matches[12]) { [int]$Matches[12] } else { 1 })
+            }
+        }
+    }
+    return $latest
+}
+
+# The newest layout in the trace: every zone-rect line of the last block (a block starts at
+# idx=0), each with the zone-drawn line the renderer emits after it for a leaf zone, plus the
+# latest brand / clock chrome-rect and strip-size lines. Returns
+#   @{ Zones = @( @{Idx; Zone; Parent; X; Y; W; H; Leaf; Drawn} ... ) sorted by Idx
+#      Brand; Clock          @{X; Y; W; H}, or $null when absent or zero width (hidden)
+#      Zoom; Overlay }       from strip-size, or $null
+# Drawn is @{X; Y; W; H; VisX; VisW} or $null (VisX/VisW: the part that shows, after the cut at
+# the brand, the clock and an overflowed container's edge). Leaf means no other rect names this
+# one as its parent.
+function Get-StripLayout {
+    param([Parameter(Mandatory=$true)][string]$TracePath)
+    if (-not (Test-Path $TracePath)) { return $null }
+    $rectPat   = 'zone-rect idx=(\d+) zone="([^"]*)" parent=(-?\d+) slot=-?\d+ main=\S+ cw=\S+ ch=\S+ x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)'
+    $drawnPat  = 'zone-drawn idx=(\d+) zone="([^"]*)" x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)(?: vis_x=(-?\d+) vis_w=(\d+))?'
+    $chromePat = 'chrome-rect which=(brand|clock) stored=\d+ selected=\d x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)'
+    $stripPat  = 'strip-size .* zoom=([\d.]+) overlay=(\d)'
+    $rects = @{}; $drawn = @{}; $chrome = @{}; $zoom = $null; $overlay = $null
+    foreach ($line in Get-Content $TracePath) {
+        if ($line -match $rectPat) {
+            $i = [int]$Matches[1]
+            if ($i -eq 0) { $rects = @{}; $drawn = @{} }
+            $rects[$i] = @{ Idx = $i; Zone = $Matches[2]; Parent = [int]$Matches[3]
+                            X = [int]$Matches[4]; Y = [int]$Matches[5]
+                            W = [int]$Matches[6]; H = [int]$Matches[7] }
+        } elseif ($line -match $drawnPat) {
+            $drawn[[int]$Matches[1]] = @{ Zone = $Matches[2]; X = [int]$Matches[3]; Y = [int]$Matches[4]
+                                          W = [int]$Matches[5]; H = [int]$Matches[6]
+                                          VisX = $(if ($Matches[7]) { [int]$Matches[7] } else { $null })
+                                          VisW = $(if ($Matches[8]) { [int]$Matches[8] } else { $null }) }
+        } elseif ($line -match $chromePat) {
+            $chrome[$Matches[1]] = @{ X = [int]$Matches[2]; Y = [int]$Matches[3]
+                                      W = [int]$Matches[4]; H = [int]$Matches[5] }
+        } elseif ($line -match $stripPat) {
+            $zoom = [double]$Matches[1]; $overlay = [int]$Matches[2]
+        }
+    }
+    $parents = @{}
+    foreach ($r in $rects.Values) { $parents[$r.Parent] = $true }
+    $zones = @()
+    foreach ($i in ($rects.Keys | Sort-Object)) {
+        $r = $rects[$i]
+        $r.Leaf  = -not $parents.ContainsKey($i)
+        $r.Drawn = $(if ($drawn.ContainsKey($i)) { $drawn[$i] } else { $null })
+        $zones += $r
+    }
+    $brand = $chrome["brand"]; $clock = $chrome["clock"]
+    if ($brand -and $brand.W -le 0) { $brand = $null }
+    if ($clock -and $clock.W -le 0) { $clock = $null }
+    return @{ Zones = $zones; Brand = $brand; Clock = $clock; Zoom = $zoom; Overlay = $overlay }
+}
+
+# Number from a Main value ("flex:1.250" -> 1.25, "size:100" -> 100); $null for auto/root.
+function Get-MainValue([string]$Main) {
+    if ($Main -match '^(flex|size):(-?[\d.]+)$') { return [double]$Matches[2] }
+    return $null
+}
+
+# A left-button drag from (X0,Y0) to (X1,Y1) in Steps mouse moves, as posted messages.
+function Drag-Mouse {
+    param([IntPtr]$Hwnd, [int]$X0, [int]$Y0, [int]$X1, [int]$Y1, [int]$Steps = 6)
+    [SmokeP]::PostMessageW($Hwnd, $script:WM_LBUTTONDOWN, [IntPtr]$script:MK_LBUTTON,
+                           (MakeLParam $X0 $Y0)) | Out-Null
+    Start-Sleep -Milliseconds 60   # input pacing: press, then move
+    for ($i = 1; $i -le $Steps; ++$i) {
+        $x = [int][Math]::Round($X0 + ($X1 - $X0) * $i / $Steps)
+        $y = [int][Math]::Round($Y0 + ($Y1 - $Y0) * $i / $Steps)
+        [SmokeP]::PostMessageW($Hwnd, $script:WM_MOUSEMOVE, [IntPtr]$script:MK_LBUTTON,
+                               (MakeLParam $x $y)) | Out-Null
+        Start-Sleep -Milliseconds 30   # input pacing: the pointer's speed
+    }
+    [SmokeP]::PostMessageW($Hwnd, $script:WM_LBUTTONUP, [IntPtr]0,
+                           (MakeLParam $X1 $Y1)) | Out-Null
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 300
+}
+
+# The middle of the part of a zone's traced rect that the brand and clock leave showing (a
+# click selects what is drawn on top, and they are drawn over the zones they cover).
+# Returns @{X; Y; Rect}.
+function Get-ZonePoint {
+    param([string]$TracePath, [string]$Zone)
+    $r = Get-ZoneRect -TracePath $TracePath -Zone $Zone
+    if ($null -eq $r) { throw "Get-ZonePoint: no zone-rect for '$Zone'" }
+    $x0 = $r.X; $x1 = $r.X + $r.W
+    foreach ($which in @("brand", "clock")) {
+        $c = Select-String -Path $TracePath -Pattern "chrome-rect which=$which stored=\d+ selected=\d x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)" |
+             Select-Object -Last 1
+        if (-not $c) { continue }
+        $g = $c.Matches[0].Groups
+        $cx0 = [int]$g[1].Value; $cy0 = [int]$g[2].Value
+        $cx1 = $cx0 + [int]$g[3].Value; $cy1 = $cy0 + [int]$g[4].Value
+        if ($cx1 -le $cx0 -or $cy0 -ge $r.Y + $r.H -or $cy1 -le $r.Y) { continue }
+        if ($cx0 -le $x0 -and $cx1 -gt $x0) { $x0 = $cx1 }      # covers the zone's left part
+        if ($cx1 -ge $x1 -and $cx0 -lt $x1) { $x1 = $cx0 }      # covers the zone's right part
+    }
+    if ($x1 -le $x0) { throw "Get-ZonePoint: '$Zone' is wholly under the brand or clock" }
+    return @{ X = [int](($x0 + $x1) / 2); Y = $r.Y + [int]($r.H / 2); Rect = $r }
+}
+
+# Select a zone by clicking its visible middle (Get-ZonePoint). Returns the zone rect.
+function Select-Zone {
+    param([IntPtr]$Hwnd, [string]$TracePath, [string]$Zone)
+    $p = Get-ZonePoint -TracePath $TracePath -Zone $Zone
+    Click-At -Hwnd $Hwnd -X $p.X -Y $p.Y
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 200
+    return $p.Rect
+}
+
+# ─── Content mode ─────────────────────────────────────────────────────
+# The newest "[editor] mode=<Design|Content> zone=..." line: @{Mode; Zone}, or $null.
+function Get-EditorMode {
+    param([string]$TracePath)
+    $t = Select-String -Path $TracePath -Pattern '\[editor\] mode=(\w+) zone="([^"]*)"' | Select-Object -Last 1
+    if (-not $t) { return $null }
+    return @{ Mode = $t.Matches[0].Groups[1].Value; Zone = $t.Matches[0].Groups[2].Value }
+}
+
+# How many trace lines match a pattern.
+function Count-TraceLines {
+    param([string]$TracePath, [string]$Pattern)
+    return @(Select-String -Path $TracePath -Pattern $Pattern).Count
+}
+
+# Double-click a zone's visible middle in Design (enters Content mode on it).
+function DblClick-Zone {
+    param([IntPtr]$Hwnd, [string]$TracePath, [string]$Zone)
+    $p = Get-ZonePoint -TracePath $TracePath -Zone $Zone
+    DblClick-At -Hwnd $Hwnd -X $p.X -Y $p.Y
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 500
+}
+
+# Centre of one Content mode control from the newest "[content] hosted" line (e.g. "chip0",
+# "text", "strip"): @{X; Y}, or $null.
+function Get-HostedPoint {
+    param([string]$TracePath, [string]$Name)
+    $t = Select-String -Path $TracePath -Pattern ('\[content\] hosted .*\b' + [regex]::Escape($Name) + '=(-?\d+),(-?\d+)') |
+         Select-Object -Last 1
+    if (-not $t) { return $null }
+    return @{ X = [int]$t.Matches[0].Groups[1].Value; Y = [int]$t.Matches[0].Groups[2].Value }
+}
+
+# Click a top bar mode word ("Design", "Content").
+function Click-EditorMode {
+    param([IntPtr]$Hwnd, [string]$TracePath, [string]$Label)
+    $t = Select-String -Path $TracePath -Pattern ('\[editor\] mode-rect label="' + $Label + '" chosen=\d x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)') |
+         Select-Object -Last 1
+    if (-not $t) { throw "Click-EditorMode: no mode-rect for $Label" }
+    $g = $t.Matches[0].Groups
+    Click-At -Hwnd $Hwnd -X ([int]$g[1].Value + [int]([int]$g[3].Value / 2)) -Y ([int]$g[2].Value + [int]([int]$g[4].Value / 2))
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 500
+}
+
+# In Content mode: select the first item and type into its text.
+function Type-IntoFirstItem {
+    param([IntPtr]$Hwnd, [string]$TracePath, [string]$Text)
+    $chip = Get-HostedPoint -TracePath $TracePath -Name "chip0"
+    if ($null -eq $chip) { throw "Type-IntoFirstItem: no chip0 in Content mode's layout" }
+    Click-At -Hwnd $Hwnd -X $chip.X -Y $chip.Y
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 400
+    $tf = Get-HostedPoint -TracePath $TracePath -Name "text"
+    if ($null -eq $tf) { throw "Type-IntoFirstItem: no text field after selecting chip0" }
+    Click-At -Hwnd $Hwnd -X $tf.X -Y $tf.Y
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 300
+    Type-Text -Hwnd $Hwnd -Text $Text
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 400
+}
+
+# ─── Text pixels ──────────────────────────────────────────────────────
+# How many pixels of each client rect are text-bright (any channel above $Level), from one
+# screen capture of the rects' bounding box. Zone backgrounds and overlays stay far below
+# the level; text, badges and icons are well above it. Rects are @{X;Y;W;H}; returns an
+# array of counts in the same order.
+Add-Type -ErrorAction SilentlyContinue @'
+public static class SmokePixels {
+    // px: 32-bit BGRA rows of `stride` bytes; rects: x, y, w, h per rect.
+    public static int[] CountBright(byte[] px, int stride, int w, int h, int[] rects, int level) {
+        int n = rects.Length / 4;
+        int[] counts = new int[n];
+        for (int k = 0; k < n; ++k) {
+            int x0 = System.Math.Max(0, rects[4*k]),     y0 = System.Math.Max(0, rects[4*k+1]);
+            int x1 = System.Math.Min(w, rects[4*k] + rects[4*k+2]);
+            int y1 = System.Math.Min(h, rects[4*k+1] + rects[4*k+3]);
+            int c = 0;
+            for (int y = y0; y < y1; ++y) {
+                int row = y * stride;
+                for (int x = x0; x < x1; ++x) {
+                    int i = row + 4 * x;
+                    if (px[i] > level || px[i+1] > level || px[i+2] > level) ++c;
+                }
+            }
+            counts[k] = c;
+        }
+        return counts;
+    }
+}
+'@
+
+function Get-BrightPixelCounts {
+    param([IntPtr]$Hwnd, [object[]]$Rects, [int]$Level = 110)
+    if ($Rects.Count -eq 0) { return @() }
+    $minX = ($Rects | ForEach-Object { $_.X } | Measure-Object -Minimum).Minimum
+    $minY = ($Rects | ForEach-Object { $_.Y } | Measure-Object -Minimum).Minimum
+    $maxX = ($Rects | ForEach-Object { $_.X + $_.W } | Measure-Object -Maximum).Maximum
+    $maxY = ($Rects | ForEach-Object { $_.Y + $_.H } | Measure-Object -Maximum).Maximum
+    $w = [int]($maxX - $minX); $h = [int]($maxY - $minY)
+    if ($w -le 0 -or $h -le 0) { return ,(New-Object int[] $Rects.Count) }
+    $pt = New-Object SmokeP+POINT
+    $pt.X = [int]$minX; $pt.Y = [int]$minY
+    [SmokeP]::ClientToScreen($Hwnd, [ref]$pt) | Out-Null
+    $fmt = [System.Drawing.Imaging.PixelFormat]::Format32bppArgb
+    $bmp = New-Object System.Drawing.Bitmap $w, $h, $fmt
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try { $g.CopyFromScreen($pt.X, $pt.Y, 0, 0, [System.Drawing.Size]::new($w, $h)) } finally { $g.Dispose() }
+        $bd = $bmp.LockBits([System.Drawing.Rectangle]::new(0, 0, $w, $h),
+                            [System.Drawing.Imaging.ImageLockMode]::ReadOnly, $fmt)
+        $px = New-Object byte[] ($bd.Stride * $h)
+        [System.Runtime.InteropServices.Marshal]::Copy($bd.Scan0, $px, 0, $px.Length)
+        $stride = $bd.Stride
+        $bmp.UnlockBits($bd)
+    } finally { $bmp.Dispose() }
+    $flat = New-Object int[] (4 * $Rects.Count)
+    for ($k = 0; $k -lt $Rects.Count; ++$k) {
+        $flat[4*$k]   = [int]($Rects[$k].X - $minX); $flat[4*$k+1] = [int]($Rects[$k].Y - $minY)
+        $flat[4*$k+2] = [int]$Rects[$k].W;           $flat[4*$k+3] = [int]$Rects[$k].H
+    }
+    return ,([SmokePixels]::CountBright($px, $stride, $w, $h, $flat, $Level))
+}
+
+# ─── Moves ────────────────────────────────────────────────────────────
+# The newest layout once every leaf is drawn where it was compiled (move tweens finished).
+# Returns Get-StripLayout's shape, or the last one read when it never settles.
+function Wait-StripSettled {
+    param([string]$TracePath, [int]$Tries = 60, [int]$StepMs = 50)
+    $layout = $null
+    for ($t = 0; $t -lt $Tries; ++$t) {
+        Start-Sleep -Milliseconds $StepMs   # poll interval
+        $layout = Get-StripLayout -TracePath $TracePath
+        if ($null -eq $layout) { continue }
+        $leaves = @($layout.Zones | Where-Object { $_.Leaf -and $_.Zone })
+        $settled = $leaves.Count -gt 0
+        foreach ($z in $leaves) {
+            $d = $z.Drawn
+            if ($null -eq $d -or [Math]::Abs($d.X - $z.X) -gt 1 -or [Math]::Abs($d.Y - $z.Y) -gt 1 -or
+                [Math]::Abs($d.W - $z.W) -gt 1 -or [Math]::Abs($d.H - $z.H) -gt 1) { $settled = $false; break }
+        }
+        if ($settled) { return $layout }
+    }
+    return $layout
+}
+
+# Select layout rect $Idx with the keyboard: '\' clears the selection, each ']' steps to the
+# next rect (the first press selects rect 0).
+function Select-RectIdx {
+    param([IntPtr]$Hwnd, [int]$Idx)
+    $VK_OEM_5 = 0xDC; $VK_OEM_6 = 0xDD
+    Press-Key -Hwnd $Hwnd -Vk $VK_OEM_5
+    for ($i = 0; $i -le $Idx; ++$i) { Press-Key -Hwnd $Hwnd -Vk $VK_OEM_6 }
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 150
+}
+
+# Click a tool row button ("Move left", "Move right", ...) from its newest tool-rect line.
+function Click-ToolButton {
+    param([IntPtr]$Hwnd, [string]$TracePath, [string]$Label)
+    $pat = "tool-rect label=`"$([regex]::Escape($Label))`" x=(\d+) y=(\d+) w=(\d+) h=(\d+)"
+    $t = Select-String -Path $TracePath -Pattern $pat | Select-Object -Last 1
+    if (-not $t) { throw "Click-ToolButton: no tool-rect for '$Label'" }
+    $g = $t.Matches[0].Groups
+    Click-At -Hwnd $Hwnd -X ([int]$g[1].Value + [int]([int]$g[3].Value / 2)) -Y ([int]$g[2].Value + [int]([int]$g[4].Value / 2))
+    Settle-Editor -Hwnd $Hwnd -FallbackMs 250
+}
+
+# Text pixels a leaf zone shows: the most bright pixels inside the part of it that shows
+# (its zone-drawn vis rect, inset by $Inset), over up to $Tries captures (slides change and
+# tickers scroll). Stops early once a capture reaches $Enough.
+function Get-ZoneTextPixels {
+    param([IntPtr]$Hwnd, [object]$Zone, [int]$Tries = 6, [int]$Enough = 40, [int]$Inset = 3)
+    $d = $Zone.Drawn
+    $x = $(if ($null -ne $d -and $null -ne $d.VisX) { $d.VisX } else { $Zone.X })
+    $w = $(if ($null -ne $d -and $null -ne $d.VisW) { $d.VisW } else { $Zone.W })
+    $r = @{ X = $x + $Inset; Y = $Zone.Y + $Inset; W = $w - 2 * $Inset; H = $Zone.H - 2 * $Inset }
+    if ($r.W -le 0 -or $r.H -le 0) { return 0 }
+    $best = 0
+    for ($t = 0; $t -lt $Tries; ++$t) {
+        $c = (Get-BrightPixelCounts -Hwnd $Hwnd -Rects @($r))[0]
+        if ($c -gt $best) { $best = $c }
+        if ($best -ge $Enough) { break }
+        Start-Sleep -Milliseconds 200   # time: the next slide or scroll position
+    }
+    return $best
+}
+
+# A fresh copy of assets/ in tests\_runs\<Name>_data for a test to read and write.
+function New-AssetsCopy {
+    param([string]$Name)
+    $data = Join-Path $PSScriptRoot "_runs\${Name}_data"
+    if (Test-Path $data) { Remove-Item -Recurse -Force $data }
+    New-Item -ItemType Directory -Path $data -Force | Out-Null
+    Copy-Item (Join-Path $PSScriptRoot "..\assets\*") $data -Recurse -Force
+    return [System.IO.Path]::GetFullPath($data)
+}
+
+# A left-button drag with the real cursor (SetCursorPos + mouse_event), for gestures that
+# hold mouse capture through the drag, which posted messages cannot. The window is brought
+# to the front first; the cursor goes back where it was afterwards. Client coordinates.
+Add-Type -ErrorAction SilentlyContinue @'
+using System;
+using System.Runtime.InteropServices;
+public static class SmokeMouse {
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [StructLayout(LayoutKind.Sequential)] public struct PT { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out PT p);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
+    public const uint LEFTDOWN = 0x0002, LEFTUP = 0x0004;
+}
+'@
+function Drag-RealMouse {
+    param([IntPtr]$Hwnd, [int]$X0, [int]$Y0, [int]$X1, [int]$Y1, [int]$Steps = 16, [int]$StepMs = 25)
+    $saved = New-Object SmokeMouse+PT
+    [SmokeMouse]::GetCursorPos([ref]$saved) | Out-Null
+    Request-Foreground -Hwnd $Hwnd
+    $p0 = New-Object SmokeP+POINT; $p0.X = $X0; $p0.Y = $Y0
+    $p1 = New-Object SmokeP+POINT; $p1.X = $X1; $p1.Y = $Y1
+    [SmokeP]::ClientToScreen($Hwnd, [ref]$p0) | Out-Null
+    [SmokeP]::ClientToScreen($Hwnd, [ref]$p1) | Out-Null
+    try {
+        # Real-cursor input is not ordered with posted messages (Sync-Editor's key-up can
+        # overtake it), so these pauses stay: real input pacing.
+        [SmokeMouse]::SetCursorPos($p0.X, $p0.Y) | Out-Null
+        Start-Sleep -Milliseconds 80    # real input pacing: hover before the press
+        [SmokeMouse]::mouse_event([SmokeMouse]::LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 80    # real input pacing: press, then move
+        for ($i = 1; $i -le $Steps; ++$i) {
+            $x = [int][Math]::Round($p0.X + ($p1.X - $p0.X) * $i / $Steps)
+            $y = [int][Math]::Round($p0.Y + ($p1.Y - $p0.Y) * $i / $Steps)
+            [SmokeMouse]::SetCursorPos($x, $y) | Out-Null
+            Start-Sleep -Milliseconds $StepMs   # real input pacing: the pointer's speed
+        }
+        Start-Sleep -Milliseconds 150   # real input pacing: rest before the release
+    } finally {
+        [SmokeMouse]::mouse_event([SmokeMouse]::LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 300   # real input: the release reaches the window
+        [SmokeMouse]::SetCursorPos($saved.X, $saved.Y) | Out-Null
+    }
 }

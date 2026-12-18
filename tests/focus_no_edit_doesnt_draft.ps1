@@ -63,36 +63,20 @@ try {
     # ── Select main zone (Column child of root in Profile 1). ──────
     Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → root container
     Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → main
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
 
-    # ─── V1: layout-child SizeW focus+flush, no typing ─────────────
-    # The reported bug. Click SizeW, click away (forces FlushOnFocusChange).
-    $rW = Get-FieldRect -TracePath $tracePath -FieldId "SizeW" -Zone "main"
-    if ($null -eq $rW) { throw "V1 setup: SizeW rect never emitted for main" }
-    Click-Field -Hwnd $ctx.Hwnd -Rect $rW
-    Start-Sleep -Milliseconds 200
-    # Click outside the inspector (canvas area) to trigger flush.
-    Click-At -Hwnd $ctx.Hwnd -X 200 -Y 200
-    Start-Sleep -Milliseconds 400
-    # Expect: no-edit short-circuit fired (committed=1 mutated=0 noop=1
-    # via the universal branch).
-    $results += Expect-Trace $tracePath `
-        'commit field=SizeW.*branch=no-edit committed=1 mutated=0 noop=1' "V1"
-    # Refute: no mutated=1 on SizeW (the bug's signature).
-    $results += Refute-Trace $tracePath `
-        'commit field=SizeW.*mutated=1' "V1-refute"
+    # ─── V1: main's width is Fill (no column_width), so W is not offered at all (2c
+    # step 5: W shows only for a Fixed width). The resolved-seed bug can't be reached on W
+    # here any more; V2 (H) and V4 (W after Fixed) keep the class covered.
+    $results += Refute-Trace $tracePath 'field-rect field=SizeW profile=\d+ zone="main"' "V1"
 
     # ─── V2: layout-child SizeH focus+flush, no typing ─────────────
-    # Reselect main (the outside-inspector click cleared selection).
-    Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → root
-    Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → main
-    Start-Sleep -Milliseconds 400
+    # main is still selected (V1 clicks nothing).
     $rH = Get-FieldRect -TracePath $tracePath -FieldId "SizeH" -Zone "main"
     if ($null -eq $rH) { throw "V2 setup: SizeH rect never emitted for main" }
     Click-Field -Hwnd $ctx.Hwnd -Rect $rH
-    Start-Sleep -Milliseconds 200
-    Click-At -Hwnd $ctx.Hwnd -X 200 -Y 200
-    Start-Sleep -Milliseconds 400
+    Click-At -Hwnd $ctx.Hwnd -X 700 -Y 400
+    Sync-Editor -Hwnd $ctx.Hwnd
     $results += Expect-Trace $tracePath `
         'commit field=SizeH.*branch=no-edit committed=1 mutated=0 noop=1' "V2"
     $results += Refute-Trace $tracePath `
@@ -106,17 +90,12 @@ try {
     Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → root
     Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → main
     Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → footer
-    Start-Sleep -Milliseconds 400
-    $hOverlay = Get-HeaderRect -TracePath $tracePath -Key "effects.overlay"
-    if ($null -eq $hOverlay) { throw "V3 setup: effects.overlay header never emitted for footer" }
-    Click-Field -Hwnd $ctx.Hwnd -Rect $hOverlay
-    Start-Sleep -Milliseconds 300
-    $rOpacityFooter = Get-FieldRect -TracePath $tracePath -FieldId "OverlayOpacity" -Zone "footer"
+    Sync-Editor -Hwnd $ctx.Hwnd
+    $rOpacityFooter = Get-SliderValueRect -TracePath $tracePath -FieldId "OverlayOpacity" -Zone "footer"
     if ($null -eq $rOpacityFooter) { throw "V3 setup: footer OverlayOpacity rect never emitted" }
     Click-Field -Hwnd $ctx.Hwnd -Rect $rOpacityFooter
-    Start-Sleep -Milliseconds 200
-    Click-At -Hwnd $ctx.Hwnd -X 200 -Y 200
-    Start-Sleep -Milliseconds 400
+    Click-At -Hwnd $ctx.Hwnd -X 700 -Y 400
+    Sync-Editor -Hwnd $ctx.Hwnd
     # NOTE: commit trace lines don't include zone (only field/buffer/profile/
     # branch/committed/mutated/noop). The scenario only ever clicks
     # OverlayOpacity once (on footer), so an unqualified pattern is
@@ -135,14 +114,19 @@ try {
     # doesn't over-suppress real edits).
     Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → root
     Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' → main
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
+    # Width: Fixed first (W shows only for a Fixed width), then edit W.
+    $rFixed = Get-SegmentRect -TracePath $tracePath -FieldId "WidthKind" -Choice "Fixed" -Zone "main"
+    if ($null -eq $rFixed) { throw "V4 setup: Width Fixed segment never emitted for main" }
+    Click-Field -Hwnd $ctx.Hwnd -Rect $rFixed
+    Sync-Editor -Hwnd $ctx.Hwnd
+    $results += Expect-Trace $tracePath 'commit field=WidthKind.*branch=width-kind committed=1 mutated=1' "V4-fixed"
     $rW2 = Get-FieldRect -TracePath $tracePath -FieldId "SizeW" -Zone "main"
     Click-Field -Hwnd $ctx.Hwnd -Rect $rW2
-    Start-Sleep -Milliseconds 200
-    # Type "1" — append (caret at end of seed). bufferDirty=true.
-    Type-Text -Hwnd $ctx.Hwnd -Text "1"
+    # Backspace one digit (caret at end of seed): a real, smaller value. bufferDirty=true.
+    Press-Key -Hwnd $ctx.Hwnd -Vk 0x08
     Press-Key -Hwnd $ctx.Hwnd -Vk $VK_RETURN
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
     # mutated=1 fires via layout-child branch (real change committed).
     $results += Expect-Trace $tracePath `
         'commit field=SizeW.*branch=layout-child committed=1 mutated=1 noop=0' "V4-positive"

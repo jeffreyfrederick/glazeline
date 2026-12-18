@@ -38,8 +38,7 @@ struct DispatcherState {
 };
 // std::map (sorted, stable iterators) so we can safely erase a state while another HWND's
 // state is alive. Lookups are O(log N) where N is the number of live chrome surfaces (≤ 4
-// in practice: picker + popup + dock + main — though only the picker and U3b are runtime
-// clients).
+// in practice: picker + popup + main — though only the picker and U3b are runtime clients).
 static std::map<HWND, DispatcherState> s_dispatchers;
 
 DispatcherState* StateFor(HWND hwnd) {

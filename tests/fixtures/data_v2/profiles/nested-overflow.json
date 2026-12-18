@@ -1,0 +1,48 @@
+{
+  "format": 2,
+  "name": "Nested Overflow Fixture",
+  "strip": {
+    "width": 1280,
+    "height": 48,
+    "direction": "across",
+    "items": [
+      {
+        "widget": "brand",
+        "width": 60,
+        "image": { "width": 34, "alignment": "center" },
+        "padding": { "left": 0, "right": 0 }
+      },
+      { "zone": "no_a", "width": 300 },
+      {
+        "direction": "across",
+        "width": 400,
+        "items": [{ "zone": "no_b", "width": 300 }, { "zone": "no_c", "width": 300 }]
+      },
+      { "zone": "no_d" },
+      { "widget": "clock", "width": 140 }
+    ]
+  },
+  "zones": [
+    { "role": "customer_view_alerts", "id": "no_a", "layout_mode": "static" },
+    { "role": "customer_view_alerts", "id": "no_b", "layout_mode": "static" },
+    { "role": "customer_view_alerts", "id": "no_c", "layout_mode": "static" },
+    { "role": "customer_view", "id": "no_d", "layout_mode": "static" }
+  ],
+  "typography": {
+    "family": "Geist",
+    "roles": {
+      "brand": { "size": 26, "weight": "black", "style": "italic" },
+      "badge": { "size": 14, "weight": "black", "style": "normal" },
+      "clock": { "size": 26, "weight": "black", "style": "normal" },
+      "carousel": { "size": 26, "weight": "black", "style": "normal" }
+    }
+  },
+  "effects": {
+    "badge_text_shadow": { "offset": { "x": 0, "y": 1.5 }, "blur": 1, "opacity": 0.95 },
+    "regions": {
+      "brand": { "shadow": { "enabled": true, "side": "right", "width": 12, "alpha": 0.95 } },
+      "clock": { "fade": { "enabled": true, "width": 140 } }
+    }
+  },
+  "animation_overrides": {}
+}

@@ -38,14 +38,31 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+      - name: Check the tag matches src/version.h
+        run: |
+          $h = Get-Content source\src\version.h -Raw
+          $parts = foreach ($p in 'MAJOR', 'MINOR', 'PATCH') {
+            if ($h -notmatch "#define\s+GLAZELINE_VERSION_$p\s+(\d+)") { throw "GLAZELINE_VERSION_$p not found in src/version.h" }
+            $Matches[1]
+          }
+          $version = $parts -join '.'
+          if ("v$version" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match src/version.h (v$version)" }
+          Write-Output "Tag matches src/version.h: v$version"
+        shell: pwsh
       - uses: actions/download-artifact@v4
         with:
           name: glazeline-windows-x64
           path: glazeline
       - name: Publish release
         run: |
-          Compress-Archive glazeline\* glazeline-${{ github.ref_name }}-windows-x64.zip
-          gh release create ${{ github.ref_name }} glazeline-${{ github.ref_name }}-windows-x64.zip --repo ${{ github.repository }} --title "Glazeline ${{ github.ref_name }}" --notes "See CHANGELOG.md for what is included."
+          $zip = "glazeline-${{ github.ref_name }}-windows-x64.zip"
+          Compress-Archive glazeline\* $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content "$zip.sha256" "$hash  $zip`n" -NoNewline -Encoding ascii
+          gh release create ${{ github.ref_name }} $zip "$zip.sha256" --repo ${{ github.repository }} --title "Glazeline ${{ github.ref_name }}" --notes "See CHANGELOG.md for what is included."
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

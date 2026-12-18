@@ -49,8 +49,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     $colRectPat = 'container-rect idx=1 depth=\d+ parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $col = $null
     foreach ($line in Get-Content $tracePath) {
@@ -58,22 +56,20 @@ try {
             $col = @{ X=[int]$Matches[1]; Y=[int]$Matches[2]; W=[int]$Matches[3]; H=[int]$Matches[4] }
         }
     }
-    Click-At -Hwnd $ctx.Hwnd -X ($col.X + 30) -Y ($col.Y + 10)
-    Start-Sleep -Milliseconds 150
+    # The middle of side_alerts: clear of the brand, which sits over the strip's left edge.
+    Select-Zone -Hwnd $ctx.Hwnd -TracePath $tracePath -Zone "side_alerts" | Out-Null
 
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_COPY,  [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 200
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_PASTE, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 300
+    Sync-Editor -Hwnd $ctx.Hwnd
 
     $v1 = Expect-Trace $tracePath "paste kind=leaf oldId='side_alerts' newId='new_zone_\d+'" "V1"
     $results += $v1
 
     # Ctrl+Z restores; Ctrl+S writes the restored state.
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_UNDO, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 250
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
 }
 finally {
     Stop-Editor -Ctx $ctx

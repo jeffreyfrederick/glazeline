@@ -12,7 +12,7 @@ $ADD = 30; $UNDO = 12; $REDO = 13; $SAVE = 9
 
 function Send-Command([int]$Cmd) {
     [SmokeP]::PostMessageW($ctx.Hwnd, 0x0111, [IntPtr]$Cmd, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 350
+    Sync-Editor -Hwnd $ctx.Hwnd
 }
 function Get-Saved { Send-Command $SAVE; return [System.IO.File]::ReadAllText($profilePath) }
 function Check([string]$Name, [bool]$Ok) {
@@ -35,7 +35,7 @@ try {
     }
 
     [SmokeP]::PostMessageW($ctx.Hwnd, 0x8004, [IntPtr]0, [IntPtr]0) | Out-Null   # drop the render target
-    Start-Sleep -Milliseconds 800
+    Sync-Editor -Hwnd $ctx.Hwnd
     Check "still running after a device loss" (-not $ctx.Process.HasExited)
     Send-Command $UNDO
     Check "edits still work after a device loss" ((Get-Saved) -eq $start)

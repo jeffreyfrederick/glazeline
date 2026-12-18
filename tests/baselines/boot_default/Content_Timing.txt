@@ -1,0 +1,13 @@
+profile: Content Timing
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=0 tree=row containers=1 leaves=3 depth=0
+zone alerts: x=60 y=0 w=192 h=80
+zone main: x=252 y=0 w=1336 h=80
+zone side: x=1588 y=0 w=192 h=80
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: leaf d=0 parent=0 widget=brand outer=0,0,60,80
+debug 2: leaf d=0 parent=0 zone=alerts outer=60,0,192,80
+debug 3: leaf d=0 parent=0 zone=main outer=252,0,1336,80
+debug 4: leaf d=0 parent=0 zone=side outer=1588,0,192,80
+debug 5: leaf d=0 parent=0 widget=clock outer=1780,0,140,80

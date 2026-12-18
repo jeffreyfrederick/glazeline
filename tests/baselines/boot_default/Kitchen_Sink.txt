@@ -5,22 +5,25 @@ report: valid errors=0 warnings=3 tree=row containers=3 leaves=8 depth=1
 warning 0: layout child 'ks_dash_b' width 644.0 exceeds available 591.5 — clamped
 warning 1: layout child 'ks_dash_d' width 703.0 exceeds available 591.5 — clamped
 warning 2: layout child 'ks_panel' height 600.0 exceeds available 80.0 — clamped
-zone ks_dash_a: x=246 y=0 w=591.5 h=38
-zone ks_dash_b: x=841.5 y=0 w=591.5 h=38
-zone ks_dash_c: x=246 y=42 w=591.5 h=38
-zone ks_dash_d: x=841.5 y=42 w=591.5 h=38
-zone ks_menu_a: x=0 y=0 w=240 h=24
-zone ks_menu_b: x=0 y=28 w=240 h=24
-zone ks_menu_c: x=0 y=56 w=240 h=24
-zone ks_panel: x=1439 y=0 w=127 h=80
+zone ks_dash_a: x=306 y=0 w=591.5 h=38
+zone ks_dash_b: x=901.5 y=0 w=591.5 h=38
+zone ks_dash_c: x=306 y=42 w=591.5 h=38
+zone ks_dash_d: x=901.5 y=42 w=591.5 h=38
+zone ks_menu_a: x=60 y=0 w=240 h=24
+zone ks_menu_b: x=60 y=28 w=240 h=24
+zone ks_menu_c: x=60 y=56 w=240 h=24
+zone ks_panel: x=1499 y=0 w=127 h=80
 debug 0: container row d=0 parent=-1 outer=0,0,1920,80
-debug 1: container column d=1 parent=0 outer=0,0,240,80
-debug 2: leaf d=1 parent=1 zone=ks_menu_a outer=0,0,240,24
-debug 3: leaf d=1 parent=1 zone=ks_menu_b outer=0,28,240,24
-debug 4: leaf d=1 parent=1 zone=ks_menu_c outer=0,56,240,24
-debug 5: container grid d=1 parent=0 outer=246,0,1187,80 grid=2x2 gap=4
-debug 6: leaf d=1 parent=5 zone=ks_dash_a outer=246,0,591.5,38 cell=0,0 span=1x1
-debug 7: leaf d=1 parent=5 zone=ks_dash_b outer=841.5,0,591.5,38 cell=1,0 span=1x1
-debug 8: leaf d=1 parent=5 zone=ks_dash_c outer=246,42,591.5,38 cell=0,1 span=1x1
-debug 9: leaf d=1 parent=5 zone=ks_dash_d outer=841.5,42,591.5,38 cell=1,1 span=1x1
-debug 10: leaf d=0 parent=0 zone=ks_panel outer=1439,0,127,80
+debug 1: leaf d=0 parent=0 widget=brand outer=0,0,60,80
+debug 2: container row d=1 parent=0 outer=60,0,1720,80
+debug 3: container column d=2 parent=2 outer=60,0,240,80
+debug 4: leaf d=2 parent=3 zone=ks_menu_a outer=60,0,240,24
+debug 5: leaf d=2 parent=3 zone=ks_menu_b outer=60,28,240,24
+debug 6: leaf d=2 parent=3 zone=ks_menu_c outer=60,56,240,24
+debug 7: container grid d=2 parent=2 outer=306,0,1187,80 grid=2x2 gap=4
+debug 8: leaf d=2 parent=7 zone=ks_dash_a outer=306,0,591.5,38 cell=0,0 span=1x1
+debug 9: leaf d=2 parent=7 zone=ks_dash_b outer=901.5,0,591.5,38 cell=1,0 span=1x1
+debug 10: leaf d=2 parent=7 zone=ks_dash_c outer=306,42,591.5,38 cell=0,1 span=1x1
+debug 11: leaf d=2 parent=7 zone=ks_dash_d outer=901.5,42,591.5,38 cell=1,1 span=1x1
+debug 12: leaf d=1 parent=2 zone=ks_panel outer=1499,0,127,80
+debug 13: leaf d=0 parent=0 widget=clock outer=1780,0,140,80

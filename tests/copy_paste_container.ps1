@@ -60,8 +60,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     # Select nested column container via tab.
     $tabPat = 'tab-rect idx=1 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
@@ -75,22 +73,22 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_COPY, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 200
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $v1 = Expect-Trace $tracePath "copy id='column' kind=container zonesInSlot=3" "V1"
         $results += $v1
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_PASTE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $v2 = Expect-Trace $tracePath "paste kind=container zoneCount=3 selectIdx=\d+" "V2"
         $results += $v2
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {

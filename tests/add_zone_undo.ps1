@@ -70,7 +70,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
 
     $tabPat = 'tab-rect idx=1 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
@@ -84,10 +83,9 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_ADD, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $addPat = "add-zone id='[^']+' parent=[0-9A-Fa-f]+ selectIdx=(-?\d+)"
         $v1 = Expect-Trace $tracePath $addPat "V1"
@@ -95,13 +93,12 @@ try {
 
         # Ctrl+Z — revert in-memory.
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_UNDO, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 250
 
         # Ctrl+S — write the reverted state back. Save serializer will
         # normalize JSON formatting; the structural dump (next step)
         # is the right signal since it represents resolved layout state.
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {

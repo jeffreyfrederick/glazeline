@@ -8,7 +8,7 @@
 // Determinism is load-bearing for G2 idempotence. Every emit path makes a deterministic
 // choice (canonical attribute order, FmtFloat3 normalizing "37.0" and "37.000" to "37",
 // EmitColorSpecValue producing uppercase hex, CRLF terminators throughout). The first time
-// content.scl rounds through the serializer it normalizes; subsequent rounds are
+// content.gzl rounds through the serializer it normalizes; subsequent rounds are
 // byte-identical to the first.
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -242,8 +242,8 @@ void EmitVariableElement(std::wstring& out, const Element& e, int level)
     // RESOLVED runtime value at this point in the apply, not authored
     // content. Authored body inside <variable> was diagnosed away by
     // MCompileVariable; we never round-trip body bytes for content-side
-    // variables. (values.scl uses the text-bearing form; that's not
-    // serialized by this path — editor never writes values.scl per
+    // variables. (values.gzl uses the text-bearing form; that's not
+    // serialized by this path — editor never writes values.gzl per
     // §7 file ownership.)
     out += L"/>\r\n";
 }
@@ -310,7 +310,7 @@ void EmitGroup(std::wstring& out, const CarouselGroup& group, int level)
 void EmitZone(std::wstring& out, const Zone& z)
 {
     out += L"<zone";
-    // Identity emission: when role == id (the common content.scl authoring shape, e.g.
+    // Identity emission: when role == id (the common content.gzl authoring shape, e.g.
     // <zone id="customer_view">), emit just id. When they differ (separate role + id
     // authoring), emit both in the parser's canonical read order (role first).
     if (z.role != z.id && !z.role.empty()) {
@@ -454,6 +454,13 @@ std::wstring SerializeZones(const std::vector<Zone>& zones,
         if (i > 0) out += L"\r\n";   // blank line between zones
         EmitZone(out, zones[i]);
     }
+    return out;
+}
+
+std::wstring SerializeSlide(const Slide& slide)
+{
+    std::wstring out;
+    EmitSlide(out, slide, 0);
     return out;
 }
 

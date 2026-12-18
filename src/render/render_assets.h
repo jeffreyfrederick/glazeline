@@ -147,6 +147,6 @@ bool Asset_IsSameFile(const std::wstring& basename, const std::wstring& path);
 //
 // Single read entry point for every consumer that previously called
 // `g_assetBitmaps.find(key)`. The lazy-upload-on-miss behavior makes peer contexts (the
-// dock's RenderContext) "just work" — first frame uploads, subsequent frames hit the
-// per-context cache.
+// popup's and picker's RenderContexts) "just work" — first frame uploads, subsequent frames
+// hit the per-context cache.
 ID2D1Bitmap* Render_LookupAssetBitmap(const std::wstring& key);

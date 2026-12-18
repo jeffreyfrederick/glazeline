@@ -114,8 +114,10 @@
 
 #include <cmath>              // std::ceil / std::floor (SnappedZoneRight / SnappedZoneLeft inline bodies)
 #include <d2d1.h>             // D2D1_RECT_F (ZoneActualRect / SnappedZone* / RenderZone signatures)
+#include <vector>             // g_zoneDrawnRects
 
 #include "../scene_types.h"   // Zone, ContentSnapshot (function signatures)
+#include "../layout/layout_compile.h"   // LayoutCompile::WidgetShadow (ActiveBrandShadow)
 
 // ─── Reapply triggers ──────────────────────────────────────────────────────
 // ApplyFullLayoutPipeline — runs compile → rebuild → canvas → metrics → shape
@@ -131,7 +133,7 @@ void ApplyFullLayoutPipeline();
 // writes don't change layout structure) and Editor_RetargetTweensAfterRecompile (no
 // debugRects change → no tween retarget needed). Calls RunSyncPass at the tail because
 // syncGroup followers receive leader state — fast-skips when no syncGroup is declared (the
-// common case for content-edit dock sessions).
+// common case for content-edit sessions).
 //
 // CONTRACT — caller MUST guarantee:
 //   • zoneIdx is in [0, g_zones.size()).
@@ -193,21 +195,40 @@ float ArtboardHeight();
 // g_windowHeight-derived (height). Read at every render frame; cheap.
 // Brand+Clock heights both = PrimaryTickerRowHeight() — chrome auto-derives
 // height from the topmost ticker-mode zone in the active profile.
+// Widths are the strip items' (LayoutCompile::StripWidgetWidth, whole pixels; 0 off the strip).
 float EffectiveBrandWidth();
-float EffectiveBrandGap();   // space between the brand panel and the zones
 float EffectiveClockWidth();
 float EffectiveBrandHeight();
 float EffectiveClockHeight();
 
-// per-profile chrome rect resolvers. When the active profile has chrome.brand.hasRect (or
-// clock) → return the declared rect. Otherwise → return the canonical implicit rect: brand
-// at (0, 0, EffectiveBrandWidth, EffectiveBrandHeight), clock at (winW -
-// EffectiveClockWidth, 0, winW, EffectiveClockHeight). Read at every render frame from
-// main.cpp's chrome paint sites; cheap (one indirect load + a branch on chrome.present).
-// winW is the live render-target width so the canonical clock anchor stays pinned to the
-// window's right edge across resizes.
-D2D1_RECT_F EffectiveBrandRect(float winW);
-D2D1_RECT_F EffectiveClockRect(float winW);
+// per-profile chrome rect resolvers: the brand and clock items of the active layout's
+// compiled strip (x and width), painted at the item's own y / height when it sets one, else
+// from the top down to EffectiveBrand/ClockHeight. Off the strip → zero extent. No width
+// argument: the compiled strip is the artboard (ArtboardWidth(), which every compile uses),
+// and the no-layout fallback reads ArtboardWidth() itself.
+D2D1_RECT_F EffectiveBrandRect();
+D2D1_RECT_F EffectiveClockRect();
+
+// The span between the widgets that holds the layout's own root (the content item of the
+// compiled strip) and which way each widget faces it: brandFacesRight / clockFacesRight =
+// the content is on that widget's right, so its inner edge is its right edge.
+struct StripBand { float left, right; bool brandFacesRight, clockFacesRight; };
+StripBand EffectiveStripBand();
+
+// The gap where content beside the widget comes to rest (the widget item's "gap";
+// EffectiveBrandGap / EffectiveClockGap), never negative.
+float ActiveBrandGap();
+float ActiveClockGap();
+
+// The shadow each widget casts over the content beside it (ResolveBrandShadow /
+// ResolveClockShadow with the active layout's effects).
+LayoutCompile::WidgetShadow ActiveBrandShadow();
+LayoutCompile::WidgetShadow ActiveClockShadow();
+
+// The fade each widget puts on the content beside it (ResolveBrandFade / ResolveClockFade
+// with the active layout's effects).
+LayoutCompile::WidgetFade ActiveBrandFade();
+LayoutCompile::WidgetFade ActiveClockFade();
 
 // ─── Per-frame sync-group propagation ──────────────────────────────────────
 // RunSyncPass — mirrors leader-zone item-cycle state onto every follower
@@ -282,19 +303,17 @@ ResolveZoneEffect(const Map& m, const Zone& z)
     return nullptr;
 }
 
-// Map a zone's design-space rect to actual window coords. Ticker zones occupy the carousel
-// lane between brand and clock; static zones span the full window when chrome is NOT
-// active, or the chrome-reduced carousel lane when chrome IS active. Vertical extent is
-// always the full window height (carouselH).
-//
-// chromeActive=true means the active profile authored chrome and the layout solver reserved
-// a strip via AvailableLayoutRect. Static zones in that case must respect the same strip —
-// otherwise w:1.0 static zones for chrome-active profiles span past the layout-reserved
-// area into the chrome rect itself.
-D2D1_RECT_F ZoneActualRect(const Zone& z,
-                            float carouselX, float carouselW,
-                            float carouselH, float winW,
-                            bool chromeActive);
+// Where a zone is drawn: exactly its compiled rect (x/y/width/height). The layout compiler
+// already left room for the brand and clock, so the strip and the editor share one set of
+// numbers.
+D2D1_RECT_F ZoneActualRect(const Zone& z);
+
+// The rect Render() drew each runtime zone at last frame (index = g_zones index), so the
+// editor can check it against the compiled rect. Resized only when the zone count changes.
+extern std::vector<D2D1_RECT_F> g_zoneDrawnRects;
+// The part of each drawn rect that shows: cut at the brand and clock, and at the edge of a
+// container the zone overflows. Same index as g_zones.
+extern std::vector<D2D1_RECT_F> g_zoneVisibleRects;
 
 // Pixel column where a zone's edge JOINS its late-painted neighbors (fade
 // strip, drop shadow). Bg fill ends at this column, the late paint starts
@@ -319,9 +338,11 @@ void UpdateZone(Zone& z, float dt, float zoneW);
 // (main.cpp's Render()) holds zone declared-order and chrome-row interleave;
 // RenderZone draws strictly within the rect it's given. Universal model:
 // zone is a layout container; per-slide render branch is dispatched inside
-// by Slide::mode.
+// by Slide::mode. A ticker slide in a zone whose clip starts at brandEdgeX (the brand's
+// inner edge, when the brand is the widget at the band's left edge) may scroll on under the
+// brand; pass -FLT_MAX when there is no such edge.
 void RenderZone(const Zone& z, const D2D1_RECT_F& r,
-                const D2D1_RECT_F& clipR, float carouselX);
+                const D2D1_RECT_F& clipR, float brandEdgeX);
 
 // Chrome-free single-slide render into `rect`. Draws `slide` with `zone`'s typography +
 // flex justify/cross-axis, no chrome-occlusion gutters, no carousel animation. Built for

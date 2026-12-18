@@ -9,6 +9,9 @@
 # grows 2×2 → 2×3 and the pasted leaf lands at cell=(0,2) with a fresh id.
 # ──────────────────────────────────────────────────────────────────────
 
+# (The layout dump is rooted at the strip: strip 0, brand 1, this layout's root 2 as a group,
+# since its gap stays its own; so the nested column is debug 3 and the grid debug 7.)
+
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "_helpers.ps1")
 
@@ -41,7 +44,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
 
     # Click side_alerts to select + Copy.
     $colRectPat = 'container-rect idx=1 depth=\d+ parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
@@ -51,10 +53,9 @@ try {
             $col = @{ X=[int]$Matches[1]; Y=[int]$Matches[2]; W=[int]$Matches[3]; H=[int]$Matches[4] }
         }
     }
-    Click-At -Hwnd $ctx.Hwnd -X ($col.X + 30) -Y ($col.Y + 10)
-    Start-Sleep -Milliseconds 150
+    # The middle of side_alerts: clear of the brand, which sits over the strip's left edge.
+    Select-Zone -Hwnd $ctx.Hwnd -TracePath $tracePath -Zone "side_alerts" | Out-Null
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_COPY, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 200
 
     # Now select the grid container via tab-click.
     $tabPat = 'tab-rect idx=5 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
@@ -65,17 +66,16 @@ try {
         }
     }
     Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-    Start-Sleep -Milliseconds 150
 
     # Paste into the selected grid.
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_PASTE, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 300
+    Sync-Editor -Hwnd $ctx.Hwnd
 
     $v1 = Expect-Trace $tracePath "paste kind=leaf oldId='side_alerts' newId='new_zone_\d+' selectIdx=\d+" "V1"
     $results += $v1
 
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
 }
 finally {
     Stop-Editor -Ctx $ctx
@@ -87,14 +87,14 @@ try {
     $dump = Take-StructuralDump -Label "post"
 
     # V2: Grid grew 2x2 → 2x3.
-    $v2 = $dump -match 'container grid d=1 parent=0 outer=[^\n]+grid=2x3 gap=6'
+    $v2 = $dump -match 'container grid d=2 parent=2 outer=[^\n]+grid=2x3 gap=6'
     if ($v2) { Write-Host "  V2 PASS  Grid auto-grew to 2x3 (was 2x2)" }
     else     { Write-Host "  V2 FAIL  Grid did not auto-grow" }
     $results += $v2
 
     # V3: pasted leaf in the grid (parent=5) at cell=0,2.
     $v3 = ($dump -split "`n" | Where-Object {
-        $_ -match '^debug \d+: leaf d=1 parent=5 zone=new_zone_\d+[^\n]+cell=0,2'
+        $_ -match '^debug \d+: leaf d=2 parent=7 zone=new_zone_\d+[^\n]+cell=0,2'
     }).Count -gt 0
     if ($v3) { Write-Host "  V3 PASS  pasted leaf inside grid at cell=0,2" }
     else     { Write-Host "  V3 FAIL  pasted leaf not at expected cell" }

@@ -1,17 +1,11 @@
 # ──────────────────────────────────────────────────────────────────────
-# SMOKE GATE — Delete-confirm Delete commits the mutation.
+# SMOKE GATE — Delete on a container with zones in it deletes at once (no prompt).
 #
-# Tests commit path: when the user confirms the delete-confirm modal (Tab to move focus
-# from default Cancel to Delete, then Enter), the populated container's full subtree is
-# removed — same end state as direct delete, just gated through the modal.
-#
-# Strategy: select populated column, fire cmd 32 (modal opens), Tab → focus on Delete (idx
-# 0), Enter → fires Delete with the 260ms close-out tween, then mutation runs. Verify (a)
-# result= Delete trace, (b) delete kind=container wasPopulated=1 fires after the tween.
-#
-# Combines confirm-fires + mutation-runs in one gate; delete_ container_subtree already
-# covers the post-mutation tree shape with the same Tab+Enter navigation, so this gate
-# focuses on the modal callback's proper dispatch.
+# Format 2 step 4, decision 7: Delete never asks; one Undo brings everything back (the
+# file side is structure_delete_file). Select the populated column, fire cmd 32: no
+# delete-confirm modal opens, and the container and its subtree go right away.
+#   V1 no "modal: delete-confirm" line
+#   V2 delete kind=container id='' wasPopulated=1 fires without any key press
 # ──────────────────────────────────────────────────────────────────────
 
 $ErrorActionPreference = "Stop"
@@ -29,8 +23,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     $tabPat = 'tab-rect idx=1 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
     foreach ($line in Get-Content $tracePath) {
@@ -43,27 +35,16 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_DELETE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 200
+        Sync-Editor -Hwnd $ctx.Hwnd
 
-        $v1 = Expect-Trace $tracePath "modal: delete-confirm container='column' childCount=3" "V1"
+        $v1 = Refute-Trace $tracePath "modal: delete-confirm" "V1"
         $results += $v1
 
-        # Default focus = Cancel (idx 1). Tab cycles 1 → 0 (Delete).
-        Press-Key -Hwnd $ctx.Hwnd -Vk $script:VK_TAB
-        Start-Sleep -Milliseconds 80
-        Press-Key -Hwnd $ctx.Hwnd -Vk $script:VK_RETURN
-        # 260ms close-out tween + callback dispatch + mutation +
-        # ApplyFullLayoutPipeline.
-        Start-Sleep -Milliseconds 500
-
-        $v2 = Expect-Trace $tracePath "modal: delete-confirm result=Delete" "V2"
+        $v2 = Expect-Trace $tracePath "delete kind=container id='' wasPopulated=1 parentSelectIdx=\d+" "V2"
         $results += $v2
-
-        $v3 = Expect-Trace $tracePath "delete kind=container id='' wasPopulated=1 parentSelectIdx=\d+" "V3"
-        $results += $v3
     }
 }
 finally {

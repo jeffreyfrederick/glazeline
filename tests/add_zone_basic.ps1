@@ -22,9 +22,12 @@
 #   V1: add-zone trace emit fires (proves the cmd reached the handler).
 #   V2: trace's selectIdx is the new zone's debugRect (proves selection follows the new
 #       node).
-#   V3: post-save structural dump shows the new "new_zone_1" leaf in the nested column
+#   V3: post-save structural dump shows the new "zone 1" leaf in the nested column
 #       (parent=1), proving the add + save round-trip persists the structural change.
 # ──────────────────────────────────────────────────────────────────────
+
+# (The layout dump is rooted at the strip: strip 0, brand 1, this layout's root 2 as a group,
+# since its gap stays its own; so the nested column is debug 3 and the grid debug 7.)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "_helpers.ps1")
@@ -65,8 +68,6 @@ $results = @()
 $dumpDiffersFromPre = $false
 
 try {
-    Start-Sleep -Milliseconds 200
-
     # Step 1: select the nested column container via tab-click.
     $tabPat = 'tab-rect idx=1 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
@@ -80,11 +81,11 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         # Step 2: dispatch cmd 30 (Add Zone).
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_ADD, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 250
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         # V1: trace emit confirms the handler fired.
         # MSVC %p prints uppercase hex without the 0x prefix (e.g.,
@@ -116,7 +117,7 @@ try {
 
         # Save the profile so the offline dump can verify persistence.
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {
@@ -128,13 +129,13 @@ finally {
 # V3: dump the post-save state and check the new zone landed.
 try {
     $postDump = Take-StructuralDump -Label "post"
-    # Expect: a line like "zone new_zone_1: ..." AND a debug entry like
-    # "leaf d=... parent=1 zone=new_zone_1 ..." (parent=1 because we
+    # Expect: a line like "zone zone 1: ..." AND a debug entry like
+    # "leaf d=... parent=1 zone=zone 1 ..." (parent=1 because we
     # added under the nested column at debug index 1).
-    $zoneEmit  = $postDump -match 'zone new_zone_1:'
-    $leafEmit  = $postDump -match 'leaf d=\d+ parent=1 zone=new_zone_1'
+    $zoneEmit  = $postDump -match 'zone zone 1:'
+    $leafEmit  = $postDump -match 'leaf d=\d+ parent=3 zone=zone 1'
     if ($zoneEmit -and $leafEmit) {
-        Write-Host "  V3 PASS  new_zone_1 persisted as a leaf under nested column (parent=1)"
+        Write-Host "  V3 PASS  zone 1 persisted as a leaf under nested column (parent=1)"
         $results += $true
     } else {
         Write-Host "  V3 FAIL  zoneEmit=$zoneEmit leafEmit=$leafEmit"

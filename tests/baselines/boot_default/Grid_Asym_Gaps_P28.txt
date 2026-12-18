@@ -2,12 +2,15 @@ profile: Grid Asym Gaps P28
 window: 1920 80
 mode: layout
 report: valid errors=0 warnings=0 tree=grid containers=1 leaves=4 depth=0
-zone ag_a: x=0 y=0 w=958 h=30
-zone ag_b: x=962 y=0 w=958 h=30
-zone ag_c: x=0 y=50 w=958 h=30
-zone ag_d: x=962 y=50 w=958 h=30
-debug 0: container grid d=0 parent=-1 outer=0,0,1920,80 grid=2x2 rowGap=20 columnGap=4
-debug 1: leaf d=0 parent=0 zone=ag_a outer=0,0,958,30 cell=0,0 span=1x1
-debug 2: leaf d=0 parent=0 zone=ag_b outer=962,0,958,30 cell=1,0 span=1x1
-debug 3: leaf d=0 parent=0 zone=ag_c outer=0,50,958,30 cell=0,1 span=1x1
-debug 4: leaf d=0 parent=0 zone=ag_d outer=962,50,958,30 cell=1,1 span=1x1
+zone ag_a: x=60 y=0 w=858 h=30
+zone ag_b: x=922 y=0 w=858 h=30
+zone ag_c: x=60 y=50 w=858 h=30
+zone ag_d: x=922 y=50 w=858 h=30
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: leaf d=0 parent=0 widget=brand outer=0,0,60,80
+debug 2: container grid d=1 parent=0 outer=60,0,1720,80 grid=2x2 rowGap=20 columnGap=4
+debug 3: leaf d=1 parent=2 zone=ag_a outer=60,0,858,30 cell=0,0 span=1x1
+debug 4: leaf d=1 parent=2 zone=ag_b outer=922,0,858,30 cell=1,0 span=1x1
+debug 5: leaf d=1 parent=2 zone=ag_c outer=60,50,858,30 cell=0,1 span=1x1
+debug 6: leaf d=1 parent=2 zone=ag_d outer=922,50,858,30 cell=1,1 span=1x1
+debug 7: leaf d=0 parent=0 widget=clock outer=1780,0,140,80

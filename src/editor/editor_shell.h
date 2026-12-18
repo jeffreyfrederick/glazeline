@@ -31,13 +31,11 @@
 
 #include <d2d1.h>
 
-#include "editor_design_system.h"   // shell top reserve derived from
-                                    // EditorSemantic::gapTight + EditorSize::titlebarHeight
-#include "editor_chrome.h"          // chrome geometry constants
-                                    // (kInspectorRightGapPx, kToolRailWidthPx/LeftGapPx,
-                                    // kStatusStripHeightPx/BottomGapPx) consumed by the
-                                    // reserve derivations below. chrome.h does not include
-                                    // shell.h — verified no circular dependency.
+#include "editor_design_system.h"   // frame tokens: gapFrame, barHeight, leftPanelWidth,
+                                    // inspectorWidth
+#include "editor_chrome.h"          // kStatusStripHeightPx, consumed by the bottom reserve.
+                                    // chrome.h does not include shell.h — no circular
+                                    // dependency.
 
 // Editor-wide mode discriminator. Runtime is the production render path;
 // LayoutEdit activates the shell, the canvas frame, the inspector, the
@@ -48,54 +46,55 @@ enum class EditorMode { Runtime, LayoutEdit };
 // declaration so any TU including editor_shell.h can read or compare it.
 extern EditorMode g_editorMode;
 
-// Shell reserves. Pixels on the outside of the interior viewport.
+// The editor frame (phase 2a, GLAZELINE_REDESIGN.md section 4): a top bar across the
+// window, then three columns that run to the bottom edge: the left panel, the middle
+// column and the inspector. The middle column holds the tool row, the canvas and the
+// status line.
 //
-// CANVAS-FACING CONSISTENCY RULE: every chrome surface has the same canvas-facing breathing
-// gap, expressed by EditorSemantic::gapChromeToCanvas. All four reserves derive their
-// canvas-facing component from this single token; the surface's own dimension and
-// window-edge gap make up the other two terms. Any future retune of the canvas-facing gap
-// flows through to all four surfaces.
+//   ┌──────────────────────────── top bar ─────────────────────────────┐
+//   ├────────────┬─────────────────────────────────────┬───────────────┤
+//   │            │              tool row               │               │
+//   │    left    ├─────────────────────────────────────┤   inspector   │
+//   │   panel    │      interior (framed canvas)       │               │
+//   │            ├─────────────────────────────────────┤               │
+//   │            │             status line             │               │
+//   └────────────┴─────────────────────────────────────┴───────────────┘
 //
-//   Top reserve     = window-edge gap (gapTight) + toolbar height + canvas-facing gap
-//   Bottom reserve  = canvas-facing gap + status strip height + window-edge gap (s4)
-//   Left reserve    = window-edge gap (s4) + rail width + canvas-facing gap
-//   Right reserve   = canvas-facing gap + inspector width + window-edge gap (s4)
+// Every gap, window edge and between panels, is EditorSemantic::gapFrame (s12). The
+// tracks are fixed sizes from the design system, so the frame is a short token sum; the
+// controls inside each panel are laid out with Clay.
 //
-// Window-edge gap consistency is FLAGGED (toolbar 8/8 symmetric vs rail/status/inspector
-// using 4 at window edge) but DEFERRED to a separate audit. Mixing canvas-facing and
-// window-edge consistency conflates two distinct concerns; the canvas-facing rule lands
-// first.
+// Reserves are the pixels around the interior, used to size the window around the canvas.
 static constexpr float kEditorShellTopReservePx    =
-    EditorSemantic::gapTight              // window-edge gap (toolbar top → window top)
-  + EditorSize::titlebarHeight            // toolbar height
-  + EditorSemantic::gapChromeToCanvas;    // canvas-facing gap (toolbar bottom → canvas top)
+    EditorSemantic::gapFrame + EditorSize::barHeight     // top bar
+  + EditorSemantic::gapFrame + EditorSize::barHeight     // tool row
+  + EditorSemantic::gapFrame;                            // tool row → canvas
 static constexpr float kEditorShellBottomReservePx =
-    EditorSemantic::gapChromeToCanvas     // canvas-facing gap (status top → canvas bottom)
-  + kStatusStripHeightPx                  // status strip height
-  + kStatusStripBottomGapPx;              // window-edge gap (status bottom → window bottom)
+    EditorSemantic::gapFrame + kStatusStripHeightPx      // canvas → status line
+  + EditorSemantic::gapFrame;                            // status line → window bottom
 static constexpr float kEditorShellLeftReservePx   =
-    kToolRailLeftGapPx                    // window-edge gap (rail left → window left)
-  + kToolRailWidthPx                      // rail width
-  + EditorSemantic::gapChromeToCanvas;    // canvas-facing gap (rail right → canvas left)
+    EditorSemantic::gapFrame + EditorSize::leftPanelWidth
+  + EditorSemantic::gapFrame;
 static constexpr float kEditorShellRightReservePx  =
-    EditorSemantic::gapChromeToCanvas     // canvas-facing gap (inspector left → canvas right)
-  + EditorSize::inspectorWidth            // inspector panel width
-  + kInspectorRightGapPx;                 // window-edge gap (inspector right → window right)
+    EditorSemantic::gapFrame + EditorSize::inspectorWidth
+  + EditorSemantic::gapFrame;
 
-// EditorShell — the 4-edge chrome layout in editor mode. The shell wraps the authored
-// canvas on all four sides:
-//   toolbarSlot   — top strip (full client width)
-//   statusSlot    — bottom strip (full client width)
-//   railSlot      — left strip, between toolbar and status
-//   inspectorSlot — right strip, between toolbar and status
+// EditorShell — the frame's panel rects in editor mode (the panels' own outlines, gaps
+// already taken out):
+//   toolbarSlot   — the top bar
+//   leftPanelSlot — the left panel, top bar to window bottom
+//   toolRowSlot   — the tool row at the top of the middle column
 //   interior      — the framed design surface where the canvas renders
+//   statusSlot    — the status line at the bottom of the middle column
+//   inspectorSlot — the inspector, top bar to window bottom
 //
-// In runtime mode the shell collapses (interior == full client), so callers get identity
-// geometry and production output is bit-identical to pre-28.1c.
+// In runtime mode the shell collapses (interior == full client, all panels zero-area), so
+// production output is unchanged.
 struct EditorShell {
     D2D1_RECT_F toolbarSlot;
+    D2D1_RECT_F leftPanelSlot;
+    D2D1_RECT_F toolRowSlot;
     D2D1_RECT_F statusSlot;
-    D2D1_RECT_F railSlot;
     D2D1_RECT_F inspectorSlot;
     D2D1_RECT_F interior;
     bool        active;
@@ -114,15 +113,29 @@ inline EditorShell Editor_ResolveShell(float clientW, float clientH)
         s.active   = false;
         return s;
     }
-    const float L = kEditorShellLeftReservePx;
-    const float R = kEditorShellRightReservePx;
-    const float T = kEditorShellTopReservePx;
-    const float B = kEditorShellBottomReservePx;
-    s.toolbarSlot   = {0.0f,        0.0f,        clientW,     T};
-    s.statusSlot    = {0.0f,        clientH - B, clientW,     clientH};
-    s.railSlot      = {0.0f,        T,           L,           clientH - B};
-    s.inspectorSlot = {clientW - R, T,           clientW,     clientH - B};
-    s.interior      = {L,           T,           clientW - R, clientH - B};
+    const float g    = EditorSemantic::gapFrame;
+    const float bar  = EditorSize::barHeight;
+    // Columns.
+    const float leftL = g;
+    const float leftR = leftL + EditorSize::leftPanelWidth;
+    const float inspR = clientW - g;
+    const float inspL = inspR - EditorSize::inspectorWidth;
+    const float midL  = leftR + g;
+    const float midR  = inspL - g;
+    // Rows.
+    const float barTop    = g;
+    const float barBottom = barTop + bar;
+    const float colTop    = barBottom + g;        // top of the three columns
+    const float colBottom = clientH - g;
+    const float rowBottom = colTop + bar;         // tool row
+    const float statusTop = colBottom - kStatusStripHeightPx;
+
+    s.toolbarSlot   = {g,     barTop,          clientW - g, barBottom};
+    s.leftPanelSlot = {leftL, colTop,          leftR,       colBottom};
+    s.toolRowSlot   = {midL,  colTop,          midR,        rowBottom};
+    s.interior      = {midL,  rowBottom + g,   midR,        statusTop - g};
+    s.statusSlot    = {midL,  statusTop,       midR,        colBottom};
+    s.inspectorSlot = {inspL, colTop,          inspR,       colBottom};
     s.active        = true;
     return s;
 }

@@ -1,0 +1,13 @@
+profile: Fade Keys Fixture
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=0 tree=row containers=1 leaves=3 depth=0
+zone fade_both: x=571 y=0 w=806 h=80
+zone fade_default: x=1377 y=0 w=403 h=80
+zone fade_left: x=168 y=0 w=403 h=80
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: leaf d=0 parent=0 widget=brand outer=0,0,168,80
+debug 2: leaf d=0 parent=0 zone=fade_left outer=168,0,403,80
+debug 3: leaf d=0 parent=0 zone=fade_both outer=571,0,806,80
+debug 4: leaf d=0 parent=0 zone=fade_default outer=1377,0,403,80
+debug 5: leaf d=0 parent=0 widget=clock outer=1780,0,140,80

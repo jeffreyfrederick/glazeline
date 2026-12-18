@@ -47,10 +47,8 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    # Let the overlay render at least one frame so tab-rect emits are
-    # in the trace before the V1 lookup. Boot-Editor's settle includes
-    # a 700 ms wait; an extra hundred ms covers initial render variance.
-    Start-Sleep -Milliseconds 200
+    # Boot-Editor ends with a sync, so the overlay has drawn and its tab-rect
+    # emits are in the trace before the V1 lookup.
 
     # ─── V1: tab-rect emit for nested column (idx 1) ───────────────
     # Latest emit; pattern captures x/y/w/h.
@@ -79,7 +77,7 @@ try {
         $clickX = $latestTab.X + [int]($latestTab.W / 2)
         $clickY = $latestTab.Y + [int]($latestTab.H / 2)
         Click-At -Hwnd $ctx.Hwnd -X $clickX -Y $clickY
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
         $v2_ok = Expect-Trace $tracePath `
             'tab-select idx=1 prev=-?\d+ depth=\d+ isContainer=1 parentIdx=0' "V2"
         $results += $v2_ok

@@ -89,6 +89,38 @@ ShadowSide, ShadowWidth, ShadowAlpha, OverlayOpacity,
 BackgroundEnabled, OverlayEnabled, ShadowEnabled). Renaming
 these is a breaking change for every scenario script — keep stable.
 
+### Waiting, not sleeping
+
+A test waits for the app, not for a fixed time (`_helpers.ps1`):
+
+- `Sync-Editor $hwnd` posts the test sync key (an F24 key-up, only with
+  `GLAZELINE_INSPECTOR_TRACE`) and waits for the app's `[test] sync n=N` line: every message
+  posted before it has been handled, a whole frame drawn since, and no rect line is still
+  changing. Use it after input, before reading rects or files.
+- `Wait-Trace $trace $pattern -Since (Get-TraceMark $trace)` waits for a line the app writes
+  when something happens later on its own (a file reload, a timer).
+- `Wait-Until { ... }` polls any other condition (a file written, the process gone).
+
+All three fail the test with a `WAIT TIMEOUT` line when the wait runs out. A fixed
+`Start-Sleep` is only for time itself (a fade, a clock tick, a double-click interval, a capture
+window, real-cursor input); each one says why in a comment.
+
+### Running only what a change needs
+
+```powershell
+pwsh -File tests\run_all_f42.ps1 -Changed              # files changed since main
+pwsh -File tests\run_all_f42.ps1 -Changed -Base HEAD~3 # or since any ref
+pwsh -File tests\run_all_f42.ps1 -Changed -DryRun      # print the plan only
+```
+
+`test_map.psd1` lists which test tags and tests each source path needs. Committed, uncommitted
+and new files all count. A changed test runs itself; a changed `_library.ps1` runs every test
+that uses it; layout format and loading changes add the layout baselines and round trips. A
+file the map doesn't know runs the whole suite and the runner names it: add it to the map.
+
+`move_every_zone_nowindow.ps1` runs without a window (dump and re-save modes), so it needs no
+screen; `move_every_zone.ps1` keeps the moves that need one.
+
 ### Adding a test
 
 1. Copy `_template_inspector_scenario.ps1` to a name that says what it covers.

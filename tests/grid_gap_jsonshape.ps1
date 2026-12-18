@@ -36,9 +36,8 @@ function Save-And-Read {
     $backup = Get-Content -Path $ProfilePath -Raw -Encoding UTF8
     $ctx = Boot-Editor -ProfileName $ProfileName -TracePath $tracePath
     try {
-        Start-Sleep -Milliseconds 200
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 350
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
     finally {
         Stop-Editor -Ctx $ctx

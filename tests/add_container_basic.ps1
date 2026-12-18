@@ -20,6 +20,9 @@
 #       subsequent adds or DnD.)
 # ──────────────────────────────────────────────────────────────────────
 
+# (The layout dump is rooted at the strip: strip 0, brand 1, this layout's root 2 as a group,
+# since its gap stays its own; so the nested column is debug 3 and the grid debug 7.)
+
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "_helpers.ps1")
 
@@ -52,8 +55,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     # Select the nested column container (debug 1) via tab-click.
     $tabPat = 'tab-rect idx=1 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
@@ -67,10 +68,10 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_ADD_C, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         # V1 + V2 from trace.
         $addPat = "add-container parent=([0-9A-Fa-f]+) newChild=([0-9A-Fa-f]+) selectIdx=(-?\d+)"
@@ -96,7 +97,7 @@ try {
         }
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {
@@ -122,10 +123,10 @@ try {
     # Cleanest test: the new "container row" line at parent=1 has
     # NO subsequent leaf lines with parent equal to its debug index.
     $newContainerLine = $dump -split "`n" | Where-Object {
-        $_ -match '^debug (\d+): container row d=2 parent=1 '
+        $_ -match '^debug (\d+): container row d=3 parent=3 '
     } | Select-Object -First 1
     if ($null -eq $newContainerLine) {
-        Write-Host "  V4 FAIL  no 'container row d=2 parent=1' line — new container not placed under column"
+        Write-Host "  V4 FAIL  no 'container row d=3 parent=3' line — new container not placed under column"
         $results += $false
     } else {
         $newContainerLine -match '^debug (\d+): ' | Out-Null

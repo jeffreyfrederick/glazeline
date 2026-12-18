@@ -54,7 +54,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
     # Select nested column container via tab.
     $tabPat = 'tab-rect idx=1 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
@@ -68,26 +67,24 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
 
+        $mark = Get-TraceMark $tracePath
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_DELETE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         # Press Tab to cycle focus → Delete (idx 0 — Tab forward wraps from N-1 to 0), then
         # Enter to fire.
         Press-Key -Hwnd $ctx.Hwnd -Vk $script:VK_TAB
-        Start-Sleep -Milliseconds 80
+        Start-Sleep -Milliseconds 80   # input pacing: between keys
         Press-Key -Hwnd $ctx.Hwnd -Vk $script:VK_RETURN
-        # 260ms close-out tween + callback dispatch + ApplyFull-
-        # LayoutPipeline. Generous wait so the post-tween trace
-        # lands before V1 reads.
-        Start-Sleep -Milliseconds 500
+        # Wait for the delete's own line (it can come after a modal's close-out tween).
+        $null = Wait-Trace -TracePath $tracePath -Pattern "delete kind=container" -Since $mark -NoThrow
 
         $v1 = Expect-Trace $tracePath "delete kind=container id='' wasPopulated=1 parentSelectIdx=\d+" "V1"
         $results += $v1
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {

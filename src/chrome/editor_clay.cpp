@@ -40,6 +40,7 @@ static IDWriteTextFormat* Editor_Clay_FormatForFont(uint16_t fontId) {
         case EC_FONT_MODAL_BODY:    return g_fmtInspectorVal;
         case EC_FONT_PILL:          return g_fmtPillCenter;
         case EC_FONT_INSPECTOR_VAL: return g_fmtInspectorVal;
+        case EC_FONT_SECTION_LABEL: return g_fmtInspectorHeader;
         default:                    return g_fmtInspectorVal;
     }
 }
@@ -133,6 +134,26 @@ void Editor_Clay_End() {
 }
 
 // ─── Read-back (cognate of Chrome_RectByName; LOUD on miss per A1) ───────────
+D2D1_RECT_F Editor_Clay_RectByIdIndex(const char* id, uint32_t index) {
+    if (g_clayInited) {
+        Clay_ElementId eid = Clay_GetElementIdWithIndex(Editor_Clay_Str(id), index);
+        Clay_ElementData d = Clay_GetElementData(eid);
+        if (d.found) {
+            const Clay_BoundingBox& bb = d.boundingBox;
+            return D2D1_RECT_F{
+                bb.x + g_originX,             bb.y + g_originY,
+                bb.x + g_originX + bb.width,  bb.y + g_originY + bb.height };
+        }
+    }
+    wchar_t buf[256];
+    swprintf_s(buf, L"[clay] rect-not-found id=%hs index=%u\n", id ? id : "<null>", index);
+    OutputDebugStringW(buf);
+#ifdef _DEBUG
+    __debugbreak();
+#endif
+    return D2D1_RECT_F{ 0, 0, 0, 0 };
+}
+
 D2D1_RECT_F Editor_Clay_RectById(const char* id) {
     if (g_clayInited) {
         Clay_ElementId eid = Clay_GetElementId(Editor_Clay_Str(id));

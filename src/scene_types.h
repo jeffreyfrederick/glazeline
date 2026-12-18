@@ -53,6 +53,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -181,6 +182,15 @@ struct ZoneConfig {
     float        y           = 0.0f;
     float        width       = 0.0f;
     float        height      = 0.0f;
+    // Clip, set by the layout compiler only for a zone that sticks out of a container it
+    // sits in (a Fixed width that overflows its row, a Fixed height that overflows its
+    // column): the part past the container's inner edge is not drawn. clipped=false means
+    // nothing to cut.
+    bool         clipped     = false;
+    float        clipLeft    = 0.0f;
+    float        clipRight   = 0.0f;
+    float        clipTop     = 0.0f;
+    float        clipBottom  = 0.0f;
     ZoneMode     mode        = ZoneMode::Ticker;
     RenderMode   renderMode  = RenderMode::Bounded;
     Edges        edges;       // ignored unless renderMode == Seamless
@@ -278,6 +288,9 @@ struct ZoneConfig {
 // are the only container kinds; Unset is the leaf/parse-failure sentinel.
 enum class LayoutType { Unset, Row, Column, Grid };
 
+// A widget item in the compiled strip (LayoutChild::widget, LayoutDebugRect::widget).
+enum class StripWidget : uint8_t { None, Brand, Clock };
+
 struct ProfileLayout;  // forward decl — LayoutChild owns one by unique_ptr.
 struct LayoutChild;    // forward decl — LayoutDebugRect back-pointer.
 
@@ -288,16 +301,13 @@ struct LayoutChild;    // forward decl — LayoutDebugRect back-pointer.
 //   • zoneId empty, nested set → container (recursively subdivides its sub-rect)
 //   • both set / neither set    → hard error (caught in validate)
 //
-// Sizing model (row / column) — applies to leaves AND containers identically:
-//   • size present, flex absent → fixed width/height in pixels
-//   • flex present, size absent → consumes (flex/Σflex) of leftover after fixed sum
-//   • neither / both            → hard error
-// Sizing model (grid): per-cell sized by columns/rows; size/flex are ignored.
+// Sizing model — applies to leaves AND containers identically: a width and a height, each
+// Fixed pixels or Fill (AxisSize). In a row / column the main axis is Fixed (exact) or Fill
+// (consumes weight/Σweight of the leftover after the Fixed sum); the cross axis is Fill
+// (full extent) or Fixed (cut to the extent). In a grid the cell sizes the child and a Fixed
+// width / height cuts it inside the cell.
 //
 // Span model (grid): default 1×1; values out of range are caught in validate.
-//
-// hasSize / hasFlex distinguish "absent" from "explicit 0" so the validator can tell a
-// misconfiguration (`size: 0`) from a missing field.
 //
 // `nested` is owned by unique_ptr because ProfileLayout transitively contains LayoutChild —
 // direct value-recursion is impossible. Move-only by consequence; the project never copies
@@ -326,6 +336,7 @@ struct LayoutDebugRect {
                                                     // axis tracks 0 in the legacy single-gap
                                                     // interpretation.
     std::wstring zoneId;                            // leaf label (empty when this entry is a container)
+    StripWidget widget = StripWidget::None;         // a brand / clock leaf of the strip (zoneId empty)
     bool         isContainer;                       // true → container; false → leaf rect
     int          gridCol, gridRow;                  // grid leaf only (or container child placed in a grid); -1 otherwise
     int          colSpan, rowSpan;                  // grid only; 1 otherwise
@@ -361,26 +372,56 @@ struct LayoutDebugRect {
     int            editChildIdx  = -1;       // index of editChild in editParent->children; -1 for root
 };
 
+// One axis of a child's size: Fixed pixels, or Fill (a weight: the share of what is left
+// after the Fixed sizes). Width is always horizontal and height always vertical, whatever
+// the parent's direction.
+//   • Along the parent's direction (a row child's width, a column child's height) Fixed is
+//     exact and the Fill children share the leftover by weight.
+//   • Across it (a row child's height, a column child's width, both in a grid) Fill takes
+//     the whole extent and its weight is unused; Fixed is cut to the extent and placed by
+//     `align`.
+enum class SizeMode : uint8_t { Fill, Fixed };
+struct AxisSize {
+    SizeMode mode  = SizeMode::Fill;
+    float    value = 1.0f;   // Fixed: pixels. Fill: weight.
+
+    bool IsFixed() const { return mode == SizeMode::Fixed; }
+    bool IsFill()  const { return mode == SizeMode::Fill; }
+    static AxisSize Fixed(float px)           { return {SizeMode::Fixed, px}; }
+    static AxisSize Fill(float weight = 1.0f) { return {SizeMode::Fill, weight}; }
+    bool operator==(const AxisSize& o) const  { return mode == o.mode && value == o.value; }
+    bool operator!=(const AxisSize& o) const  { return !(*this == o); }
+};
+
+// Space kept clear on each side of a child, in pixels, outside its size. Key "margin" in a
+// format 2 layout, written only when not all zero.
+struct LayoutMargin {
+    float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
+    bool operator==(const LayoutMargin& o) const {
+        return left == o.left && top == o.top && right == o.right && bottom == o.bottom;
+    }
+    bool operator!=(const LayoutMargin& o) const { return !(*this == o); }
+};
+
 struct LayoutChild {
     std::wstring                   zoneId;
     std::unique_ptr<ProfileLayout> nested;
-    float                          size      = 0.0f;
-    float                          flex      = 0.0f;
-    bool                           hasSize   = false;
-    bool                           hasFlex   = false;
     int                            colSpan   = 1;
     int                            rowSpan   = 1;
 
-    // cross-axis sizing — independent of main-axis size/flex. Row → `height` clips the
-    // child within its row's cross extent; column → `width` clips horizontally; grid → both
-    // clip inside the cell. Absent → full cross-fill.
-    //
-    // Cross-axis (row child's height, column child's width) and grid cell sizing
-    // (cell_width / cell_height). Absent → full cross-fill.
-    float                          width     = 0.0f;
-    float                          height    = 0.0f;
-    bool                           hasWidth  = false;
-    bool                           hasHeight = false;
+    // Width and height (see AxisSize) and margin. A layout file (format 1) names sizes by
+    // the parent's direction — row_width / row_height, column_height / column_width,
+    // cell_width / cell_height, flex — and config_parse maps them onto w and h (an absent
+    // cross size is Fill). The helpers below give that per-direction view.
+    AxisSize                       w;
+    AxisSize                       h;
+    LayoutMargin                   margin;
+
+    // Items of the strip only (DisplayProfile::strip): a brand or clock item (`widget`, a
+    // leaf with no zone), or the item that holds the layout's own root (`stripContent`:
+    // compiled from DisplayProfile::layout, which the strip does not own).
+    StripWidget widget       = StripWidget::None;
+    bool                           stripContent = false;
 
     // B: x/y/hasX/hasY retired with the absolute layout type.
 
@@ -448,6 +489,22 @@ struct ProfileLayout {
     std::wstring             failedSource;
 };
 
+// ─── A child's size seen by its parent's direction ─────────────────────────────
+// The main axis runs along the parent (a row's width, a column's height); the cross axis
+// across it. A grid has no main axis: both of its axes are cross axes.
+inline bool IsLinearLayout(LayoutType t) { return t == LayoutType::Row || t == LayoutType::Column; }
+inline AxisSize&       MainSize (LayoutChild& c,       LayoutType parent) { return parent == LayoutType::Column ? c.h : c.w; }
+inline const AxisSize& MainSize (const LayoutChild& c, LayoutType parent) { return parent == LayoutType::Column ? c.h : c.w; }
+inline AxisSize&       CrossSize(LayoutChild& c,       LayoutType parent) { return parent == LayoutType::Column ? c.w : c.h; }
+inline const AxisSize& CrossSize(const LayoutChild& c, LayoutType parent) { return parent == LayoutType::Column ? c.w : c.h; }
+// Fixed / Fill along a row or column (never true in a grid).
+inline bool MainIsFixed(const LayoutChild& c, LayoutType parent) { return IsLinearLayout(parent) && MainSize(c, parent).IsFixed(); }
+inline bool MainIsFill (const LayoutChild& c, LayoutType parent) { return IsLinearLayout(parent) && MainSize(c, parent).IsFill(); }
+// A Fixed width / height that cuts the child across its parent: a column's or a grid's
+// width, a row's or a grid's height. (A row child's Fixed width is its main size instead.)
+inline bool CrossWidthFixed (const LayoutChild& c, LayoutType parent) { return parent != LayoutType::Row    && c.w.IsFixed(); }
+inline bool CrossHeightFixed(const LayoutChild& c, LayoutType parent) { return parent != LayoutType::Column && c.h.IsFixed(); }
+
 // A named display profile = a zone-arrangement preset. The active profile drives geometry
 // only; content/groups still come from content.json and join by zone id. Switching profiles
 // is an atomic re-application of overrides — no content reload, no snapshot rebuild.
@@ -457,21 +514,12 @@ struct ProfileLayout {
 // runtime_window.height so a vertically split profile can grow the window without
 // simultaneously scaling every item inside it. 0 (default) means "use the global default".
 //
-// brandWidth / clockWidth override the chrome panels' WIDTHS for this profile (0 = inherit
-// from global config). Heights are NOT profile-level fields — brand and clock chrome
-// auto-derive their height from the primary ticker row (the topmost ticker-mode zone). This
-// keeps surface, zones, and chrome ownership cleanly separated:
-//   • container_height defines total surface height
+// The brand and clock are items of the strip (DisplayProfile::strip) with their own width.
+// Unless an item sets its own height, the brand and clock are painted from the top of the
+// strip down to the primary ticker row (the topmost ticker-mode zone):
+//   • the strip's height defines total surface height
 //   • zones divide the surface
-//   • chrome inherits the primary ticker row's resolved height
-//
-// per-profile declarative chrome regions (DisplayProfile::chrome). When a profile authors
-// chrome, the layout solver reserves the corresponding edge strip via AvailableLayoutRect
-// and the renderer paints chrome at the declared rect rather than the implicit corner
-// default. When chrome is absent (chrome.present == false), behavior is byte-identical to
-// today's implicit chrome (brand at top-left full-height using brandWidth, clock at
-// top-right using clockWidth). The brandWidth / clockWidth fields above remain valid; they
-// are the canonical implicit-chrome widths used when chrome is absent.
+//   • the widgets inherit the primary ticker row's resolved height
 
 // ─── per-profile-payload config types ─────────────────────────
 //
@@ -538,10 +586,18 @@ struct TransitionBlend {
     ColorSpec gradient;
 };
 
+// effects.regions.brand / .clock .background.fade {edge, width}: the widget's own background
+// fades to nothing toward one edge or both, over `width` px inside the widget, so it blends
+// into the strip behind it. Its text and logo stay whole. Off when the block is absent (and
+// then never written). Read for the brand and clock only; a zone's background ignores it.
+enum class BgFadeEdge { Off, Left, Right, Both };
+inline constexpr float kDefaultBgFadeWidth = 24.0f;   // a new edge fade's width, px
 struct RegionBackground {
     bool       explicitConfig = false;
     bool       enabled        = true;
     ColorSpec  gradient;
+    BgFadeEdge fadeEdge       = BgFadeEdge::Off;
+    float      fadeWidth      = kDefaultBgFadeWidth;
 };
 
 struct RegionOverlay {
@@ -562,33 +618,91 @@ struct RegionShadow {
     float      alpha          = 0.95f;
 };
 
+// effects.regions.<id>.fade: the content thins out to nothing toward an edge; the
+// background is untouched. A zone fades its own content toward `side` ("both" = both
+// ends). For "brand" and "clock" the content BESIDE the widget fades toward the widget's
+// inner edge, so side is not used there (a side in the file is kept, never drawn).
+// Defaults when the block is present: enabled, right edge, 96 px.
+inline constexpr float kDefaultFadeWidth = 96.0f;
+enum class FadeSide { Left, Right, Both };
+struct RegionFade {
+    bool     explicitConfig = false;
+    bool     enabled        = true;
+    FadeSide side           = FadeSide::Right;
+    bool     sideSet        = false;   // "side" was in the file; written back only when set
+    float    width          = kDefaultFadeWidth;
+};
+
 struct EffectsConfig {
     BadgeTextShadow                            badgeTextShadow;
     std::map<std::wstring, RegionBackground>   regionBackgrounds;
     std::map<std::wstring, RegionOverlay>      regionOverlays;
     std::map<std::wstring, RegionShadow>       regionShadows;
+    std::map<std::wstring, RegionFade>         regionFades;
     std::map<std::wstring, TransitionBlend>    transitions;
 };
 
 // D4 — per-profile brand chrome details. brandWidth lives on DisplayProfile directly
 // (pre-30.8). These are the additional brand-chrome fields that migrate per-profile in
 // 30.8-5.
+// The brand panel's text when a layout sets no brand_chrome.text.
+inline constexpr wchar_t kDefaultBrandText[] = L"GLAZELINE";
+
+// Which end of the strip a widget (brand, clock) sits on. Brand defaults to the left end,
+// the clock to the right; when both sit on the same end the brand is on the outside.
+enum class WidgetSide { Left, Right };
+
+// Gap between a widget and the content beside it: where content comes to rest. Moving
+// content still slides to the widget's edge, under its shadow. Keys brand.margin_right and
+// clock.margin_left; these are the values when a layout sets none.
+inline constexpr float kDefaultBrandGap = 12.0f;
+inline constexpr float kDefaultClockGap = 0.0f;
+
+// The brand's settings: in a format 2 layout, keys of its strip item (written only when they
+// differ from these defaults); format 1 kept them in brand_chrome. The brand's width and
+// place are its strip item's.
 struct BrandChromeDetails {
-    BrandImage image;
+    BrandImage   image;
+    std::wstring text;   // empty = the default text, kDefaultBrandText
     PaddingLR  padding      = {0.0f, 8.0f};
     TextAlign  alignment    = TextAlign::Center;
+    // Format 1's brand_chrome.shadow_width. A format 1 layout's brand shadow is carried into
+    // effects.regions.brand.shadow on load; the template's is the no-layout fallback.
     float      shadowWidth  = 14.0f;
+    // The end of the strip the brand sits on: its item's place in the strip, kept here too
+    // so a brand taken off the strip comes back on the same end.
+    WidgetSide side         = WidgetSide::Left;
+    // The text color for this layout ("color" on the brand item; format 1 brand_chrome.color).
+    // Unset: colors.json brand.color. Written only when set.
+    ColorSpec  color;
+    bool       colorSet     = false;
 };
 
-// D4 — per-profile clock chrome details. clockWidth lives on DisplayProfile directly
-// (pre-30.8).
+// The clock's settings (format 1: clock_chrome), as BrandChromeDetails.
 struct ClockChromeDetails {
     PaddingLR padding;
     TextAlign alignment  = TextAlign::Center;
+    // Format 1's clock_chrome.fade_width, carried into effects.regions.clock.fade on load;
+    // the template's is the no-layout fallback.
     float     fadeWidth  = 140.0f;
+    WidgetSide side       = WidgetSide::Right;   // as BrandChromeDetails::side
+    // Each written only when set, so layouts without them save unchanged.
+    int        hours      = 12;                  // "hours": 12 | 24
+    bool       hoursSet   = false;
+    bool       seconds    = false;               // "seconds"
+    bool       secondsSet = false;
+    // As BrandChromeDetails::color: "color" on the clock item (format 1 clock_chrome.color);
+    // unset, colors.json clock.color.
+    ColorSpec  color;
+    bool       colorSet   = false;
 };
 
-// ─── Chrome region ─────────────────────────────────────
+// ─── Chrome region (format 1 only) ─────────────────────
+// A format 1 layout's "chrome" block, read only to convert it on load (config_parse): the
+// brand and clock become strip items (visible, the rect's x / y / width / height), the drop
+// shadow and fade join effects.regions, the background (never drawn) is dropped. Nothing
+// else holds one.
+//
 // One chrome region = one of {brand, clock}. Position is pixels in window coords; styling
 // fields reuse the existing ColorSpec / RegionShadow shapes — no new primitives.
 //
@@ -632,21 +746,82 @@ struct ChromeConfig {
     ChromeRegion clock;
 };
 
+// Where the last compile put the brand and the clock in the strip (whole pixels, artboard
+// coordinates), and the span between them that holds the layout's own root. `facesRight`:
+// the content item comes after the widget in the strip, so its inner edge is its right edge.
+// A hidden widget has no item: shown false, zero size. A widget item that runs past the
+// strip's end is cut there (x / w are the part on the strip).
+// `ownHeight`: the item sets its own height (a Fixed height or a top / bottom margin, as a
+// format 1 chrome rect's y / height became), so it is painted at its compiled y / h; else it
+// is painted from the top of the strip down to the primary ticker row.
+struct CompiledWidget {
+    bool  shown      = false;
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+    bool  facesRight = false;
+    bool  ownHeight  = false;
+};
+struct CompiledWidgets {
+    bool           valid = false;     // false until the strip has compiled
+    CompiledWidget brand;
+    CompiledWidget clock;
+    float          bandL = 0.0f, bandR = 0.0f;   // the content item's left and right edges
+    float          stripW = 0.0f;     // the artboard width the strip was compiled against
+    float          needW  = 0.0f;     // room the brand and clock items take, margins included
+};
+
 struct DisplayProfile {
     std::wstring                 name;
     std::wstring                 sourcePath;   // file it was loaded from; saves go back there
-    // Per-profile artboard dimensions. 0 = inherit g_cfg.runtimeWindow.{width,height}.
-    // JSON keys: container_width / container_height. Width was added alongside
-    // height in the per-profile width move that replaced the legacy global
-    // g_settings.window.size.width.
+    // The strip's size ("strip": width / height; format 1: container_width /
+    // container_height). 0 = the window size from config.json (written "fill").
     float                        containerWidth  = 0.0f;
     float                        containerHeight = 0.0f;
-    float                        brandWidth      = 0.0f;
-    float                        clockWidth      = 0.0f;
+    // The widget "gap": where content beside the widget comes to rest (Render), not
+    // geometry. Keys: the brand / clock item's "gap" (format 1: brand.margin_right /
+    // clock.margin_left). has* false = the key is absent (kDefaultBrandGap /
+    // kDefaultClockGap); only a set key is written back. Use EffectiveBrandGap /
+    // EffectiveClockGap.
+    bool                         hasBrandGap     = false;
+    float                        brandGap        = 0.0f;
+    bool                         hasClockGap     = false;
+    float                        clockGap        = 0.0f;
     std::vector<ZoneConfig>      zones;
-    ProfileLayout                layout;       // optional; type==None means "manual coords"
+    ProfileLayout                layout;       // the editor's tree; type==Unset means "manual coords"
     std::vector<LayoutDebugRect> debugRects;   // side-output of compile, consumed by overlay + inspector
-    ChromeConfig                 chrome;       // opt-in per profile
+
+    // ─── The strip: the stored tree's root ─────────────────────────────────
+    // The layout file's "strip" (format 2), or what a format 1 file's widget keys and
+    // profile_layout convert to on load (config_parse). Stored and edited like the layout;
+    // the compile reads it as it is. A row, column or the strip's own gap and padding; its
+    // items are the brand and clock (widget items, at most one each, before or after the
+    // content) and one content item (stripContent) that holds `layout`, the editor's tree:
+    //   • a format 2 strip's other items are the root's own items (the root takes the
+    //     strip's direction and gap), unless they are one group alone in a plain strip
+    //     (across, no gap, no padding): that group is the root (LayoutCompile::RootJoinsStrip
+    //     says which way it is written back);
+    //   • a format 1 profile_layout is the root.
+    // Until the editor works on the strip itself, `layout` is the tree it edits and the
+    // brand and clock are edited through their strip items.
+    //   stripRects   every compiled rect of the strip, in compile order (the dump's debug
+    //                lines). debugRects stays the editor's view, rooted at the layout's own
+    //                root, without widget items.
+    ProfileLayout                strip;
+    std::vector<LayoutDebugRect> stripRects;
+    CompiledWidgets              widgets;
+    // In memory only, never saved or compared:
+    //   stripGroupedOnLoad  a format 1 file whose root could not take the brand and clock
+    //                       as its own items (a grid, a column beside them, or a gap or
+    //                       padding they would start taking): it was put whole in a group
+    //                       inside the strip, and the status line says so.
+    //   parkedBrandW / parkedClockW  the width a widget taken off the strip comes back with
+    //                       (0 = the template's width).
+    //   format1Source       the whole text of a format 1 file whose layout failed to parse.
+    //                       Such a layout is read-only (IsLayoutReadOnly): the editor takes
+    //                       no edits and Save never writes the file.
+    bool                         stripGroupedOnLoad = false;
+    float                        parkedBrandW = 0.0f;
+    float                        parkedClockW = 0.0f;
+    std::wstring                 format1Source;
 
     // ─── D4: per-profile payload ───────────────────────────────
     // Bootstrap-copied from AppConfig at LoadAppConfig time per D2. After load, the profile
@@ -671,6 +846,33 @@ struct DisplayProfile {
     BrandChromeDetails                      brandChrome;
     ClockChromeDetails                      clockChrome;
 };
+
+// An older (format 1) file whose layout section can't be read can't be written in format 2
+// without losing it, so the editor opens it read-only and Save leaves the file alone.
+inline bool IsLayoutReadOnly(const DisplayProfile& p) { return !p.format1Source.empty(); }
+
+inline float EffectiveBrandGap(const DisplayProfile& p) {
+    return p.hasBrandGap ? p.brandGap : kDefaultBrandGap;
+}
+inline float EffectiveClockGap(const DisplayProfile& p) {
+    return p.hasClockGap ? p.clockGap : kDefaultClockGap;
+}
+
+// The strip's item for a widget, or nullptr when that widget is not on the strip.
+inline const LayoutChild* FindStripWidget(const DisplayProfile& p, StripWidget w) {
+    for (const LayoutChild& c : p.strip.children) if (c.widget == w) return &c;
+    return nullptr;
+}
+inline LayoutChild* FindStripWidget(DisplayProfile& p, StripWidget w) {
+    for (LayoutChild& c : p.strip.children) if (c.widget == w) return &c;
+    return nullptr;
+}
+// The index of the strip's content item, or -1 when it has none.
+inline int StripContentIndex(const DisplayProfile& p) {
+    for (size_t i = 0; i < p.strip.children.size(); ++i)
+        if (p.strip.children[i].stripContent) return (int)i;
+    return -1;
+}
 
 // ════════════════════════════════════════════════════════════════════════════
 // PARKED: runtime / content data model (See parking-vs-permanent split in the header
@@ -896,6 +1098,12 @@ struct Zone {
     float        y      = 0.0f;
     float        width  = 0.0f;
     float        height = 0.0f;
+    // Copied from ZoneConfig: the part of an overflowing zone past its container's edge.
+    bool         clipped    = false;
+    float        clipLeft   = 0.0f;
+    float        clipRight  = 0.0f;
+    float        clipTop    = 0.0f;
+    float        clipBottom = 0.0f;
 
     // Per-zone derived layout metrics — computed by ComputeAllZoneMetrics.
     ZoneMetrics  metrics;

@@ -51,10 +51,10 @@ try {
     # through debugRects. Profile 1's debug[0] is the root column
     # container, so one press selects it. Inspector then renders the
     # CONTAINER section with SizeW (ContainerWidth) + SizeH editable
-    # fields. Settle pause lets at least one render frame land so the
+    # fields. The sync lets at least one render frame land so the
     # field-rect emit fires for SizeW.
     Press-Key -Hwnd $ctx.Hwnd -Vk 0xDD       # ']' = VK_OEM_6
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
 
     # Locate the SizeW field.
     $rect = Get-FieldRect -TracePath $tracePath -FieldId "SizeW"
@@ -62,7 +62,7 @@ try {
     # Click into the field to focus it. Buffer pre-seeds with the
     # displayed value (current containerWidth = 1920 for Profile 1).
     Click-Field -Hwnd $ctx.Hwnd -Rect $rect
-    Start-Sleep -Milliseconds 250
+    Sync-Editor -Hwnd $ctx.Hwnd
 
     # Press Enter on the unchanged value. Branch 3 today:
     #   - Buffer "800" parses to 800
@@ -74,7 +74,7 @@ try {
     # `committed=true noop=true` instead of falling through, and
     # focus is retained.
     Press-Key -Hwnd $ctx.Hwnd -Vk $VK_RETURN
-    Start-Sleep -Milliseconds 400
+    Sync-Editor -Hwnd $ctx.Hwnd
 
     # ── Assertions (post-Branch-3-fix, GREEN state) ──────────────
     # V1: plumbing -- field-rect SizeW was emitted (proves the

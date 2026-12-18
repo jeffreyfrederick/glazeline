@@ -15,6 +15,8 @@
 # USAGE:
 #   ./smoke_dump.ps1 -Scenario boot_default          # diff vs baseline
 #   ./smoke_dump.ps1 -Scenario boot_default -Bless   # regenerate baseline
+#   ./smoke_dump.ps1 -Scenario boot_default -Data data_v2   # another fixture folder
+#                                                    # (tests/fixtures/<Data>), same baseline
 #
 # BLESS WORKFLOW: when an intentional change shifts the dump, run with -Bless to refresh
 # the baseline from the current output, then commit the new baseline alongside the source
@@ -23,15 +25,16 @@
 
 param(
     [Parameter(Mandatory=$true)] [string]$Scenario,
-    [switch]$Bless
+    [switch]$Bless,
+    [string]$Data = "data"
 )
 
 $ErrorActionPreference = "Stop"
-$env:GLAZELINE_DATA_DIR = Join-Path $PSScriptRoot "fixtures\data"
+$env:GLAZELINE_DATA_DIR = Join-Path $PSScriptRoot "fixtures\$Data"
 $here    = $PSScriptRoot
 $exe     = (Resolve-Path (Join-Path $here "..\build\glazeline.exe")).Path
 $baseDir = Join-Path $here "baselines\$Scenario"
-$tempDir = Join-Path $here "_runs\$Scenario"
+$tempDir = Join-Path $here $(if ($Data -eq "data") { "_runs\$Scenario" } else { "_runs\${Scenario}_$Data" })
 
 if (-not (Test-Path $exe)) {
     Write-Output "FAIL: glazeline.exe not found (run build.bat first)"

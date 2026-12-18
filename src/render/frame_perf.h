@@ -2,7 +2,7 @@
 // Glazeline — per-frame render-path instrumentation.
 //
 // FramePerf collects per-pass timings and counters that get emitted to
-// content.{json,scl}.perf.log on slow frames (>= 33ms), periodic samples (~2s), or when
+// content.{json,gzl}.perf.log on slow frames (>= 33ms), periodic samples (~2s), or when
 // GLAZELINE_PERF=N is set. Cost when not emitting: a handful of integer increments per pass
 // — invisible at -O2.
 //

@@ -27,7 +27,7 @@
 
 // Set g_contentWorkerPaused = true and drain any already-pending stale
 // snapshot. Idempotent — calling twice is fine. Called on first-dirty in
-// the editor (U2+) to declare "I own content.scl now; ignore the worker."
+// the editor (U2+) to declare "I own content.gzl now; ignore the worker."
 void Content_PauseWorker();
 
 // Drain any snapshot the worker may have published while paused, then

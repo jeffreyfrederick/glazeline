@@ -30,8 +30,8 @@
 //
 // Shape A: lifted from main.cpp:
 //   • Global definitions for g_factory / g_rt / g_brandBitmap / g_wic / g_dw / g_fontColl /
-//     g_wBrush / g_dynBrush / g_bgBrush / g_clockBgBrush / g_brandShadow / g_clockFade /
-//     g_clockFadeLayer / g_fmtBrand / g_fmtBadge / g_fmtClock / g_fmtCarousel / g_fmtDebug
+//     g_wBrush / g_dynBrush / g_bgBrush / g_clockBgBrush /
+//     g_fmtBrand / g_fmtBadge / g_fmtClock / g_fmtCarousel / g_fmtDebug
 //     / g_fmtInspectorHead / g_fmtInspectorVal / g_fmtGlyphCenter / g_fmtPillCenter.
 //     (g_textBrushCache retired by the per-context migration; lives now as
 //     RenderContext::textBrushCache.)
@@ -118,8 +118,8 @@ extern ID2D1SolidColorBrush*   g_dynBrush;
 //  (d) Forward flag — REVISED. ASSET BITMAP CACHE: CLOSED — moved per-context as the
 //      `assetBitmaps` member below. Lookups route through Render_LookupAssetBitmap which
 //      re-uploads lazily from g_wicCache (the device-INDEPENDENT WIC source map) on miss in
-//      the active context. Dock-ready: when dock content rendering lands, the dock's
-//      RenderContext owns its own per-RT bitmap cache that re-uploads at first frame. Old
+//      the active context. Each peer context owns its own per-RT bitmap cache that
+//      re-uploads at first frame. Old
 //      behavior fell through to main's RT-bound bitmaps from any context — UB-adjacent in
 //      cross-device peer setups. g_textBrushCache and g_gradBrushCache — CLOSED in the
 //      per-context brush-cache slice. Both caches are now RenderContext members
@@ -127,8 +127,8 @@ extern ID2D1SolidColorBrush*   g_dynBrush;
 //      (GetCachedSolidBrush, MakeAlphaRampBrush, MakeGradBrush) consult g_renderActive's
 //      maps and create brushes against the ACTIVE context's RT. Per-context teardown via
 //      ReleaseBrushCachesFor pairs with ReleaseAssetBitmapsFor at every context-release
-//      site. MAIN-CONTEXT-ONLY debug asserts retired. The PillButton Gradient-variant dock
-//      prohibition dissolves by construction (gradient brushes route through the active
+//      site. MAIN-CONTEXT-ONLY debug asserts retired. The PillButton Gradient-variant
+//      peer-context prohibition dissolves by construction (gradient brushes route through the active
 //      context's cache; cross-device misuse is no longer possible).
 // Gradient brush cache entry — keyed by the FNV64 of (ColorSpec, p0, p1) canonicalized for
 // axis-aligned gradients. Promoted out of render_brushes.cpp's file-local anonymous
@@ -146,7 +146,7 @@ struct RenderContext {
     // per-context asset bitmap cache (closes forward flag (d) for bitmaps). Device-bound
     // D2D bitmaps created via CreateBitmapFromWicBitmap against this context's RT.
     // Owner-released by the consumer that owns the context: g_renderMain's entries are
-    // released in Cleanup() (main.cpp); a peer context (dock's s_dockCtx) releases via
+    // released in Cleanup() (main.cpp); a peer context (popup's s_popupCtx) releases via
     // ReleaseAssetBitmapsFor in its own tear-down. WIC sources (g_wicCache in
     // render_assets.h) are device-INDEPENDENT and shared across all contexts — the cache
     // here holds only the GPU-side uploads keyed off those sources.
@@ -175,16 +175,17 @@ struct RenderContext {
 };
 
 // release every bitmap in a context's asset cache, then clear the map. Idempotent; safe to
-// call on a zero-initialized RenderContext. Used by Cleanup() for g_renderMain and by
-// ReleaseDockContext for the dock's peer context.
+// call on a zero-initialized RenderContext. Used by Cleanup() for g_renderMain and by the
+// popup and picker for their peer contexts.
 void ReleaseAssetBitmapsFor(RenderContext& ctx);
 
 // Per-context migration — release every cached brush in `ctx` (textBrushCache +
 // gradBrushCache + gradBrushCacheOrder) and clear the maps. Idempotent; safe on a
 // zero-initialized RenderContext. Mirrors ReleaseAssetBitmapsFor's shape; called by every
-// context-teardown site (main's Cleanup, ReleaseDockContext, NativePopup_
-// ReleaseRTAndBitmap). Implementation lives in render_brushes.cpp but the declaration sits
-// here so context-owner TUs don't need to pull the brush header just for teardown.
+// context-teardown site (main's Cleanup, NativePopup_ReleaseRTAndBitmap,
+// NativePicker_ReleaseRTAndBitmap). Implementation lives in render_brushes.cpp but the
+// declaration sits here so context-owner TUs don't need to pull the brush header just for
+// teardown.
 void ReleaseBrushCachesFor(RenderContext& ctx);
 
 extern RenderContext  g_renderMain;     // canonical primary context (non-owning views into the long-lived globals)
@@ -192,18 +193,20 @@ extern RenderContext* g_renderActive;   // points at the currently-active contex
 
 void SetActiveRenderContext(RenderContext& ctx);
 
-// ─── Background gradient brushes + clock fade layer ───────────────────────
+// ─── Background gradient brushes ──────────────────────────────────────────
 // g_bgBrush / g_clockBgBrush — rebuilt on every profile switch (window-
 // height change) by RebuildBgBrushes; their gradient stops are sized to
 // g_windowHeight so vertical stops aren't crushed against a short rect.
-// g_brandShadow — drop shadow cast by the brand panel onto the bg to its
-// right. g_clockFade + g_clockFadeLayer — opacity mask for the carousel
-// right-edge fade. Created once in InitD2D; never rebuilt mid-session.
+// The brand and clock shadow brushes come from MakeFadeBrush at the paint site.
 extern ID2D1LinearGradientBrush* g_bgBrush;
 extern ID2D1LinearGradientBrush* g_clockBgBrush;
-extern ID2D1LinearGradientBrush* g_brandShadow;
-extern ID2D1LinearGradientBrush* g_clockFade;
-extern ID2D1Layer*               g_clockFadeLayer;
+
+// ─── Fade layer ───────────────────────────────────────────────────────────
+// The layer a zone's content is pushed on when it fades (its own Fade, or the brand's or
+// clock's). One layer, reused for every zone in turn (never nested); its opacity mask comes
+// from MakeFadeMaskBrush. Made with the main target (BuildMainTargetResources) and released
+// with it (ReleaseMainTarget).
+extern ID2D1Layer* g_zoneFadeLayer;
 
 // ─── Long-lived IDWriteTextFormat handles ─────────────────────────────────
 // One format per major typography role. Created in InitD2D from
@@ -231,11 +234,6 @@ extern IDWriteTextFormat* g_fmtInspectorLabel;    // Regular 13
 extern IDWriteTextFormat* g_fmtInspectorValue;    // Medium 13 (apply g_typoTnum at the layout for tabular figures)
 extern IDWriteTextFormat* g_fmtInspectorCaption;  // Medium 11
 extern IDWriteTextFormat* g_fmtInspectorPrefix;   // ExtraBold 13 — in-field prefix labels (W/H/X/Y/ROLE/ID); LEADING + CENTER, callers right-align via per-call layout
-// big "R×C" header in the GRID inspector section. Bold 28 (LEADING + NEAR) — the only
-// big-display type tier in the inspector. Only consumed by the grid section's live
-// "rows×cols" summary; created in MakeInspectorTextFormats alongside the other editor
-// formats.
-extern IDWriteTextFormat* g_fmtGridSectionHeader;
 // Hex-mono format — Geist Mono SemiBold 13 for fixed-width hex displays in editor chrome.
 // Spec-matched to g_fmtInspector Value (size, weight, alignment) so the swap is
 // metric-for-metric except for the fixed-width glyph cell.
@@ -254,11 +252,14 @@ extern IDWriteTextFormat* g_fmtHexMono;     // SemiBold 13 mono
 // editor-typography format for window-body literal text (separate from g_fmtInspectorVal's
 // NO_WRAP discipline so chip labels and body text keep independent wrap rules).
 extern IDWriteTextFormat* g_fmtContentPanelBody;
+// Geist Mono Regular 12px, wrapping (EMERGENCY_BREAK), paragraph NEAR. The inspector's
+// source card (editor_source_card.cpp) builds its one text layout from it.
+extern IDWriteTextFormat* g_fmtCodeMono;
 
 // IDWriteTypography object carrying the OpenType "tnum" (tabular figures) feature. Applied
 // per-IDWriteTextLayout via SetTypography() because typography features are layout-level in
 // DirectWrite, not format-level. Every numeric value draw site that builds a layout
-// (drawEditableNumField unfocused, drawEditableNullableNumField unfocused,
+// (drawEditableNumFieldAt unfocused, drawEditableNullableNumFieldAt unfocused,
 // drawFocusedFieldBox's caret/text layout) calls SetTypography(g_typoTnum, full-range) so
 // digits render at uniform width regardless of glyph (1, 8, 0 all advance the same).
 // Without this, stacked numeric columns (Size/Position rows, typography numerics) would
@@ -285,13 +286,6 @@ extern IDWriteTypography*  g_typoTnum;
 // Called from InitD2D's tail and from WM_COMMAND's profile-switch path
 // when window height changes.
 void RebuildBgBrushes();
-
-// rebuild g_brandShadow + g_clockFade brushes against the active profile's
-// chrome.brand.dropShadow / chrome.clock.fade params when chrome.present, else canonical
-// g_cfg.layout.brand.shadowWidth / clock.fadeWidth. Called from the same sites as
-// RebuildBgBrushes (InitD2D initial / profile switch / WM_SIZE) so chrome brushes stay
-// consistent with the active profile across hot reloads, resizes, and switches.
-void RebuildChromeBrushes();
 
 // ─── TextAlign → DWRITE_TEXT_ALIGNMENT adapter ────────────────────────────
 // One callsite cluster today (InitD2D's MakeFmt calls for brand + clock).

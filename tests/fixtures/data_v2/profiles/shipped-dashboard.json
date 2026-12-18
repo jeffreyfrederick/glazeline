@@ -1,0 +1,105 @@
+{
+  "format": 2,
+  "name": "Shipped Dashboard",
+  "strip": {
+    "width": 960,
+    "height": 320,
+    "direction": "stacked",
+    "gap": 4,
+    "items": [
+      {
+        "direction": "across",
+        "gap": 4,
+        "items": [{ "zone": "weather" }, { "zone": "markets" }, { "zone": "alerts" }]
+      },
+      { "zone": "headlines", "height": 64 }
+    ]
+  },
+  "zones": [
+    {
+      "role": "weather",
+      "id": "weather",
+      "layout_mode": "static",
+      "font_size": 40,
+      "align": "center"
+    },
+    {
+      "role": "markets",
+      "id": "markets",
+      "layout_mode": "static",
+      "font_size": 32,
+      "align": "center"
+    },
+    {
+      "role": "alerts",
+      "id": "alerts",
+      "layout_mode": "static",
+      "font_size": 26,
+      "align": "center"
+    },
+    {
+      "role": "headlines",
+      "id": "headlines",
+      "render": { "mode": "seamless", "edges": ["left", "right"] }
+    }
+  ],
+  "typography": {
+    "family": "Geist",
+    "roles": {
+      "brand": { "size": 22, "weight": "black", "style": "italic" },
+      "badge": { "size": 14, "weight": "black", "style": "normal" },
+      "clock": { "size": 20, "weight": "bold", "style": "normal" },
+      "carousel": { "size": 24, "weight": "bold", "style": "normal" }
+    }
+  },
+  "effects": {
+    "badge_text_shadow": { "offset": { "x": 0, "y": 1.5 }, "blur": 1, "opacity": 0.95 },
+    "regions": {
+      "alerts": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 9%,#191919 20%,#191919 92%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 15%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      },
+      "headlines": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      },
+      "markets": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 9%,#191919 20%,#191919 92%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 15%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      },
+      "weather": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 9%,#191919 20%,#191919 92%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 15%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      }
+    }
+  },
+  "animation_overrides": {}
+}

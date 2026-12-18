@@ -5,8 +5,8 @@
 //
 // ─── Generic primitive vs concrete wrappers ──────────────────────────────
 // Editor_ShowModal_Generic takes title + body lines + pill list + callback; the renderer /
-// input handlers operate purely on this generic state. The concrete wrappers
-// (Editor_ShowModal_UnsavedChanges, Editor_ShowModal_DeleteConfirm) build their
+// input handlers operate purely on this generic state. The concrete wrapper
+// (Editor_ShowModal_UnsavedChanges) builds its
 // domain-specific body/pills and translate the generic int-indexed callback into a domain
 // enum/bool. Adding a new modal type means writing one wrapper, not duplicating the
 // render/input/animation surface.
@@ -60,6 +60,9 @@ struct ModalBodyLine {
     std::wstring text;
     D2D1_COLOR_F color;
     bool         indent;  // true = +6px left inset (used for bulleted list items)
+    // true = gapTight (s8) more space above this line than the usual line gap: sets a closing
+    // note apart from the list above it.
+    bool         spaceBefore = false;
 };
 
 // One pill. Caller supplies label + visual primary-or-neutral + commit policy.
@@ -127,25 +130,6 @@ enum class UnsavedChoice {
 };
 void Editor_ShowModal_UnsavedChanges(HWND hwnd,
                                      std::function<void(UnsavedChoice)> onChoice);
-
-// ─── Concrete wrapper: delete-confirm prompt ───────────────────────────────
-//
-// Used by Editor_DeleteSelected when the selected node is a populated container (a
-// container with any children). Empty containers and zones delete immediately without a
-// prompt. Pills:
-//   • idx 0: "Delete"  — primary, playCloseOut=true
-//   • idx 1: "Cancel"  — neutral, playCloseOut=true
-// Dismiss: 1 (Cancel).
-//
-// onChoice fires AFTER the close-out tween:
-//   • true  → user committed Delete (caller proceeds with the mutation).
-//   • false → user cancelled (Esc / click-outside / Cancel pill).
-//
-// No-ops if invoked while a modal is already active.
-void Editor_ShowModal_DeleteConfirm(HWND                              hwnd,
-                                    const std::wstring&               containerName,
-                                    int                               childCount,
-                                    std::function<void(bool)>         onChoice);
 
 // True iff a modal is currently visible (openT > 0 OR active+closing tween).
 // Callers should early-return from editor input handlers when this is true.

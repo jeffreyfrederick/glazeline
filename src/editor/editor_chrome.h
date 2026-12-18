@@ -53,11 +53,9 @@
 // Window-edge gaps live alongside their owning surface's dimension; the canvas-facing gap
 // is the shared EditorSemantic::gapChromeToCanvas token. Together with the four reserve
 // derivations, this expresses the canvas-facing consistency rule formally in code.
-static constexpr float kInspectorRightGapPx    = EditorSpacing::s4;   // inspector → window right edge
-static constexpr float kToolRailWidthPx        = 44.0f;               // rail glyph-button strip width
-static constexpr float kToolRailLeftGapPx      = EditorSpacing::s4;   // rail → window left edge
-static constexpr float kStatusStripHeightPx    = 28.0f;               // status strip outer height
-static constexpr float kStatusStripBottomGapPx = EditorSpacing::s4;   // status strip → window bottom edge
+// Phase 2a: the frame's gaps are all EditorSemantic::gapFrame (editor_shell.h). The status
+// line is one control height tall (mockup 34).
+static constexpr float kStatusStripHeightPx    = EditorSize::controlHeight;
 
 // ─── Open-T animation timing (referenced from main.cpp Render() stepping) ──
 // Time-to-full for each chrome surface's slide-in tween. The renderer-side
@@ -72,9 +70,12 @@ static constexpr float kToolRailOpenSec    = 0.24f;
 // Each chrome surface advances toward 1.0 in LayoutEdit and toward 0.0 in
 // Runtime mode. Renderers self-no-op when their open-T settles at zero.
 extern float g_inspectorOpenT;
+extern bool  g_developerView;     // tool row "Developer view" switch
 extern float g_statusStripOpenT;
 extern float g_toolbarOpenT;
-extern float g_toolRailOpenT;
+extern float g_toolRailOpenT;     // the tool row above the canvas (was the left tool rail)
+extern float g_leftPanelOpenT;
+static constexpr float kLeftPanelOpenSec = 0.24f;
 
 // ─── FPS smoothed sample (status strip readout) ────────────────────────────
 // Sampled every 500 ms in main.cpp's Render() so the displayed number stays
@@ -94,7 +95,22 @@ extern float  g_fpsDisplay;
 // between EDITOR/Draft and the toggle pills. Current occupancy: 5 toggles + 2 undo/redo
 // icon buttons + 4 menu titles = 11; one slot of headroom kept for future toolbar additions
 // before the next bump.
-static constexpr int kToolbarMaxPills = 12;
+// Phase 2a: the slots are shared by the top bar (4 menu titles, 3 mode segments, Undo,
+// Redo, zoom, saved state) and the view toggles in the tool row (5).
+static constexpr int kToolbarMaxPills = 24;
+// Pill commands handled in editor_input before Editor_DispatchMenuCmd: the menu titles
+// open their dropdowns, the zoom pill opens the zoom choices.
+static constexpr int kToolbarCmdMenuFirst = 14;   // File; Edit, View, Help follow
+static constexpr int kToolbarCmdMenuView  = 16;
+static constexpr int kToolbarCmdMenuLast  = 17;
+static constexpr int kToolbarCmdZoomMenu  = 18;
+// Tool row "Developer view" toggle and its View menu item: shows engine detail.
+static constexpr int kCmdDeveloperView    = 19;
+// The top bar's mode switch: Design and Content (Data comes with phase 4).
+static constexpr int kCmdModeDesign       = 20;
+static constexpr int kCmdModeContent      = 21;
+// Edit > Clear strip and the strip panel's Clear strip (22 is Content mode's Discard).
+static constexpr int kCmdClearStrip       = 23;
 struct ToolbarPillRect { D2D1_RECT_F r; int cmd; };
 extern ToolbarPillRect g_toolbarPills[kToolbarMaxPills];
 extern int             g_toolbarPillCount;
@@ -102,18 +118,11 @@ extern int             g_toolbarHoverPill;
 extern int             g_toolbarHoverProfile;  // 0/1 — the profile selector chip
 extern D2D1_RECT_F     g_toolbarProfileRect;
 
-// status-strip Save button hit rect. Published by RenderStatusStrip every frame the strip
-// is visible; consumed by editor_input.cpp's WM_LBUTTONDOWN and main.cpp's WM_NCHITTEST (so
-// the click in the chrome strip routes to HTCLIENT instead of HTCAPTION drag). Empty rect
-// (right <= left) means "no Save button this frame" — happens during the strip's open/close
-// tween and when no profile is active.
-extern D2D1_RECT_F     g_statusSaveBtnRect;
-
-// ─── Tool rail interop types ───────────────────────────────────────────────
-// Tool rail button command identifiers. Internal to the rail — they DON'T
-// flow through Editor_DispatchMenuCmd because they map to keybinds, not
-// menu items. Cycle/clear are real; the alignment slots are visual-only
-// placeholders for the future layout-tool surface.
+// ─── Tool row interop types ────────────────────────────────────────────────
+// Phase 2a: the left tool rail became the labeled tool row above the canvas; the "tool
+// rail" names are kept for the row. Commands DON'T flow through Editor_DispatchMenuCmd
+// because they map to keybinds, not menu items. The left panel's Add buttons use the same
+// commands.
 enum ToolRailCmd {
     TRC_None = 0,
     TRC_Select,         // active marker (no-op click — already the mode)
@@ -123,23 +132,16 @@ enum ToolRailCmd {
     TRC_AddZone,        // + same as Edit menu Add Zone (cmd 30)
     TRC_AddContainer,   // ▢ same as Edit menu Add Container (cmd 31)
     TRC_Delete,         // 🗑 same as Edit menu Delete + Delete key (cmd 32)
+    TRC_MoveBack,       // Move left (Move up in a Stacked container): one place earlier
+    TRC_MoveForward,    // Move right (Move down): one place later
+    TRC_Duplicate,      // Duplicate: a copy right after it
 };
 
 struct ToolRailButton {
-    const wchar_t* glyph;          // legacy Unicode fallback — used only if the
-                                   // SVG asset failed to load (cache miss).
-    const wchar_t* iconBasename;   // Lucide SVG basename in
-                                   // assets/icons/ (e.g. L"mouse-pointer.svg").
-                                   // Rasterized white via the Step 4
-                                   // currentColor substitution in
-                                   // PreprocessSvgForD2D; state theming
-                                   // (active / idle / hover / placeholder-dim)
-                                   // rides DrawBitmap's opacity parameter.
-                                   // nullptr = fall back to glyph (no SVG yet).
+    const wchar_t* label;          // the word on the pill
+    const char*    labelU8;        // the same word in UTF-8, for Clay's measure
     ToolRailCmd    cmd;
-    bool           isPlaceholder;
-    bool           isSection;
-    const wchar_t* tooltip;
+    const wchar_t* tooltip;        // shown after a dwell: what it does and its key
 };
 struct ToolRailHit { D2D1_RECT_F r; int slot; };  // slot indexes g_toolRailLayout
 
@@ -197,7 +199,8 @@ void DrawLabelChip(float x, float y, float w, float h,
 D2D1_RECT_F Editor_InspectorRect (float winW, float winH);
 D2D1_RECT_F Editor_StatusStripRect(float winW, float winH);
 D2D1_RECT_F Editor_ToolbarRect   (float winW, float winH);
-D2D1_RECT_F Editor_ToolRailRect  (float winW, float winH);
+D2D1_RECT_F Editor_ToolRailRect  (float winW, float winH);   // the tool row
+D2D1_RECT_F Editor_LeftPanelRect (float winW, float winH);
 
 // ─── Chrome hit-test helpers (called by editor_input on WM_LBUTTONDOWN) ────
 // True iff the named chrome panel currently covers (px, py) in client-pixel
@@ -206,6 +209,7 @@ D2D1_RECT_F Editor_ToolRailRect  (float winW, float winH);
 bool Editor_PointInsideInspector(float winW, float winH, float px, float py);
 bool Editor_PointInsideToolbar  (float winW, float winH, float px, float py);
 bool Editor_PointInsideToolRail (float winW, float winH, float px, float py);
+bool Editor_PointInsideLeftPanel(float winW, float winH, float px, float py);
 
 // ─── Chrome render entry points (called from main.cpp Render()) ────────────
 // Pre-conditions: g_rt + g_dynBrush + the formats used by each surface are non-null. The
@@ -216,7 +220,92 @@ bool Editor_PointInsideToolRail (float winW, float winH, float px, float py);
 // hit-test helpers.
 void RenderStatusStrip   (const DisplayProfile& p, float winW, float winH);
 void RenderToolbar       (const DisplayProfile& p, float winW, float winH, float dt);
-void RenderToolRail      (const DisplayProfile& p, float winW, float winH, float dt);
+// Drops the top bar's cached mark bitmap, the tag's and quick bar's kept text layouts and
+// the soft shadow masks; called when the main render target goes away.
+void Editor_Chrome_ReleaseDeviceResources();
+void RenderToolRail      (const DisplayProfile& p, float winW, float winH, float dt);  // tool row
+void RenderLeftPanel     (const DisplayProfile& p, float winW, float winH, float dt);
+// The selected zone's tag: its name and size kind ("Headlines · Fill", "Alerts · 240 px"),
+// or a widget's "Brand · widget",
+// just outside its box on the canvas, in screen space. While a side of a zone, group, brand
+// or clock is dragged it shows the size the drag would leave ("884 × 40") in the same place,
+// never over the item. Lays the tag out; PaintSelectionTag draws it, after the quick bar, so
+// the tag sits on top of the bar's shadow. The tag's text layout is kept until its text
+// changes. redrawOnly: on a frame that redraws only that region (the retained chrome's
+// strip frame), what cannot reach it is skipped; null draws it all.
+void RenderSelectionTag  (const DisplayProfile& p);
+void PaintSelectionTag   (const D2D1_RECT_F* redrawOnly);
+// The selected zone's (or brand's, or clock's) frame on the canvas: a 1 px white line just
+// outside its box plus a soft violet-white glow, in device pixels so the line stays one
+// pixel at every zoom. canvasRect is in canvas units under the current canvas transform.
+// The glow shows on all four sides, over neighbors too; the line stays exact.
+void Editor_DrawSelectionFrame(const D2D1_RECT_F& canvasRect, float fade);
+// The quick bar: a row of pills above the selected zone's tag with its most-used actions
+// (Edit content, Overlay, Shadow, Type; Add zone, Add container for a container or the strip; a
+// widget's own pills from the widget table, never Edit content). Screen space; call
+// after RenderSelectionTag, which it sits beside, and before PaintSelectionTag. It starts
+// level with the zone's left edge. Its layout (pill rects, label layouts) is kept until the
+// pill set or what it sits beside changes. redrawOnly as for PaintSelectionTag: a bar that
+// cannot reach that region is not drawn, but still takes input.
+void RenderQuickBar      (const DisplayProfile& p, float dt, const D2D1_RECT_F* redrawOnly);
+// The read-only banner: across the top of the canvas when the layout can't be edited
+// (IsLayoutReadOnly), "This layout can't be edited or saved: its layout section can't be
+// read (<why>). Fix the file by hand or start a new layout." Screen space; drawn after the
+// quick bar. redrawOnly as for PaintSelectionTag.
+void RenderReadOnlyBanner(const DisplayProfile& p, const D2D1_RECT_F* redrawOnly);
+// Quick bar input (called by editor_input before any canvas hit). Inside: the point is
+// over the bar this frame. SetHover returns true when the hovered pill changed. Click runs
+// the pill's action and returns true when the point was over the bar.
+// Empty containers' "Empty container" with Zone / Container buttons, and the empty strip's
+// invitation below it (Zone, Container, Brand, Clock). Screen space; drawn before the
+// selection tag. Its buttons take input through the quick bar's entry points below.
+void RenderEmptyHints(const DisplayProfile& p, const D2D1_RECT_F* redrawOnly);
+// While a zone or container is dragged: where it will land (picture 28). Screen space;
+// drawn before the selection tag, which then names the landing container.
+void RenderDropLanding(const DisplayProfile& p);
+// Sides on the canvas (format 2 step 6). Editor_DrawSideChrome runs on the canvas (canvas
+// transform set): each item's Space (its margin) in the Gaps fill, shown whenever Gaps is on
+// or while its item is selected or hovered, brighter with an outline under the pointer; then
+// the selected strip's handle (just outside it) and the selected brand's or clock's frame and
+// side handle, with their drag ghosts. RenderSpaceBeforePop draws, in screen space, the
+// popover a click on a band opens: "Space: left 24 px [Clear]".
+void Editor_DrawSideChrome(const DisplayProfile& p, float selectEase, float handleZInv);
+// A side's handle (picture 24): a white pill with a dark ring (it reads on white and on
+// black items) along the middle of one side of `frame` (canvas units, canvas transform set),
+// kEditorSideHandleLength by kEditorSideHandleThickness screen px, snapped to device pixels
+// like the selection frame. Inside the frame, so it never covers a neighbor; just outside it
+// with `outside` (the strip's). Shorter on a shorter side.
+enum class ItemSide : uint8_t;
+void Editor_DrawSideHandle(const D2D1_RECT_F& frame, ItemSide side, bool outside, float alpha);
+void RenderSpaceBeforePop(const DisplayProfile& p);
+// Input: hover (canvas point; true when what is hovered changed) and the leave; a click on
+// the open popover (client point: its Clear clears that side's margin, one undo step; a
+// click elsewhere closes it and returns false so the click goes on), checked before any
+// canvas hit; a click on a band (canvas point) opens the popover, checked after the resize
+// handles; Esc closes it.
+bool Editor_SpaceBefore_OnMouseMove(const DisplayProfile& p, bool inInterior, float cx, float cy);
+bool Editor_SpaceBefore_ClearHover();
+bool Editor_SpaceBefore_OnPopClick(HWND hwnd, POINT pt);
+// Whether a Space band that shows is under a canvas point (it wins over handles).
+bool Editor_SpaceBefore_BandAt(const DisplayProfile& p, float cx, float cy);
+bool Editor_SpaceBefore_OnBandClick(HWND hwnd, float cx, float cy);
+bool Editor_SpaceBefore_OnKeyDown(HWND hwnd, WPARAM key);
+bool Editor_SpaceBefore_PopOpen();
+bool Editor_QuickBar_Inside     (float px, float py);
+bool Editor_QuickBar_SetHover   (float px, float py);
+bool Editor_QuickBar_HandleClick(HWND hwnd, float px, float py);
+// A zone's name on screen (tag, zone list): a plain lowercase word gets a capital
+// ("headlines" -> "Headlines"); any other id is shown as written. Display only.
+std::wstring Editor_ZonePlainName(const std::wstring& zoneId);
+// A container's direction on screen: "Across" (LayoutType::Row) or "Stacked" (Column).
+const wchar_t* Editor_DirectionName(LayoutType t);
+
+// ─── Left panel interaction (called by editor_input) ───────────────────────
+// Hover: returns true when the hovered item changed (caller repaints). Click: selects a
+// zone row or runs an Add button; returns true when it handled the click.
+bool Editor_LeftPanel_SetHover(float px, float py);
+void Editor_LeftPanel_ClearHover();
+bool Editor_LeftPanel_HandleClick(HWND hwnd, float px, float py);
 
 // ─── Shared tooltip primitive ──────────────────────────────────────────────
 // Renders the dwell-tooltip panel + text at panelRect with the given fade (0..1). Same

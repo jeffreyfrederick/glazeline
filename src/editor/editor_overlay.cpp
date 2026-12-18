@@ -43,6 +43,37 @@
 #include "editor_input.h"     // Editor_HoverTraceEnabled / Editor_HoverTrace — per-frame tab-rect emit so the smoke harness can locate container tabs by debugRects idx
 #include "../render/render_brushes.h"  // MakeAlphaRampBrush — tab gradient
 
+namespace {
+// Where a container's guides may draw: its inner rect cut at the inner edge of every
+// container above it (the root's inner edge is the band between the brand and clock). The
+// guides never lie over a widget or past the part of the container that shows.
+D2D1_RECT_F GuideClip(const DisplayProfile& p, int idx)
+{
+    const LayoutDebugRect& d = p.debugRects[(size_t)idx];
+    D2D1_RECT_F r = {d.innerX, d.innerY, d.innerX + d.innerW, d.innerY + d.innerH};
+    const int n = (int)p.debugRects.size();
+    int steps = 0;
+    for (int j = d.parentIdx; j >= 0 && j < n && steps < n; j = p.debugRects[(size_t)j].parentIdx, ++steps) {
+        const LayoutDebugRect& c = p.debugRects[(size_t)j];
+        r.left   = std::max(r.left,   c.innerX);
+        r.top    = std::max(r.top,    c.innerY);
+        r.right  = std::min(r.right,  c.innerX + c.innerW);
+        r.bottom = std::min(r.bottom, c.innerY + c.innerH);
+    }
+    return r;
+}
+
+// Fill r cut to clip; nothing when they do not meet.
+void FillClipped(D2D1_RECT_F r, const D2D1_RECT_F& clip, ID2D1Brush* brush)
+{
+    r.left   = std::max(r.left,   clip.left);
+    r.top    = std::max(r.top,    clip.top);
+    r.right  = std::min(r.right,  clip.right);
+    r.bottom = std::min(r.bottom, clip.bottom);
+    if (r.right > r.left && r.bottom > r.top) g_rt->FillRectangle(r, brush);
+}
+}  // namespace
+
 // grid cell guide separators, decoupled from the depth-tinted container outline pass so the
 // editor can show layout grid structure without the rest of the overlay's visual noise.
 // Verbatim lift of the block previously embedded in RenderLayoutDebugOverlay's container
@@ -56,10 +87,12 @@ void RenderEditorGridGuides(const DisplayProfile& p, float winW, float winH)
 
     const D2D1_COLOR_F& kGridLineCol = g_editorTheme->gridGuide;
 
-    for (const auto& d : p.debugRects) {
+    for (int gi = 0; gi < (int)p.debugRects.size(); ++gi) {
+        const auto& d = p.debugRects[(size_t)gi];
         if (!d.isContainer) continue;
         if (d.type != LayoutType::Grid) continue;
         if (d.columns <= 0 || d.rows <= 0) continue;
+        const D2D1_RECT_F clip = GuideClip(p, gi);
 
         g_dynBrush->SetColor(kGridLineCol);
         // columnGap drives vertical separators (X axis); rowGap drives horizontal
@@ -68,17 +101,17 @@ void RenderEditorGridGuides(const DisplayProfile& p, float winW, float winH)
         const float rowGap    = (float)d.rowGap;
         const float colW = (d.innerW - (d.columns - 1) * columnGap) / (float)d.columns;
         const float rowH = (d.innerH - (d.rows    - 1) * rowGap)    / (float)d.rows;
-        // Vertical cell separators: draw the columnGap as a thin filled strip at each gridline.
-        // For zero-gap grids, draw a 1px line. For nonzero gap, the gap itself is the marker.
-        for (int c = 1; c < d.columns; ++c) {
+        // Cell separators: the gap itself is the marker. A grid with no gap shows none: a
+        // line there would lie over a cell's content.
+        for (int c = 1; c < d.columns && columnGap > 0.0f; ++c) {
             float x0 = d.innerX + c * colW + (c - 1) * columnGap;
-            float x1 = x0 + (columnGap > 0.0f ? columnGap : 1.0f);
-            g_rt->FillRectangle({x0, d.innerY, x1, d.innerY + d.innerH}, g_dynBrush);
+            float x1 = x0 + columnGap;
+            FillClipped({x0, d.innerY, x1, d.innerY + d.innerH}, clip, g_dynBrush);
         }
-        for (int r = 1; r < d.rows; ++r) {
+        for (int r = 1; r < d.rows && rowGap > 0.0f; ++r) {
             float y0 = d.innerY + r * rowH + (r - 1) * rowGap;
-            float y1 = y0 + (rowGap > 0.0f ? rowGap : 1.0f);
-            g_rt->FillRectangle({d.innerX, y0, d.innerX + d.innerW, y1}, g_dynBrush);
+            float y1 = y0 + rowGap;
+            FillClipped({d.innerX, y0, d.innerX + d.innerW, y1}, clip, g_dynBrush);
         }
     }
 }
@@ -94,8 +127,9 @@ void RenderEditorGridGuides(const DisplayProfile& p, float winW, float winH)
 // or clamped during compile — using the rendered geometry makes the visualization match
 // what the user actually sees, which is the only invariant Gaps is trying to surface. For
 // Row, sort by outerX and fill {prev.right .. curr.left} × full innerY band; for Column,
-// sort by outerY and fill innerX band × {prev.bottom .. curr.top}. Zero-actual-gap pairs
-// collapse to a 1-px marker (matches the Grid pass's gap==0 rule).
+// sort by outerY and fill innerX band × {prev.bottom .. curr.top}. A pair with no gap shows
+// nothing (as the Grid pass does): a marker would lie over a zone's content. Every fill is
+// cut to the part of the container that shows (GuideClip).
 //
 // Grid containers are explicitly SKIPPED so the two passes stay semantically orthogonal —
 // Grid says "cell structure," Gaps says "sibling separation." Same color makes a
@@ -125,6 +159,7 @@ void RenderEditorGapGuides(const DisplayProfile& p, float winW, float winH)
             if (p.debugRects[(size_t)j].parentIdx == i) kids.push_back(j);
         }
         if (kids.size() < 2) continue;  // nothing to separate
+        const D2D1_RECT_F clip = GuideClip(p, i);
 
         if (d.type == LayoutType::Row) {
             std::sort(kids.begin(), kids.end(), [&](int a, int b) {
@@ -136,9 +171,8 @@ void RenderEditorGapGuides(const DisplayProfile& p, float winW, float winH)
                 const auto& curr = p.debugRects[(size_t)kids[k]];
                 float x0 = prev.outerX + prev.outerW;
                 float x1 = curr.outerX;
-                if (x1 <= x0) x1 = x0 + 1.0f;  // zero-gap → 1px marker
-                g_rt->FillRectangle({x0, d.innerY,
-                                     x1, d.innerY + d.innerH}, g_dynBrush);
+                if (x1 <= x0) continue;  // no gap: nothing to show (a marker would cover a zone)
+                FillClipped({x0, d.innerY, x1, d.innerY + d.innerH}, clip, g_dynBrush);
             }
         } else {  // Column
             std::sort(kids.begin(), kids.end(), [&](int a, int b) {
@@ -150,9 +184,8 @@ void RenderEditorGapGuides(const DisplayProfile& p, float winW, float winH)
                 const auto& curr = p.debugRects[(size_t)kids[k]];
                 float y0 = prev.outerY + prev.outerH;
                 float y1 = curr.outerY;
-                if (y1 <= y0) y1 = y0 + 1.0f;  // zero-gap → 1px marker
-                g_rt->FillRectangle({d.innerX, y0,
-                                     d.innerX + d.innerW, y1}, g_dynBrush);
+                if (y1 <= y0) continue;  // no gap: nothing to show (a marker would cover a zone)
+                FillClipped({d.innerX, y0, d.innerX + d.innerW, y1}, clip, g_dynBrush);
             }
         }
     }
@@ -167,11 +200,9 @@ void RenderEditorGapGuides(const DisplayProfile& p, float winW, float winH)
 // scene_types changes, no per-frame allocations beyond the IDWriteTextLayouts (which are
 // Released at the end of each tab).
 //
-// Toggle gating (user-overridden the audit recommendation): tabs draw whenever
-// (g_debugOverlay || g_editorGrid) — either toggle shows tabs. Preserves Overlay-alone
-// identification workflow; Grid-alone adds tabs + cell separators together. Both off: no
-// tabs. The OR-gate lives at the call site in main.cpp Render(); this function assumes the
-// gate has passed and proceeds unconditionally on a non-empty profile.
+// Toggle gating: tabs draw only with Overlay on (phase 2b; the selection tag now names the
+// selection, so Grid alone shows just its cell lines). The gate lives at the call site in
+// main.cpp Render(); this function assumes it has passed.
 //
 // Z-order: called AFTER RenderEditorChrome (selection halo / brackets / resize handles) so
 // tabs sit visually on top — matches Figma's "metadata-overlay sits on top" mental model.
@@ -224,25 +255,25 @@ static std::vector<EditorTabHit> s_editorTabHits;
 // Build the authored-size string for a LayoutChild. Empty when the child
 // has no main-axis size (Grid leaf placed in a uniform cell). Cross-axis
 // (width / height) is appended when present — matches the audit §2 matrix.
-std::wstring BuildAuthoredSizeStr_(const LayoutChild* lc)
+std::wstring BuildAuthoredSizeStr_(const LayoutChild* lc, LayoutType parentType)
 {
     if (!lc) return {};
     wchar_t buf[64] = {0};
     int written = 0;
-    if (lc->hasSize) {
-        written = swprintf_s(buf, L"size=%g", (double)lc->size);
-    } else if (lc->hasFlex) {
-        written = swprintf_s(buf, L"flex=%g", (double)lc->flex);
+    if (MainIsFixed(*lc, parentType)) {
+        written = swprintf_s(buf, L"size=%g", (double)MainSize(*lc, parentType).value);
+    } else if (MainIsFill(*lc, parentType)) {
+        written = swprintf_s(buf, L"flex=%g", (double)MainSize(*lc, parentType).value);
     }
     std::wstring out = (written > 0) ? std::wstring(buf) : std::wstring();
-    if (lc->hasWidth) {
+    if (CrossWidthFixed(*lc, parentType)) {
         wchar_t add[32];
-        _snwprintf_s(add, _TRUNCATE, L"%lsw=%g", out.empty() ? L"" : L", ", (double)lc->width);
+        _snwprintf_s(add, _TRUNCATE, L"%lsw=%g", out.empty() ? L"" : L", ", (double)lc->w.value);
         out += add;
     }
-    if (lc->hasHeight) {
+    if (CrossHeightFixed(*lc, parentType)) {
         wchar_t add[32];
-        _snwprintf_s(add, _TRUNCATE, L"%lsh=%g", out.empty() ? L"" : L", ", (double)lc->height);
+        _snwprintf_s(add, _TRUNCATE, L"%lsh=%g", out.empty() ? L"" : L", ", (double)lc->h.value);
         out += add;
     }
     return out;
@@ -476,7 +507,8 @@ void RenderEditorRectTabs(const DisplayProfile& p, float winW, float winH)
         const float contentBudget = tabMaxW - 2.0f * kTabPadXPx;
         DrawTab_(winW, -kTabRootGap - kTabHeightPx,
                   contentBudget, L"Manual",
-                  std::wstring(metaBuf), std::wstring(L" [Parent]"),
+                  g_developerView ? std::wstring(metaBuf) : std::wstring(),
+                  g_developerView ? std::wstring(L" [Parent]") : std::wstring(),
                   /*isContainer=*/true);
     }
 
@@ -553,15 +585,17 @@ void RenderEditorRectTabs(const DisplayProfile& p, float winW, float winH)
         const bool isRootContainer = (d.isContainer && d.parentIdx < 0);
         if (d.isContainer) {
             if (isRootContainer) {
-                boldName = p.name;
-                swprintf_s(bufFull, L" Container [Parent] (root (%g×%gpx))",
-                            (double)d.outerW, (double)d.outerH);
-                swprintf_s(bufShort, L" Container [Parent]");
+                // The strip, named as the left list's first row and the selection tag.
+                wchar_t stripName[64];
+                swprintf_s(stripName, L"Strip · %g × %g", (double)d.outerW, (double)d.outerH);
+                boldName = stripName;
+                swprintf_s(bufFull, L" · %ls", Editor_DirectionName(d.type));
+                bufShort[0] = L'\0';
             } else {
                 boldName = SynthNestedContainerName_(p, i);
                 // Nested container's authored size lives on its editChild.
                 const std::wstring auth =
-                    d.editChild ? BuildAuthoredSizeStr_(d.editChild)
+                    d.editChild ? BuildAuthoredSizeStr_(d.editChild, d.editParent ? d.editParent->type : LayoutType::Unset)
                                 : std::wstring();
                 if (!auth.empty()) {
                     _snwprintf_s(bufFull, _TRUNCATE, L" Container [Child] (%ls (%g×%gpx))",
@@ -577,7 +611,7 @@ void RenderEditorRectTabs(const DisplayProfile& p, float winW, float winH)
             // Leaf branch.
             boldName = d.zoneId.empty() ? std::wstring(L"?") : d.zoneId;
             const std::wstring auth =
-                d.editChild ? BuildAuthoredSizeStr_(d.editChild)
+                d.editChild ? BuildAuthoredSizeStr_(d.editChild, d.editParent ? d.editParent->type : LayoutType::Unset)
                             : std::wstring();
             if (!auth.empty()) {
                 _snwprintf_s(bufFull, _TRUNCATE, L" [Child] (%ls (%g×%gpx))",
@@ -593,6 +627,13 @@ void RenderEditorRectTabs(const DisplayProfile& p, float winW, float winH)
         }
         metaFull  = bufFull;
         metaShort = bufShort;
+        // Outside Developer view a tab shows only the plain name: the zone id, the layout's
+        // name on the root, "Container" on a nested container.
+        if (!g_developerView) {
+            if (d.isContainer && !isRootContainer) boldName = L"Container";
+            metaFull.clear();
+            metaShort.clear();
+        }
 
         // Per-rect content budget: tab cannot exceed the rect's outerW
         // (minus the 6-px inset on each side) and cannot exceed the
@@ -740,37 +781,24 @@ void RenderLayoutDebugOverlay(const DisplayProfile& p, float winW, float winH)
     static_assert(kEditorDepthN > 0, "depth palette must be non-empty");
     auto& kDepthColors = kEditorDepthPalette;
     const D2D1_COLOR_F& kLeafColor    = th.leaf;
-    const D2D1_COLOR_F& kPadFillColor = th.padFill;
     // th.gridGuide alias dropped here — sole consumer of the grid color now lives in
     // RenderEditorGridGuides above.
     const D2D1_COLOR_F& kBgPanel      = th.chipBg;
 
+    // Labels adds name tags and nothing else: no fill anywhere. (A padding-gutter tint used
+    // to fill each container's outer-minus-inner ring; the root's outer rect is the whole
+    // strip and its inner the band between the brand and the clock, so it tinted both.)
+    // In the editor the name tags (RenderEditorRectTabs) are all Labels draws, so the
+    // outlines below are for the plain strip's F2 view only.
+    const bool outlines = (g_editorMode != EditorMode::LayoutEdit);
+
     // Pass 1 — containers (back-to-front by depth so deeper sits on top).
     for (const auto& d : p.debugRects) {
+        if (!outlines) break;
         if (!d.isContainer) continue;
         const D2D1_COLOR_F& col = kDepthColors[d.depth % kPaletteN];
 
         D2D1_RECT_F outer = {d.outerX, d.outerY, d.outerX + d.outerW, d.outerY + d.outerH};
-        D2D1_RECT_F inner = {d.innerX, d.innerY, d.innerX + d.innerW, d.innerY + d.innerH};
-
-        // Padding gutter: four-edge translucent fill in the outer-minus-inner ring.
-        // Drawn first so the container outline sits on top.
-        if (outer.left != inner.left || outer.right != inner.right ||
-            outer.top  != inner.top  || outer.bottom != inner.bottom) {
-            g_dynBrush->SetColor(kPadFillColor);
-            // top strip
-            if (inner.top > outer.top)
-                g_rt->FillRectangle({outer.left, outer.top, outer.right, inner.top}, g_dynBrush);
-            // bottom strip
-            if (inner.bottom < outer.bottom)
-                g_rt->FillRectangle({outer.left, inner.bottom, outer.right, outer.bottom}, g_dynBrush);
-            // left strip (between top/bottom of inner)
-            if (inner.left > outer.left)
-                g_rt->FillRectangle({outer.left, inner.top, inner.left, inner.bottom}, g_dynBrush);
-            // right strip
-            if (inner.right < outer.right)
-                g_rt->FillRectangle({inner.right, inner.top, outer.right, inner.bottom}, g_dynBrush);
-        }
 
         // grid cell guides hoisted to RenderEditorGridGuides (sibling function in this TU)
         // so the editor toolbar's Grid pill can toggle them independently of Overlay.
@@ -794,6 +822,7 @@ void RenderLayoutDebugOverlay(const DisplayProfile& p, float winW, float winH)
     // Pass 2 — leaves on top (white).
     g_dynBrush->SetColor(kLeafColor);
     for (const auto& d : p.debugRects) {
+        if (!outlines) break;
         if (d.isContainer) continue;
         D2D1_RECT_F r = {d.outerX, d.outerY, d.outerX + d.outerW, d.outerY + d.outerH};
         g_rt->DrawRectangle(r, g_dynBrush, EditorStroke::thin);
@@ -930,12 +959,14 @@ void RenderLayoutDebugOverlay(const DisplayProfile& p, float winW, float winH)
         const D2D1_COLOR_F& kSelColor = th.selection;
         const auto& sd = p.debugRects[(size_t)g_selectedRectIdx];
 
-        // 3px outline on the selected outer rect — same emphasis as the main selection
-        // halo's outer stroke.
-        g_dynBrush->SetColor(kSelColor);
-        g_rt->DrawRectangle({sd.outerX, sd.outerY,
-                             sd.outerX + sd.outerW, sd.outerY + sd.outerH},
-                            g_dynBrush, kSelectionOuterStroke);
+        // 3px outline on the selected outer rect. In the editor the canvas selection frame
+        // (one pixel plus the glow) already marks it, so only runtime draws this one.
+        if (g_editorMode != EditorMode::LayoutEdit) {
+            g_dynBrush->SetColor(kSelColor);
+            g_rt->DrawRectangle({sd.outerX, sd.outerY,
+                                 sd.outerX + sd.outerW, sd.outerY + sd.outerH},
+                                g_dynBrush, kSelectionOuterStroke);
+        }
 
         // Breadcrumb: walk parentIdx chain up to root, build label segments
         // from root → leaf. Capped at kMaxLayoutDepth+1 to bound work in the

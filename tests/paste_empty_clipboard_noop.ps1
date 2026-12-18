@@ -24,11 +24,9 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     # Fire Paste without any prior Copy.
     [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_PASTE, [IntPtr]0) | Out-Null
-    Start-Sleep -Milliseconds 250
+    Sync-Editor -Hwnd $ctx.Hwnd
 
     $v1 = Expect-Trace $tracePath 'paste-noop reason=empty-clipboard' "V1"
     $results += $v1

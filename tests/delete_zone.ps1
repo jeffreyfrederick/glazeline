@@ -50,8 +50,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     # Locate side_alerts body via its container-rect emit. The leaf
     # body coords come from the inspector-trace channel: per-frame
     # debugRects don't publish to HOVER, but we can compute side_alerts'
@@ -70,13 +68,9 @@ try {
         Write-Host "  SETUP FAIL  no container-rect for column"
         $results += $false
     } else {
-        # side_alerts is the column's first leaf, top portion. Click
-        # at column.x + 30, column.y + 10 — well inside side_alerts'
-        # body (canvas y 0-72 maps to upper region of column).
-        $clickX = $col.X + 30
-        $clickY = $col.Y + 10
-        Click-At -Hwnd $ctx.Hwnd -X $clickX -Y $clickY
-        Start-Sleep -Milliseconds 150
+        # side_alerts is the column's first leaf. Click the middle of its traced rect:
+        # clear of the brand, which sits over the strip's left edge and takes clicks there.
+        Select-Zone -Hwnd $ctx.Hwnd -TracePath $tracePath -Zone "side_alerts" | Out-Null
 
         # Verify side_alerts is selected via hover-select trace.
         $selPat = "hover-select: prev=-?\d+ new=\d+ depth=\d+ container=0 \(click\)"
@@ -88,14 +82,14 @@ try {
         }
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_DELETE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         # V1: delete trace fires with id matching side_alerts.
         $v1 = Expect-Trace $tracePath "delete kind=leaf id='side_alerts' wasPopulated=0 parentSelectIdx=\d+" "V1"
         $results += $v1
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {

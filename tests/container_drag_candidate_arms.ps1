@@ -48,8 +48,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     # ─── Locate the nested column tab (idx 1) ──────────────────────
     $tabPat = 'tab-rect idx=1 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
@@ -74,7 +72,7 @@ try {
         # ─── V1: LBDOWN on tab arms the candidate ──────────────────
         $lp = MakeLParam $cx $cy
         [SmokeP]::PostMessageW($ctx.Hwnd, $script:WM_LBUTTONDOWN, [IntPtr]$script:MK_LBUTTON, $lp) | Out-Null
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
         $v1 = Expect-Trace $tracePath `
             'drag: candidate-begin zone=1 .* container=1 .* via=tab' "V1"
         $results += $v1
@@ -86,7 +84,7 @@ try {
         $cx2 = $cx + 30
         $lp2 = MakeLParam $cx2 $cy
         [SmokeP]::PostMessageW($ctx.Hwnd, $script:WM_MOUSEMOVE, [IntPtr]$script:MK_LBUTTON, $lp2) | Out-Null
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
         $v2 = Expect-Trace $tracePath 'drag: mode-entered zone=1' "V2"
         $results += $v2
 
@@ -100,12 +98,14 @@ try {
         # cleanly without an error path).
         $lpUp = MakeLParam $cx2 $cy
         [SmokeP]::PostMessageW($ctx.Hwnd, $script:WM_LBUTTONUP, [IntPtr]0, $lpUp) | Out-Null
-        Start-Sleep -Milliseconds 250
+        Sync-Editor -Hwnd $ctx.Hwnd
         $lifecycleOk = $false
         foreach ($line in Get-Content $tracePath) {
             if ($line -match 'drag: commit-reorder' -or
                 $line -match 'drag: commit-reshape' -or
                 $line -match 'drag: cancel reason=below-threshold-up' -or
+                $line -match 'drag: cancel reason=same-place' -or
+                $line -match 'drag: cancel reason=no-landing' -or
                 $line -match 'drag: cancel reason=drop-rejected')
             {
                 $lifecycleOk = $true; break

@@ -42,21 +42,16 @@ $results = @()
 function Click-Clear-Type {
     param([IntPtr]$Hwnd, $Rect, [string]$Text)
     Click-Field -Hwnd $Hwnd -Rect $Rect
-    Start-Sleep -Milliseconds 200
     Press-Key  -Hwnd $Hwnd -Vk $VK_END
-    Start-Sleep -Milliseconds 30
     for ($i = 0; $i -lt 6; ++$i) {
         Press-Key -Hwnd $Hwnd -Vk $VK_BACK
-        Start-Sleep -Milliseconds 25
     }
     Type-Text  -Hwnd $Hwnd -Text $Text
-    Start-Sleep -Milliseconds 80
     Press-Key  -Hwnd $Hwnd -Vk $VK_RETURN
-    Start-Sleep -Milliseconds 300
+    Sync-Editor -Hwnd $Hwnd
 }
 
 try {
-    Start-Sleep -Milliseconds 250
 
     # Select the root grid container via tab-rect idx=0 (debug-rect 0).
     $tabPat = 'tab-rect idx=0 depth=0 isContainer=1 parentIdx=-1 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
@@ -71,7 +66,7 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         # ── V1 — Section visibility: all 4 grid-param field rects emit ──
         $rRows = Get-FieldRect -TracePath $tracePath -FieldId "GridRows"

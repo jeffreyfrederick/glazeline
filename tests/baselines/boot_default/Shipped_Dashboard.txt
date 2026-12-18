@@ -1,0 +1,14 @@
+profile: Shipped Dashboard
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=0 tree=column containers=2 leaves=4 depth=1
+zone alerts: x=1283 y=0 w=637 h=12
+zone headlines: x=0 y=16 w=1920 h=64
+zone markets: x=641 y=0 w=638 h=12
+zone weather: x=0 y=0 w=637 h=12
+debug 0: container column d=0 parent=-1 outer=0,0,1920,80
+debug 1: container row d=1 parent=0 outer=0,0,1920,12
+debug 2: leaf d=1 parent=1 zone=weather outer=0,0,637,12
+debug 3: leaf d=1 parent=1 zone=markets outer=641,0,638,12
+debug 4: leaf d=1 parent=1 zone=alerts outer=1283,0,637,12
+debug 5: leaf d=0 parent=0 zone=headlines outer=0,16,1920,64

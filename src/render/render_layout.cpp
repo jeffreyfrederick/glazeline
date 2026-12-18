@@ -77,6 +77,20 @@ extern std::atomic<bool>                                 g_contentWorkerPaused;
 // from pulling in config_parse.h just for one symbol.
 extern ColorSpec                      g_colText;
 
+// GLAZELINE_POISON_STALE=1, for tests: a layout run marks the zones and editor rects it
+// replaces and keeps them for one more run, so a reference held across the run reads
+// kStaleMark, an empty slide or a null back-pointer instead of freed memory that often
+// still looks right.
+static const wchar_t kStaleMark[] = L"#stale#";
+static bool PoisonStaleEnabled()
+{
+    static const bool on = [] {
+        wchar_t b[8];
+        return GetEnvironmentVariableW(L"GLAZELINE_POISON_STALE", b, 8) > 0;
+    }();
+    return on;
+}
+
 
 // PostProcessGroups + the entire PostProcess cascade are now file-local helpers in this TU
 // (anonymous namespace below). The 10a-era `extern void PostProcessGroups(...)` is gone;
@@ -489,7 +503,7 @@ uint64_t ComputeItemID(const Slide& item)
     };
     // Conditional mixing matches the mixTextColor pattern above: each field contributes
     // ONLY when non-sentinel, so all-sentinel elements (every element in existing
-    // content.scl) hash byte-identically to the pre-slice baseline.
+    // content.gzl) hash byte-identically to the pre-slice baseline.
     auto mixTypography = [&](const Element& e) {
         if (e.fontWeight != (DWRITE_FONT_WEIGHT)0) {
             uint32_t wv = (uint32_t)e.fontWeight;
@@ -694,11 +708,45 @@ static void CompileActiveProfileLayoutForWindow()
     DisplayProfile& p = g_cfg.profiles[g_activeProfileIdx];
     // None layouts flow through to CompileProfileLayout so the manual-coord populator
     // inside it can rebuild p.debugRects for the editor's hit-test pipeline. FAILED layouts
-    // (validateOk == false) still short-circuit unchanged.
-    if (!p.layout.validateOk) return;
+    // (validateOk == false) only place the brand and clock (they are items of the strip,
+    // which every layout has); their zones and debugRects are left as they were.
     const float winW = ArtboardWidth();
     const float winH = ArtboardHeight();
+    if (PoisonStaleEnabled() && winW > 0.0f && winH > 0.0f) {
+        // Both compiles below rebuild the strip's rects (p.stripRects) and the widget
+        // placement (p.widgets); the strip itself (p.strip) is stored, like p.layout. The
+        // previous run's rects are kept, marked, for one more run, so anything still pointing
+        // into them reads kStaleMark / null back-pointers / no widget. p.widgets is a value
+        // rewritten in place (a pointer to it stays good); it is cleared here so a frame
+        // drawn from it before the compile below fills it shows no brand or clock
+        // (frame-widgets trace).
+        static auto* s_staleStripRects = new std::vector<LayoutDebugRect>();
+        for (auto& d : p.stripRects) {
+            d.zoneId       = kStaleMark;
+            d.widget       = StripWidget::None;
+            d.editChild    = nullptr;
+            d.editParent   = nullptr;
+            d.editChildIdx = -1;
+        }
+        s_staleStripRects->swap(p.stripRects);         // the run before that goes away
+        p.widgets = CompiledWidgets{};
+    }
+    if (!p.layout.validateOk) {
+        LayoutCompile::CompileStripOnly(p, winW, winH);
+        return;
+    }
     if (winW <= 0.0f || winH <= 0.0f) return;
+
+    if (PoisonStaleEnabled()) {
+        static auto* s_staleRects = new std::vector<LayoutDebugRect>();   // previous run's, marked
+        for (auto& d : p.debugRects) {
+            d.zoneId       = kStaleMark;
+            d.editChild    = nullptr;
+            d.editParent   = nullptr;
+            d.editChildIdx = -1;
+        }
+        s_staleRects->swap(p.debugRects);
+    }
 
     // Live compile writes through to p.debugRects (the canonical overlay /
     // inspector source) and through to zone rects (the renderer's input).
@@ -853,49 +901,40 @@ float ArtboardHeight()
     return g_windowHeight;
 }
 
-// Per-profile dimension resolvers. Each falls through profile override → global config (for
-// width — width has a hardcoded global default) or → g_windowHeight (for height — brand/clock
-// default to filling the window). Read at every render frame; cheap (one indirect load and a
-// branch). Centralized so any future per-profile typography/padding overrides slot in here.
-// A region the active profile hides takes no room at all, whether or not the
-// profile also gives it a rect.
-static bool ChromeHidden(ChromeRegion ChromeConfig::* region)
+// Per-profile dimension resolvers. Read at every render frame; cheap (one indirect load and a
+// branch). A widget's width is its strip item's (LayoutCompile::StripWidgetWidth), so the
+// strip and the compiled zones agree on where the brand and clock end; with no layout, the
+// template's.
+static const DisplayProfile* ActiveProfileOrNull()
 {
-    if (g_activeProfileIdx < 0 || g_activeProfileIdx >= (int)g_cfg.profiles.size()) return false;
-    const ChromeConfig& chrome = g_cfg.profiles[g_activeProfileIdx].chrome;
-    return chrome.present && !(chrome.*region).visible;
-}
-
-float EffectiveBrandGap()
-{
-    return ChromeHidden(&ChromeConfig::brand) ? 0.0f : g_cfg.layout.brand.marginRight;
+    if (g_activeProfileIdx < 0 || g_activeProfileIdx >= (int)g_cfg.profiles.size()) return nullptr;
+    return &g_cfg.profiles[g_activeProfileIdx];
 }
 
 float EffectiveBrandWidth()
 {
-    if (ChromeHidden(&ChromeConfig::brand)) return 0.0f;
-    if (g_activeProfileIdx >= 0 && g_activeProfileIdx < (int)g_cfg.profiles.size()) {
-        float v = g_cfg.profiles[g_activeProfileIdx].brandWidth;
-        if (v > 0.0f) return v;
-    }
-    return g_cfg.layout.brand.width;
+    if (const DisplayProfile* p = ActiveProfileOrNull())
+        return LayoutCompile::StripWidgetWidth(*p, StripWidget::Brand);
+    return std::round(g_cfg.layout.brand.width);
 }
 float EffectiveClockWidth()
 {
-    if (ChromeHidden(&ChromeConfig::clock)) return 0.0f;
-    if (g_activeProfileIdx >= 0 && g_activeProfileIdx < (int)g_cfg.profiles.size()) {
-        float v = g_cfg.profiles[g_activeProfileIdx].clockWidth;
-        if (v > 0.0f) return v;
-    }
-    return g_cfg.layout.clock.width;
+    if (const DisplayProfile* p = ActiveProfileOrNull())
+        return LayoutCompile::StripWidgetWidth(*p, StripWidget::Clock);
+    return std::round(g_cfg.layout.clock.width);
 }
 
 // The chrome row height = the resolved height of the topmost ticker-mode zone in the
 // active profile. Brand and clock attach to that row, so this is what their heights
 // inherit. Falls back to g_windowHeight when no profile is active or the active profile
-// has no ticker zones (the chrome then spans the full window vertically).
+// has no ticker zones (the chrome then spans the full window vertically). A layout that
+// failed never places its zones (they stay 0 x 0), so it has no row to attach to either: the
+// brand and clock span the strip, as their items in the compiled strip do, instead of
+// drawing at no height.
 static float PrimaryTickerRowHeight()
 {
+    if (const DisplayProfile* p = ActiveProfileOrNull(); p && !p->layout.validateOk)
+        return g_windowHeight;
     const auto* zones = ActiveProfileZones();
     if (zones) {
         const ZoneConfig* primary = nullptr;
@@ -911,52 +950,106 @@ static float PrimaryTickerRowHeight()
 float EffectiveBrandHeight() { return PrimaryTickerRowHeight(); }
 float EffectiveClockHeight() { return PrimaryTickerRowHeight(); }
 
-// chrome rect resolvers. Two cases per region:
-//
-//   • Active profile has chrome.brand.hasRect (or clock.hasRect): return the declared rect
-//     from chrome. Layout solver already reserved the corresponding edge strip via
-//     AvailableLayoutRect so layout-solver zones don't overlap the rect. Render uses the
-//     declared geometry directly (may be shorter than full window height — the strip
-//     reservation overshoots intentionally).
-//
-//   • No chrome (chrome.present false, or hasRect false for this region): canonical
-//     implicit rect — brand at top-left, clock at top-right, each using
-//     EffectiveBrand/ClockWidth × EffectiveBrand/ClockHeight. Byte-identical to pre-Slice-2
-//     chrome paint sites.
-//
-// visible=false is honored as zero-extent rect — render path's existing zero-extent guards
-// skip painting. Layout reservation also skips invisible regions (AvailableLayoutRect), so
-// the two stay consistent.
-D2D1_RECT_F EffectiveBrandRect(float winW)
+// chrome rect resolvers: lookups of the brand and clock items in the compiled strip
+// (DisplayProfile::widgets), so the strip and the compiled zones agree on where each widget
+// is. x and width are the item's. The painted height is still the one the widget has always
+// had: the item's own when it sets one (a Fixed height or a top / bottom margin, as a format
+// 1 chrome rect's y / height became), else the top of the strip down to the primary ticker
+// row's height (EffectiveBrand/ClockHeight). A widget off the strip has no item: a
+// zero-extent rect, which the render path's zero-extent guards skip.
+static D2D1_RECT_F CompiledWidgetRect(const CompiledWidget& w, float height)
 {
-    const DisplayProfile* p = (g_activeProfileIdx >= 0 &&
-                               g_activeProfileIdx < (int)g_cfg.profiles.size())
-                              ? &g_cfg.profiles[g_activeProfileIdx] : nullptr;
-    if (p && p->chrome.present && p->chrome.brand.hasRect) {
-        if (!p->chrome.brand.visible) return {0.0f, 0.0f, 0.0f, 0.0f};
-        const auto& r = p->chrome.brand;
-        return {r.x, r.y, r.x + r.width, r.y + r.height};
-    }
-    // Canonical implicit chrome: top-left, brand width × brand height.
-    const float bw = EffectiveBrandWidth();
-    const float bh = EffectiveBrandHeight();
-    (void)winW;  // unused for brand — anchored at left edge regardless of width
-    return {0.0f, 0.0f, bw, bh};
+    if (!w.shown) return {0.0f, 0.0f, 0.0f, 0.0f};
+    if (w.ownHeight) return {w.x, w.y, w.x + w.w, w.y + w.h};
+    return {w.x, 0.0f, w.x + w.w, height};
 }
 
-D2D1_RECT_F EffectiveClockRect(float winW)
+// The compiled strip already holds the artboard width it was compiled against
+// (CompiledWidgets::stripW), so these take no width: only the no-layout fallback needs one,
+// and it reads ArtboardWidth(), the width every compile uses.
+D2D1_RECT_F EffectiveBrandRect()
 {
-    const DisplayProfile* p = (g_activeProfileIdx >= 0 &&
-                               g_activeProfileIdx < (int)g_cfg.profiles.size())
-                              ? &g_cfg.profiles[g_activeProfileIdx] : nullptr;
-    if (p && p->chrome.present && p->chrome.clock.hasRect) {
-        if (!p->chrome.clock.visible) return {0.0f, 0.0f, 0.0f, 0.0f};
-        const auto& r = p->chrome.clock;
-        return {r.x, r.y, r.x + r.width, r.y + r.height};
+    const DisplayProfile* p = ActiveProfileOrNull();
+    if (!p) {
+        const float bw = EffectiveBrandWidth();
+        return {0.0f, 0.0f, bw, EffectiveBrandHeight()};
     }
-    const float cw = EffectiveClockWidth();
-    const float ch = EffectiveClockHeight();
-    return {winW - cw, 0.0f, winW, ch};
+    return CompiledWidgetRect(p->widgets.brand, EffectiveBrandHeight());
+}
+
+D2D1_RECT_F EffectiveClockRect()
+{
+    const DisplayProfile* p = ActiveProfileOrNull();
+    if (!p) {
+        const float winW = ArtboardWidth();
+        const float cw = EffectiveClockWidth();
+        return {winW - cw, 0.0f, winW, EffectiveClockHeight()};
+    }
+    return CompiledWidgetRect(p->widgets.clock, EffectiveClockHeight());
+}
+
+// Where the content sits beside each widget, from the compiled strip: the content item's
+// span, and which way each widget's inner edge faces (the content item after it: right).
+StripBand EffectiveStripBand()
+{
+    const DisplayProfile* p = ActiveProfileOrNull();
+    const float winW = ArtboardWidth();
+    if (!p) {
+        // No layout: the brand at the left end and the clock at the right, as
+        // EffectiveBrandRect / EffectiveClockRect place them.
+        return {EffectiveBrandWidth(), winW - EffectiveClockWidth(), true, false};
+    }
+    if (!p->widgets.valid) {
+        // Not compiled yet: no widget is shown (their rects are empty), so the whole width.
+        return {0.0f, winW, p->brandChrome.side == WidgetSide::Left, p->clockChrome.side == WidgetSide::Left};
+    }
+    return {p->widgets.bandL, p->widgets.bandR,
+            p->widgets.brand.facesRight, p->widgets.clock.facesRight};
+}
+
+
+float ActiveBrandGap()
+{
+    const DisplayProfile* p = ActiveProfileOrNull();
+    return std::max(0.0f, p ? EffectiveBrandGap(*p) : kDefaultBrandGap);
+}
+float ActiveClockGap()
+{
+    const DisplayProfile* p = ActiveProfileOrNull();
+    return std::max(0.0f, p ? EffectiveClockGap(*p) : kDefaultClockGap);
+}
+
+// The shadows the brand and clock cast over the content beside them (the active layout's,
+// with its effects). With no layout: the template's widths and the carried-over strengths.
+LayoutCompile::WidgetShadow ActiveBrandShadow()
+{
+    if (const DisplayProfile* p = ActiveProfileOrNull())
+        return LayoutCompile::ResolveBrandShadow(*p, ActiveEffectsConfig());
+    const float w = ActiveBrandChrome().shadowWidth;
+    return {w > 0.0f, w, LayoutCompile::kBrandShadowCarryAlpha, false};
+}
+LayoutCompile::WidgetShadow ActiveClockShadow()
+{
+    if (const DisplayProfile* p = ActiveProfileOrNull())
+        return LayoutCompile::ResolveClockShadow(*p, ActiveEffectsConfig());
+    const RegionShadow defaults;
+    return {false, defaults.width, defaults.alpha, false};
+}
+
+// The fades the brand and clock put on the content beside them. With no layout: brand off,
+// the clock fade from the template's clock_chrome.fade_width.
+LayoutCompile::WidgetFade ActiveBrandFade()
+{
+    if (const DisplayProfile* p = ActiveProfileOrNull())
+        return LayoutCompile::ResolveBrandFade(*p, ActiveEffectsConfig());
+    return {false, kDefaultFadeWidth, false};
+}
+LayoutCompile::WidgetFade ActiveClockFade()
+{
+    if (const DisplayProfile* p = ActiveProfileOrNull())
+        return LayoutCompile::ResolveClockFade(*p, ActiveEffectsConfig());
+    const float w = ActiveClockChrome().fadeWidth;
+    return {w > 0.0f, w, false};
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1127,6 +1220,11 @@ static void RebuildRuntimeZones()
             nz.y      = nz.baseY      = pz.y;
             nz.width  = nz.baseWidth  = pz.width;
             nz.height = nz.baseHeight = pz.height;
+            nz.clipped   = pz.clipped;
+            nz.clipLeft  = pz.clipLeft;
+            nz.clipRight = pz.clipRight;
+            nz.clipTop    = pz.clipTop;
+            nz.clipBottom = pz.clipBottom;
             nz.mode        = pz.mode;
             nz.renderMode  = pz.renderMode;
             nz.edges       = pz.edges;
@@ -1163,6 +1261,19 @@ static void RebuildRuntimeZones()
     // (e.g. it didn't exist in the previous profile) doesn't briefly render slide 0
     // while the leader is on slide N.
     RunSyncPass();
+
+    if (PoisonStaleEnabled()) {
+        // The previous run's zones, marked. Never freed, so no text format outlives its
+        // factory at exit.
+        static auto* s_staleZones = new std::vector<Zone>();
+        for (auto& z : oldZones) {
+            z.role = kStaleMark;
+            z.id   = kStaleMark;
+            for (auto& g : z.groups)
+                for (auto& s : g.slides) s.elements.clear();   // a held slide shows no items
+        }
+        s_staleZones->swap(oldZones);            // the run before that goes to the trash
+    }
 
     if (!oldZones.empty()) {
         std::lock_guard<std::mutex> lk(g_trashMu);
@@ -1429,7 +1540,7 @@ static void ApplyContentSnapshot(ContentSnapshot snap)
         OutputDebugStringW(buf);
 
         // Also append to a side log file so a debugger isn't required to see scaling
-        // behavior. Path is content.scl.perf.log next to the source file (or a fallback
+        // behavior. Path is content.gzl.perf.log next to the source file (or a fallback
         // if g_contentPath is empty). Truncated to UTF-8 per emit, append mode so a
         // human can tail it during scale tests.
         if (g_perfEvery > 0 && !g_contentPath.empty()) {
@@ -1460,7 +1571,7 @@ static void ApplyContentSnapshot(ContentSnapshot snap)
 // Render-thread pickup: cheap. Lock + maybe-move + unlock. No I/O, no parse, no
 // measurement.
 //
-// race-1 guard: skip pickup entirely while the editor owns content.scl. The worker check at
+// race-1 guard: skip pickup entirely while the editor owns content.gzl. The worker check at
 // the top of its poll cycle is NOT sufficient on its own — an in-flight snapshot the worker
 // built before pause flipped (BuildContentSnapshot can take ~10ms) would still get
 // published and would then apply on the next frame, overwriting editor mutations. The
@@ -1490,7 +1601,7 @@ void TickContentReload()
 // CONTAINED value; the source stays ENGAGED with a moved-from (empty) T. TickContentReload
 // uses move-assignment too but is shielded by ApplyContentSnapshot's empty-snapshot hard
 // guard. ApplyValues has no equivalent guard because an empty values map is legitimate
-// (author cleared values.scl to test the dotted-path fallback). Without swap, an old
+// (author cleared values.gzl to test the dotted-path fallback). Without swap, an old
 // engaged-but-empty slot would re-fire every frame and clear the registry; the swap
 // atomically transfers ownership and DISENGAGES the slot so the next pickup correctly sees
 // "nothing pending".
@@ -1564,8 +1675,8 @@ void ApplyFullLayoutPipeline()
     ComputeAllZoneMetrics();
     ShapeAllZonesAndFinalize();
     // retarget the per-zone tween primitive against the (now-rebuilt) active profile's
-    // debugRects. Keyed by LayoutChild* (survives recompile because g_cfg owns the
-    // LayoutChild objects; only the debugRects projection is rebuilt). Preserves
+    // debugRects. Keyed by zone id, which survives the recompile and a replaced profile
+    // (LayoutChild pointers do not survive the second). Preserves
     // currentOuterRect, updates targetOuterRect, marks animating on actual change. The call
     // sits HERE (after the pipeline tail) rather than inside
     // CompileActiveProfileLayoutForWindow because that function early-returns for
@@ -1668,7 +1779,7 @@ float ComputeEffectAlpha(const Effect& fx, double t)
 // Effects: applied via ID2D1Brush::SetOpacity on whichever brush is selected, so no
 // per-frame allocation occurs. Opacity is restored to 1.0 before return so other render
 // paths sharing these brushes (g_dynBrush, cached solids) see a clean baseline. CANVAS body
-// color resolution. PARALLEL-SITE NOTE (asymmetric by design): the dock content panel does
+// color resolution. PARALLEL-SITE NOTE (asymmetric by design): the content editor panel does
 // NOT mirror this resolver. Panel body uniformly paints th.textPrimary; the swatch is the
 // sole indicator of a window's authored ColorSpec (one ColorSpec per text window — solid or
 // gradient — is the hard rule; per-segment specs are the violation). Canvas continues to
@@ -1791,7 +1902,7 @@ void DrawAssetSlot(const Element& elem, const ElementSlot& slot,
     // The render-thread-exclusive unlocked-active-context-map / mutex-guarded
     // WIC-source-fetch / unlocked-GPU-upload sequence the body used to perform inline is
     // now centralized in render_assets.cpp. Behavior-identical for main's context (the only
-    // live consumer); dock context inherits the same code path with its own per-RT cache.
+    // live consumer); a peer context inherits the same code path with its own per-RT cache.
     ID2D1Bitmap* bmp = Render_LookupAssetBitmap(elem.assetCacheKey);
 
     if (bmp && elem.boxWidth > 0.0f && elem.boxHeight > 0.0f) {
@@ -2054,47 +2165,15 @@ MainAxisLayout ComputeMainAxisLayout(const Zone& z, float width, int n,
 }  // namespace
 
 // ─── Header-published per-frame entry points ─────────────────────────────────
-// Maps a zone's design-space rect to actual window coords based on the zone's MODE:
-//   • Ticker — zone lives in the carousel lane between brand and clock. Reserves the brand
-//     gutter (carouselX) on the left and the clock width on the right.
-//   • Static — when chrome NOT active: zone spans the full window (0..winW); the zone IS
-//     its own self-contained display surface — alignment clipping handles chrome occlusion
-//     at render time (preserves legacy "static zones span under chrome" semantics). — when
-//     chrome IS active: zone spans the chrome-reduced carousel lane
-//     (carouselX..carouselX+carouselW), matching what AvailableLayoutRect reserved for the
-//     layout solver. A w:1.0 static zone for a chrome-active profile resolves to the same
-//     horizontal extent as the chrome-reduced layout-solver outer rect, so the visible-area
-//     alignment code paints content inside the available area rather than under chrome.
-// Vertical mapping is always the full window height — zones stack within g_windowHeight.
-D2D1_RECT_F ZoneActualRect(const Zone& z,
-                           float carouselX, float carouselW,
-                           float carouselH, float winW,
-                           bool chromeActive)
+// Where a zone is drawn: exactly its compiled rect. The compiler already left room for the
+// brand and clock (they are items of the strip), so nothing is rescaled or offset here.
+D2D1_RECT_F ZoneActualRect(const Zone& z)
 {
-    float originX, mapW;
-    if (z.mode == ZoneMode::Static) {
-        if (chromeActive) {
-            originX = carouselX;
-            mapW    = carouselW;
-        } else {
-            originX = 0.0f;
-            mapW    = winW;
-        }
-    } else {  // Ticker
-        originX = carouselX;
-        mapW    = carouselW;
-    }
-    // Static zones under chrome compress horizontally to fit the carousel strip; Ticker
-    // zones live inside that strip already. Vertical scale is identity post-Phase-31.8
-    // (canvas height == g_windowHeight by construction).
-    const float sx = (winW > 0.0f) ? mapW / winW : 1.0f;
-    return {
-        originX + z.x         * sx,
-                  z.y,
-        originX + (z.x + z.width)  * sx,
-                  z.y + z.height
-    };
+    return { z.x, z.y, z.x + z.width, z.y + z.height };
 }
+
+std::vector<D2D1_RECT_F> g_zoneDrawnRects;
+std::vector<D2D1_RECT_F> g_zoneVisibleRects;
 
 // SnappedZoneRight / SnappedZoneLeft are inline in render_layout.h (header-published).
 
@@ -2210,7 +2289,7 @@ void UpdateZone(Zone& z, float dt, float zoneW)
 //            with a fade strip — content needs to render INTO the fade area so
 //            the fade's alpha taper can expose it; if clipR matched r, the fade
 //            would have nothing to fade and the strip would look invisible.
-void RenderZone(const Zone& z, const D2D1_RECT_F& r, const D2D1_RECT_F& clipR, float carouselX)
+void RenderZone(const Zone& z, const D2D1_RECT_F& r, const D2D1_RECT_F& clipR, float brandEdgeX)
 {
     if (z.groups.empty()) return;
     float zw = r.right - r.left;
@@ -2251,25 +2330,15 @@ void RenderZone(const Zone& z, const D2D1_RECT_F& r, const D2D1_RECT_F& clipR, f
     // through a fade strip on its left edge — the fade's alpha taper masks the
     // text gradually instead of the clip cutting it off at the visible boundary.
     // Wrap timing (zw) still uses r so the cadence matches the visible width.
-    bool extendClipLeft = (curItem.mode == ItemMode::Ticker) && (clipR.left <= carouselX + 0.5f);
+    bool extendClipLeft = (curItem.mode == ItemMode::Ticker) && (clipR.left <= brandEdgeX + 0.5f);
     float clipLeft      = extendClipLeft ? 0.0f : clipR.left;
     g_rt->PushAxisAlignedClip({clipLeft, clipR.top, clipR.right, clipR.bottom}, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    // Zone-local alignment, clipped by chrome occlusion. When a static zone's rect
-    // extends behind brand or clock chrome (e.g., alerts at x=0 spans [0, alerts.right]
-    // while brand chrome covers [0, brandW]), centering against the full rect would
-    // place content under the chrome panel. Instead we align against the VISIBLE
-    // portion: clip rect.left to brandW when the zone overlaps brand vertically, and
-    // clip rect.right to winW-clockW when it overlaps clock vertically.
-    float brandW_a = EffectiveBrandWidth();
-    float clockW_a = EffectiveClockWidth();
-    float brandH_a = EffectiveBrandHeight();
-    float clockH_a = EffectiveClockHeight();
-    float winW_a   = g_rt->GetSize().width;
-    float visL = r.left, visR = r.right;
-    if (r.top < brandH_a && visL < brandW_a)            visL = brandW_a;
-    if (r.top < clockH_a && visR > winW_a - clockW_a)   visR = winW_a - clockW_a;
-    float visW = std::max(0.0f, visR - visL);
+    // Zone-local alignment runs within r. Render() already cut r at the brand and clock
+    // and moved it in by the widget's gap where the zone meets one, so r is where content
+    // comes to rest.
+    const float visL = r.left;
+    const float visW = std::max(0.0f, r.right - r.left);
 
     // Flex-cell main-axis resolution. Returns the slide's starting pad (chrome-occlusion
     // baseOffset + justify pack offset) AND the per-gap spacing between items.

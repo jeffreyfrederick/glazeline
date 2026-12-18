@@ -47,8 +47,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     $tabPat       = 'tab-rect idx=1 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $containerPat = 'container-rect idx=5 depth=\d+ parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null; $grid = $null
@@ -62,24 +60,24 @@ try {
     } else {
         $sx = $tab.X + [int]($tab.W / 2)
         $sy = $tab.Y + [int]($tab.H / 2)
-        $ex = $grid.X + [int]($grid.W * 0.75)
+        $ex = $grid.X + $grid.W - 4   # just inside the grid's right side: beside it, in the root
         $ey = $grid.Y + [int]($grid.H / 2)
 
         $lp = MakeLParam $sx $sy
         [SmokeP]::PostMessageW($ctx.Hwnd, $script:WM_LBUTTONDOWN, [IntPtr]$script:MK_LBUTTON, $lp) | Out-Null
-        Start-Sleep -Milliseconds 80
+        Start-Sleep -Milliseconds 80   # input pacing: press, then move
         $steps = 10
         for ($i = 1; $i -le $steps; ++$i) {
             $nx = $sx + [int][math]::Round(($ex - $sx) * $i / $steps)
             $ny = $sy + [int][math]::Round(($ey - $sy) * $i / $steps)
             $lpM = MakeLParam $nx $ny
             [SmokeP]::PostMessageW($ctx.Hwnd, $script:WM_MOUSEMOVE, [IntPtr]$script:MK_LBUTTON, $lpM) | Out-Null
-            Start-Sleep -Milliseconds 30
+            Start-Sleep -Milliseconds 30   # input pacing: the pointer's speed
         }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 100   # input pacing: rest before release
         $lpUp = MakeLParam $ex $ey
         [SmokeP]::PostMessageW($ctx.Hwnd, $script:WM_LBUTTONUP, [IntPtr]0, $lpUp) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         # V1: in-memory mutation happened.
         $v1 = Expect-Trace $tracePath "drag: commit-reorder.*zone=''" "V1"

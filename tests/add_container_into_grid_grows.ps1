@@ -13,6 +13,9 @@
 #   • Validator passes (no "placed past grid" warning).
 # ──────────────────────────────────────────────────────────────────────
 
+# (The layout dump is rooted at the strip: strip 0, brand 1, this layout's root 2 as a group,
+# since its gap stays its own; so the nested column is debug 3 and the grid debug 7.)
+
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "_helpers.ps1")
 
@@ -44,7 +47,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
     # Select the GRID container (debug 5).
     $tabPat = 'tab-rect idx=5 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
@@ -58,11 +60,9 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_ADD_C, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {
@@ -75,7 +75,7 @@ try {
     $dump = Take-StructuralDump -Label "post"
 
     # V1: Grid grew from 2x2 to 2x3.
-    $v1 = $dump -match 'container grid d=1 parent=0 outer=[^\n]+grid=2x3 gap=6'
+    $v1 = $dump -match 'container grid d=2 parent=2 outer=[^\n]+grid=2x3 gap=6'
     if ($v1) { Write-Host "  V1 PASS  Grid auto-grew to 2x3 (was 2x2)" }
     else     { Write-Host "  V1 FAIL  Grid did not auto-grow" }
     $results += $v1
@@ -85,7 +85,7 @@ try {
     # wouldn't match without (?m). Splitting on newline is the
     # convention add_container_basic uses for V4.
     $v2 = ($dump -split "`n" | Where-Object {
-        $_ -match '^debug \d+: container row d=2 parent=5 '
+        $_ -match '^debug \d+: container row d=3 parent=7 '
     }).Count -gt 0
     if ($v2) { Write-Host "  V2 PASS  new container parented to Grid1 (parent=5)" }
     else     { Write-Host "  V2 FAIL  new container not under parent=5" }

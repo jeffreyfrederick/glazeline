@@ -2,7 +2,7 @@
 // Glazeline — authoring-layer parser cluster.
 //
 // extracted from main.cpp. Sibling to src/config/config_parse.{h,cpp} — config_parse owns
-// config.json / colors.json / settings.json parsing; this TU owns content.scl markup
+// config.json / colors.json / settings.json parsing; this TU owns content.gzl markup
 // parsing AND content.json content parsing. Both content formats land here because the JSON
 // content parser (ParseJElement / ParseCarousels) and the markup compiler (MCompile*) share
 // renderer-contract resolution rules (per-element keep verdicts, color/effect resolution,
@@ -10,8 +10,8 @@
 // between the two surface forms.
 //
 // Header surface: exactly one symbol — ParseZones, the consumer entry point. Every M*
-// parser primitive, every MCompile* per-tag compiler, MParseMarkup, CompileSclToZones,
-// ParseJElement, ParseCarousels, and ParseSclZones are file-local in markup_compile.cpp.
+// parser primitive, every MCompile* per-tag compiler, MParseMarkup, CompileGzlToZones,
+// ParseJElement, ParseCarousels, and ParseGzlZones are file-local in markup_compile.cpp.
 // ParseJElement + ParseCarousels are NOT exposed — their only callers are inside this TU
 // (ParseCarousels is called from ParseZones; ParseJElement is called from ParseCarousels
 // and itself recursively). External consumers (BuildContentSnapshot in main.cpp; the
@@ -58,15 +58,15 @@
 //     - MFindAttr / MTryFloat / MValidateAllowedAttrs / MApplyEffectAttrs
 //       (formerly :1108-1170)
 //     - MCompileText / MCompileBadge / MCompileAsset / MCompileLine / MCompileSlide /
-//       MCompileGroup / MCompileZone / CompileSclToZones           (formerly :1172-1383)
+//       MCompileGroup / MCompileZone / CompileGzlToZones           (formerly :1172-1383)
 //     - MReportDiags                               (formerly :1402-1453)
 //   • Entry points:
-//     - ParseSclZones                              (formerly :1469-1500)
+//     - ParseGzlZones                              (formerly :1469-1500)
 //     - ParseZones (the published one)             (formerly :1515-1594)
 //
-// Audit-pattern catch (per the slice 12b audit, MParseMarkup + CompileSclToZones were not
+// Audit-pattern catch (per the slice 12b audit, MParseMarkup + CompileGzlToZones were not
 // named explicitly in the plan's "M* / MCompile*" shorthand but are exclusively called
-// inside the cluster (ParseSclZones is their only caller). They move with the cluster as
+// inside the cluster (ParseGzlZones is their only caller). They move with the cluster as
 // file-local helpers, matching the 9a-12a audit discipline of always extending the symbol
 // list one callee level deeper than the plan named.
 // ────────────────────────────────────────────────────────────────────────────
@@ -79,9 +79,9 @@
 
 #include "../scene_types.h"   // BadgeStyle, Zone
 
-// Parse a content source (content.scl or content.json) into a vector of
+// Parse a content source (content.gzl or content.json) into a vector of
 // Zone shapes. Detection is by first non-whitespace character:
-//   • '<' or .scl extension → markup pipeline (ParseSclZones)
+//   • '<' or .gzl extension → markup pipeline (ParseGzlZones)
 //   • '{' → modern JSON ({ "zones": [...] })
 //   • '[' → legacy JSON (root array of carousels; auto-wrapped into a
 //           single implicit "main" zone)
@@ -101,14 +101,14 @@ void         ContentProblem_NoteMissingImage(const std::wstring& basename);
 std::vector<Zone> ParseZones(const wchar_t* path,
                              const std::map<std::wstring, BadgeStyle>& styles);
 
-// Top-level structure is syntactically a sibling of content.scl (same markup primitives),
+// Top-level structure is syntactically a sibling of content.gzl (same markup primitives),
 // but the closed tag set is exactly one element kind: `<variable
 // token="...">value</variable>`. Returns a token → value map; empty on file-missing,
 // parse-failure, or a well-formed source with zero <variable> elements (which is the
-// expected startup-shipping state for a fresh values.scl). Diagnostics surface via a
+// expected startup-shipping state for a fresh values.gzl). Diagnostics surface via a
 // sibling side log at <path>.log AND OutputDebugStringW, matching the content-side
 // reporting channel exactly.
 //
-// Called from ParseValuesScl's synchronous seed in WinMain (before the first
+// Called from ParseValuesGzl's synchronous seed in WinMain (before the first
 // ApplyFullLayoutPipeline) AND from the values-worker publish path.
-std::map<std::wstring, std::wstring> ParseValuesScl(const wchar_t* path);
+std::map<std::wstring, std::wstring> ParseValuesGzl(const wchar_t* path);

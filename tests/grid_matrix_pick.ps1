@@ -76,7 +76,7 @@ function Hover-Cell {
     # wParam=0 → no mouse buttons / modifiers down. Distinguishes
     # from a drag-move.
     [SmokeP]::PostMessageW($Hwnd, $script:WM_MOUSEMOVE, [IntPtr]0, $lp) | Out-Null
-    Start-Sleep -Milliseconds 120
+    Sync-Editor -Hwnd $Hwnd
 }
 
 # Post a single WM_MOUSEMOVE far outside the matrix bounds.
@@ -86,7 +86,7 @@ function Hover-Outside {
     $outY = $Matrix.Y + $Matrix.H + 200
     $lp = [IntPtr](($outY -shl 16) -bor ($outX -band 0xFFFF))
     [SmokeP]::PostMessageW($Hwnd, $script:WM_MOUSEMOVE, [IntPtr]0, $lp) | Out-Null
-    Start-Sleep -Milliseconds 120
+    Sync-Editor -Hwnd $Hwnd
 }
 
 # Click a specific cell (LBDOWN + LBUP). Posts a passive mouse-move
@@ -125,8 +125,6 @@ function Refute-Trace-After {
 }
 
 try {
-    Start-Sleep -Milliseconds 250
-
     # Select the root grid container so the GRID inspector section
     # renders and the matrix is visible.
     $tab = $null
@@ -139,7 +137,7 @@ try {
         Write-Output "  SETUP FAIL: no root tab-rect"; $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $matrix = Get-MatrixRect -TracePath $tracePath
         if ($null -eq $matrix) {
@@ -156,7 +154,7 @@ try {
 
             # ── V2 — mouse-leave reverts to idle ──
             # Fresh matrix-rect (rebuild may have happened after commit).
-            Start-Sleep -Milliseconds 150
+            Sync-Editor -Hwnd $ctx.Hwnd
             $matrix2 = Get-MatrixRect -TracePath $tracePath
             # Snapshot line count so we can refute new commit-traces
             # added during V2 only.
@@ -173,7 +171,7 @@ try {
             # ── V3 — click-orphan refuse ──
             # From the V1 state (4×3, 4 children), click cell (0,0):
             # picked = (1,1), capacity 1 < 4 used cells → orphan.
-            Start-Sleep -Milliseconds 150
+            Sync-Editor -Hwnd $ctx.Hwnd
             $matrix3 = Get-MatrixRect -TracePath $tracePath
             Click-Cell -Hwnd $ctx.Hwnd -Matrix $matrix3 -Col 0 -Row 0
             $v3 = Expect-Trace $tracePath 'matrix-refuse reason=orphan cols=1 rows=1' "V3"

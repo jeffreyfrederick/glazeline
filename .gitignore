@@ -4,7 +4,7 @@
 # Runtime state the app writes next to its data
 settings.json
 settings_bak.json
-_roundtrip_tmp.scl
+_roundtrip_tmp.gzl
 *.tmp
 *.bak
 *.log

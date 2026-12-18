@@ -1,7 +1,7 @@
 # Content
 
-`assets/content.scl` holds what the strip shows. It is a small markup format with a fixed set of
-tags. Save the file and the strip updates; mistakes are listed in `assets/content.scl.log`, and the
+`assets/content.gzl` holds what the strip shows. It is a small markup format with a fixed set of
+tags. Save the file and the strip updates; mistakes are listed in `assets/content.gzl.log`, and the
 first one also appears in the right-click menu and the editor's status bar.
 
 ## Structure
@@ -23,7 +23,7 @@ zone → group → slide → text, badge, asset, variable, line, space
 | `<text>` | `color`, text style, effect | The text goes between the tags |
 | `<badge>` | `type`, `background` | `type` is a style from `assets/colors.json` |
 | `<asset>` | `src`, `width`, `height`, `margin-left`, `margin-right` | SVG or bitmap from `assets/images` or `assets/icons` |
-| `<variable>` | `token`, text style | Shows a value from `assets/values.scl` |
+| `<variable>` | `token`, text style | Shows a value from `assets/values.gzl` |
 | `<line>` | `color`, text style, effect | Joins its children without gaps, e.g. for one differently colored word |
 | `<space>` | `width` | Extra room, in pixels |
 
@@ -46,7 +46,7 @@ The first number is the angle: 90 runs left to right, 180 top to bottom.
 
 ## Live values
 
-`assets/values.scl` contains nothing but values:
+`assets/values.gzl` contains nothing but values:
 
 ```xml
 <variable token="weather.temperature">22°C</variable>
@@ -56,5 +56,5 @@ Rewrite it from any script and every `<variable token="weather.temperature"/>` f
 without a value shows as `@weather.temperature`.
 
 ```powershell
-"<variable token=`"build.status`">passing</variable>" | Set-Content assets\values.scl -Encoding utf8
+"<variable token=`"build.status`">passing</variable>" | Set-Content assets\values.gzl -Encoding utf8
 ```

@@ -9,15 +9,14 @@
 # Profile: "Nested Sidebar + Dashboard" (root Row with two children: debug 1 column at slot
 # 0, debug 5 grid at slot 1).
 #
-# Drag: column's tab → past the grid container's horizontal midpoint. Expected result:
-# column moves to slot 1 (after grid in root.children).
+# Drag: column's tab → just inside the grid's right side (the band beside a container means
+# its parent). Expected result: column moves to slot 1 (after grid in root.children).
 #
 # V-GATE PLAN:
 #   V1: cross-container drag fires for the gesture (candidate-begin via=tab container=1 +
 #       mode-entered).
-#   V2: prospective-slot-change trace with from=0 to=1 zone='' (the from→to slot change is
-#       the structural mutation; zone='' confirms it's the container drag, not a leaf drag
-#       through the same code path).
+#   V2: before release, the landing is the root (dest=0) after the grid (index=2); nothing
+#       moves until release.
 #   V3: LBUP fires commit-reorder with the same zoneId='' marker.
 #
 # Why within-parent rather than cross-container: the only profiles in the current set have
@@ -43,8 +42,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
-
     # ─── Locate tab idx=1 (column) and container-rect idx=5 (grid) ─
     $tabPat       = 'tab-rect idx=1 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $containerPat = 'container-rect idx=5 depth=\d+ parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
@@ -65,14 +62,14 @@ try {
         # Drop target: well past grid's horizontal midpoint so the
         # midpoint-scan in the within-parent reorder routes the
         # dragged column AFTER grid (slot 0 → slot 1).
-        $ex = $grid.X + [int]($grid.W * 0.75)
+        $ex = $grid.X + $grid.W - 4   # just inside the grid's right side: beside it, in the root
         $ey = $grid.Y + [int]($grid.H / 2)
         Write-Host "  setup     drag from ($sx, $sy) → ($ex, $ey)"
 
         # ─── V1: gesture starts ────────────────────────────────────
         $lp = MakeLParam $sx $sy
         [SmokeP]::PostMessageW($ctx.Hwnd, $script:WM_LBUTTONDOWN, [IntPtr]$script:MK_LBUTTON, $lp) | Out-Null
-        Start-Sleep -Milliseconds 80
+        Start-Sleep -Milliseconds 80   # input pacing: press, then move
 
         # Step the cursor across to trigger threshold-cross then
         # midpoint-scan. Stepped moves match how a real mouse
@@ -85,22 +82,22 @@ try {
             $ny = $sy + [int][math]::Round(($ey - $sy) * $i / $steps)
             $lpM = MakeLParam $nx $ny
             [SmokeP]::PostMessageW($ctx.Hwnd, $script:WM_MOUSEMOVE, [IntPtr]$script:MK_LBUTTON, $lpM) | Out-Null
-            Start-Sleep -Milliseconds 30
+            Start-Sleep -Milliseconds 30   # input pacing: the pointer's speed
         }
-        Start-Sleep -Milliseconds 100
+        Sync-Editor -Hwnd $ctx.Hwnd
         $v1 = Expect-Trace $tracePath 'drag: mode-entered zone=1' "V1"
         $results += $v1
 
         # ─── V2: prospective slot change for container drag ─────────
         $v2 = Expect-Trace $tracePath `
-            "drag: prospective-slot-change from=0 to=1 zone=''" "V2"
+            'drag: landing found=1 ok=1 dest=0 parent=\S+ index=2 ' "V2"
         $results += $v2
 
         # ─── V3: LBUP commits the reorder ──────────────────────────
         $lpUp = MakeLParam $ex $ey
         [SmokeP]::PostMessageW($ctx.Hwnd, $script:WM_LBUTTONUP, [IntPtr]0, $lpUp) | Out-Null
-        Start-Sleep -Milliseconds 250
-        $v3 = Expect-Trace $tracePath "drag: commit-reorder.*zone=''" "V3"
+        Sync-Editor -Hwnd $ctx.Hwnd
+        $v3 = Expect-Trace $tracePath "drag: commit-reorder.*zone='' originalSlot=0 newSlot=1" "V3"
         $results += $v3
     }
 }

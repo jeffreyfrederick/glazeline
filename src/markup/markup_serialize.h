@@ -3,7 +3,7 @@
 //
 // Sibling to markup_compile; the parser's inverse. Owns:
 //
-//   • SerializeZones        — Zone tree → .scl markup wstring.
+//   • SerializeZones        — Zone tree → .gzl markup wstring.
 //   • ZonesContentEqual     — deep structural equality (G1 round-trip gate).
 //   • ExtractHeaderText     — pre-parse byte capture of the top-of-file comment block
 //     (parser drops comments via MSkipWSAndComments; serializer needs this side-channel to
@@ -47,13 +47,13 @@
 // reaches the parser cleanly).
 std::wstring ExtractHeaderText(const std::wstring& src);
 
-// Serialize a Zone tree to .scl markup. Output format:
+// Serialize a Zone tree to .gzl markup. Output format:
 //   • `header` is written verbatim at the start (top-of-file comments).
 //   • Each zone emits as <zone …>…</zone> with attributes in the parser's
 //     canonical read order: role (when ≠ id), id, x/y/w/h (when ≠ 0).
 //   • 2-space indent per nesting level (zone:0, group:2, slide:4,
 //     element:6, line-child:8).
-//   • CRLF line terminators (matches content.scl's existing convention).
+//   • CRLF line terminators (matches content.gzl's existing convention).
 //   • One blank line between zones.
 //   • Per-element attributes emit only when non-sentinel — the parser's
 //     "missing → default" in reverse. Sentinel-defaulted fields are omitted
@@ -64,6 +64,10 @@ std::wstring ExtractHeaderText(const std::wstring& src);
 std::wstring SerializeZones(const std::vector<Zone>& zones,
                             const std::wstring& header);
 
+// One slide on its own, exactly as SerializeZones writes it inside a zone but starting
+// at column 0. For showing a slide's markup; not a file format of its own.
+std::wstring SerializeSlide(const Slide& slide);
+
 // Deep structural equality on Zone trees — the G1 gate's comparison
 // function. Recursive into groups/slides/elements; bit-exact float
 // comparison (memcmp on raw bytes, NOT epsilon — round-trip is "same
@@ -72,7 +76,7 @@ std::wstring SerializeZones(const std::vector<Zone>& zones,
 //
 // Compared fields per type:
 //   • Zone:          role, id, x/y/w/h, mode (renderMode/edges/scrollSpeed
-//                    are profile-side, not parsed from content.scl), groups.
+//                    are profile-side, not parsed from content.gzl), groups.
 //                    base{X,Y,Width,Height} derived from x/y/w/h — not
 //                    compared (would be redundant).
 //   • CarouselGroup: slides.

@@ -1,0 +1,52 @@
+{
+  "format": 2,
+  "name": "Fade Keys Fixture",
+  "strip": {
+    "width": 1280,
+    "height": 48,
+    "direction": "across",
+    "items": [
+      { "widget": "brand", "width": 168 },
+      { "zone": "fade_left" },
+      { "zone": "fade_both", "width": { "fill": 2 } },
+      { "zone": "fade_default" },
+      { "widget": "clock", "width": 140 }
+    ]
+  },
+  "zones": [
+    { "role": "fade_left", "id": "fade_left" },
+    { "role": "fade_both", "id": "fade_both" },
+    { "role": "fade_default", "id": "fade_default" }
+  ],
+  "typography": {
+    "family": "Geist",
+    "roles": {
+      "brand": { "size": 26, "weight": "black", "style": "italic" },
+      "badge": { "size": 16, "weight": "black", "style": "normal" },
+      "clock": { "size": 26, "weight": "black", "style": "normal" },
+      "carousel": { "size": 26, "weight": "black", "style": "normal" }
+    }
+  },
+  "effects": {
+    "badge_text_shadow": { "offset": { "x": 0, "y": 1.5 }, "blur": 1, "opacity": 0.95 },
+    "regions": {
+      "brand": {
+        "shadow": { "enabled": true, "side": "right", "width": 12, "alpha": 0.95 },
+        "fade": { "enabled": true, "side": "left", "width": 72 }
+      },
+      "clock": {
+        "shadow": { "enabled": true, "side": "right", "width": 24, "alpha": 0.8 },
+        "fade": { "enabled": true, "width": 80 }
+      },
+      "fade_both": {
+        "background": { "enabled": true, "gradient": "#202020" },
+        "fade": { "enabled": true, "side": "both", "width": 64 }
+      },
+      "fade_left": {
+        "background": { "enabled": true, "gradient": "#202020" },
+        "fade": { "enabled": true, "side": "left", "width": 48 }
+      }
+    }
+  },
+  "animation_overrides": {}
+}

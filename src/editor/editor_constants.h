@@ -71,8 +71,8 @@ static constexpr float  kEditorDragPhantomStroke    = 2.0f;
 // (currently 0.35) should scale alongside if this value is tuned significantly.
 static constexpr float  kEditorDragGhostOpacity     = 0.85f;
 
-// V15-3 — minimum readable height for a layout-managed leaf zone after cross-container
-// squeeze (CompileLinear Flag.A). Below this, the squeeze produces a strip too thin for the
+// V15-3 — minimum readable size for a layout-managed leaf zone after a cross-container
+// drop (Fill children get what is left). Below this, the drop produces a strip too thin for the
 // ticker content the leaf is expected to host (~broadcast 16-20px text + zone padding).
 // V15-3 ships the constant DECLARATION ONLY — no consumer in this slice. V15-4 consumes at
 // hit-test time in Editor_FindCrossContainerDest to reject drops that would push any
@@ -150,14 +150,44 @@ inline D2D1_RECT_F Editor_LerpRect(const D2D1_RECT_F& a, const D2D1_RECT_F& b, f
     };
 }
 
+// The editor draws only when something changed or moves (main.cpp). Anything drawn this
+// frame that moves on its own calls this so the next frame is drawn too. Editor code that
+// calls it also gets the whole window redrawn next frame, not only the strip (see
+// "Retained editor chrome" in main.cpp).
+void Editor_KeepAnimating();
+
+// The editor keeps its last full picture and, while nothing outside the strip changes,
+// redraws only the strip region (main.cpp). Call this when something outside the strip
+// changed without a window message: the next frame redraws the whole window. Every window
+// message already does this for a while (see main.cpp), so input handlers need not call it.
+void Editor_ChromeDirty();
+
 // Step a fade value toward `target` at the given time-to-full rate. dt is the
 // per-frame delta from Render. Symmetric in/out — call with target=1.0f for
 // "fade in" and target=0.0f for "fade out".
+
 inline float Editor_StepFade(float current, float target, float dt, float timeToFull)
 {
     if (timeToFull <= 0.0f) return target;
     const float step = dt / timeToFull;
-    if (target > current) return std::min(1.0f, current + step);
-    if (target < current) return std::max(0.0f, current - step);
-    return current;
+    float next = current;
+    if (target > current) next = std::min(1.0f, current + step);
+    if (target < current) next = std::max(0.0f, current - step);
+    if (next != target) Editor_KeepAnimating();   // still on its way
+    return next;
+}
+
+// Another program (Windows' clipboard history, a clipboard manager) can hold the clipboard
+// for a moment right after any copy, and OpenClipboard then fails. Retry briefly before
+// giving up, so Copy and Paste don't silently do nothing.
+static constexpr int   kClipboardOpenTries    = 10;
+static constexpr DWORD kClipboardRetryMs      = 10;      // 10 x 10 ms = at most 100 ms
+
+inline bool Editor_OpenClipboard(HWND hwnd)
+{
+    for (int i = 0; i < kClipboardOpenTries; ++i) {
+        if (OpenClipboard(hwnd)) return true;
+        Sleep(kClipboardRetryMs);
+    }
+    return false;
 }

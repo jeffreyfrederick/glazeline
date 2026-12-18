@@ -1,0 +1,17 @@
+profile: Nested Overflow Fixture
+window: 1920 80
+mode: layout
+report: valid errors=0 warnings=1 tree=row containers=2 leaves=4 depth=1
+warning 0: layout row: fixed sizes + gaps (600.0) exceed container (400.0) — 200.0 px cut off
+zone no_a: x=60 y=0 w=300 h=80
+zone no_b: x=360 y=0 w=300 h=80
+zone no_c: x=660 y=0 w=300 h=80
+zone no_d: x=760 y=0 w=1020 h=80
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: leaf d=0 parent=0 widget=brand outer=0,0,60,80
+debug 2: leaf d=0 parent=0 zone=no_a outer=60,0,300,80
+debug 3: container row d=1 parent=0 outer=360,0,400,80
+debug 4: leaf d=1 parent=3 zone=no_b outer=360,0,300,80
+debug 5: leaf d=1 parent=3 zone=no_c outer=660,0,300,80
+debug 6: leaf d=0 parent=0 zone=no_d outer=760,0,1020,80
+debug 7: leaf d=0 parent=0 widget=clock outer=1780,0,140,80

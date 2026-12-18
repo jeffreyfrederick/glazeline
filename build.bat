@@ -89,6 +89,16 @@ REM --------------------------------------------------------------------
 :build
 if not exist "%OBJDIR%" mkdir "%OBJDIR%"
 
+REM Program resources (the app icon and the editor's mark), compiled to a .res that the
+REM link step embeds in the exe. rc.exe comes with the Windows SDK set up above.
+rc /nologo /fo %OBJDIR%\glazeline.res src\res\glazeline.rc
+if errorlevel 1 (
+    echo.
+    echo Build FAILED: resource compile.
+    echo.
+    exit /b 1
+)
+
 REM /utf-8 tells cl.exe that source files are UTF-8 (otherwise wide-string
 REM literals containing em-dash / middle-dot / arrow chars get split into
 REM raw UTF-8 bytes and render as mojibake in the overlay).
@@ -117,6 +127,12 @@ cl /nologo /MP /EHsc /std:c++20 /utf-8 %CFLAGS% /Fo:%OBJDIR%\ /Fe:build\%NAME%.e
    src\layout\layout_compile.cpp ^
    src\editor\editor_theme.cpp ^
    src\editor\editor_pill.cpp ^
+   src\editor\editor_surface.cpp ^
+   src\editor\editor_controls.cpp ^
+   src\editor\editor_left_panel.cpp ^
+   src\editor\editor_logo.cpp ^
+   src\editor\editor_widgets.cpp ^
+   src\editor\editor_structure.cpp ^
    src\editor\editor_field.cpp ^
    src\editor\editor_floating_panel.cpp ^
    src\editor\editor_overlay.cpp ^
@@ -126,16 +142,18 @@ cl /nologo /MP /EHsc /std:c++20 /utf-8 %CFLAGS% /Fo:%OBJDIR%\ /Fe:build\%NAME%.e
    src\editor\editor_input.cpp ^
    src\editor\editor_persist.cpp ^
    src\editor\editor_undo.cpp ^
+   src\editor\editor_side_script.cpp ^
    src\editor\editor_modal.cpp ^
    src\editor\editor_popup.cpp ^
    src\editor\editor_font_picker.cpp ^
+   src\editor\editor_content_mode.cpp ^
    src\editor\editor_content_panel.cpp ^
-   src\editor\editor_warp_modal.cpp ^
    src\editor\editor_window_chrome.cpp ^
-   src\editor\editor_dock_window.cpp ^
    src\editor\editor_scrollbar.cpp ^
+   src\editor\editor_source_card.cpp ^
    src\chrome\chrome_gesture.cpp ^
    src\chrome\editor_clay.cpp ^
+   %OBJDIR%\glazeline.res ^
    /link %LFLAGS% /SUBSYSTEM:WINDOWS user32.lib gdi32.lib dwmapi.lib comdlg32.lib shell32.lib
 
 if errorlevel 1 (

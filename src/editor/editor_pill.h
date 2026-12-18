@@ -5,8 +5,8 @@
 // editor_chrome.cpp's drawPill / drawIconBtn / profile selector / menu-bar-item paint state
 // machine — four sites that were paint-equivalent modulo per-consumer state config.
 //
-// : "Extract PillButton as a primitive used by toolbar pills, modal pills, dock window
-// pills (when built), and any other pill-shaped interactive elements."
+// : "Extract PillButton as a primitive used by toolbar pills, modal pills, and any other
+// pill-shaped interactive elements."
 //
 // : "pill family unified principle locked, API deferred" — this slice resolves the API.
 //
@@ -43,7 +43,7 @@
 //     (persistent toggle reinforcement); menu bar items, undo/redo, profile selector all
 //     skip it (transient or stateless surfaces).
 //
-// Future pill consumers (dock window, etc.) choose these flags based on their semantic. The
+// Other pill consumers choose these flags based on their semantic. The
 // two are independent.
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -76,9 +76,21 @@ struct EditorTheme;   // forward — full def in editor_theme.h
 // rect (offset + larger radius) and uses an accent color independent of the pill body.
 // Painting it primitive-side would couple the primitive to a specific surface's focus
 // geometry. Callers that want a focus ring paint it themselves AFTER the primitive call.
+//   Glass     — the redesign's pill (GLAZELINE_REDESIGN.md section 5): theme glass recipes
+//               (surfacePill / surfacePillHover / surfaceActive) painted by
+//               Editor_DrawGlass. Always fully round (Editor_PillRadius); spec.radius is
+//               ignored. Three looks, chosen by spec flags:
+//                 plain    — glass pill, light label (Undo, Duplicate)
+//                 toggle   — on: raised glass (the chosen segment's look), light label;
+//                            off: flat, grey label, a faint pill on hover (Grid, Snap)
+//                 primary  — the white pill with dark label, reserved for the mode switch
+//                            and the main action (Design, OK)
+//               Hover lerps toward the hover recipe; press flattens the drop shadow. Use
+//               Editor_PillButton_LabelColor for the label so text follows the same rules.
 enum class PillVariant {
     Gradient,
     SolidLerp,
+    Glass,
 };
 
 
@@ -129,7 +141,7 @@ struct PillBackgroundSpec {
     // — bool irrelevant in practice but set explicitly false for
     // documentation).
     //
-    // Future consumers (dock window pills, etc.) choose based on whether
+    // Other consumers choose based on whether
     // their active state is a persistent toggle or a transient open-state.
     // Gradient-only flag — SolidLerp ignores it.
     bool        paintActiveStroke;
@@ -144,6 +156,16 @@ struct PillBackgroundSpec {
     // existing toolbar call sites stay byte-identical with no aggregate-init changes).
     D2D1_COLOR_F solidBase        = {0.0f, 0.0f, 0.0f, 0.0f};
     D2D1_COLOR_F solidHoverTarget = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    // Glass variant looks (see PillVariant::Glass). Ignored by the other variants.
+    //   glassToggle  — on/off via state.isActive: bright toggle glass (theme.surfaceToggleOn)
+    //                  and a white label when on; a plain pill with a grey label when off;
+    //                  dimmed when state.isDisabled (unavailable).
+    //   glassPrimary — the white pill. For a toggle, the white pill shows only while on.
+    // zeroAlphaIdle also applies to Glass: nothing at idle, the glass pill fades in on
+    // hover and stays while isActive (menu titles).
+    bool glassToggle  = false;
+    bool glassPrimary = false;
 };
 
 
@@ -170,3 +192,10 @@ void Editor_FillPillGradient(const D2D1_RECT_F& rect,
 void Editor_PillButton_DrawBackground(const PillBackgroundSpec& spec,
                                        const PillBackgroundState& state,
                                        const EditorTheme& theme);
+
+
+// Label color for a Glass pill, faded by state.fade: dark on the white pill, grey for a
+// toggle that is off, light otherwise; disabled dims it. Glass variant only.
+D2D1_COLOR_F Editor_PillButton_LabelColor(const PillBackgroundSpec& spec,
+                                          const PillBackgroundState& state,
+                                          const EditorTheme& theme);

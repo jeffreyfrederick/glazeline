@@ -4,9 +4,9 @@
 // See editor_modal.h for the ownership model + async-callback rationale.
 //
 // The state is GENERIC: title / body lines / pills vectors instead of hardcoded "Unsaved
-// changes" + dirty-name list + 3 pills. The Editor_ShowModal_UnsavedChanges +
-// Editor_ShowModal_DeleteConfirm concrete wrappers build domain-specific body/pills and
-// translate the generic int-indexed callback into UnsavedChoice / bool. Adding a new modal
+// changes" + dirty-name list + 3 pills. The Editor_ShowModal_UnsavedChanges concrete
+// wrapper builds its domain-specific body/pills and translates the generic int-indexed
+// callback into UnsavedChoice. Adding a new modal
 // type means writing one wrapper, not duplicating the render + input + animation surface.
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -24,10 +24,11 @@
 #include "editor_chrome.h"            // DrawEditorPanel (legacy; non-pill panel paint)
 #include "editor_constants.h"         // Editor_StepFade, Editor_EaseOutCubic
 #include "editor_design_system.h"     // EditorRadius / EditorTiming
-#include "editor_floating_panel.h"    // Editor_DrawFloatingPanel
+#include "editor_floating_panel.h"    // Editor_DrawCloseGlyph, EditorRadius
 #include "editor_persist.h"           // Persist_DirtyCount, Persist_DirtyProfileNames
 #include "editor_pill.h"              // Editor_PillButton_DrawBackground / SolidLerp
 #include "editor_theme.h"             // EditorTheme
+#include "editor_surface.h"       // Editor_DrawFloatingGlass — glass style panel
 #include "editor_overlay.h"           // g_editorTheme extern
 #include "../render/render_d2d.h"     // g_rt, g_dynBrush, g_fmtInspectorVal,
                                        //  g_fmtPillCenter, g_fmtModalTitle
@@ -132,7 +133,7 @@ void ResetState() {
 //   playCloseOut=true  → animate the out-tween, then deactivate, THEN call
 //                        the callback. Stay-open visual confirmation that
 //                        the choice was registered. The default for new
-//                        modals (DeleteConfirm); preserves modal-dismiss
+//                        modals; preserves modal-dismiss
 //                        animation visibility.
 //   playCloseOut=false → fire IMMEDIATELY (no tween). For pills whose
 //                        callback destroys the window (Unsaved-Changes Save
@@ -273,55 +274,6 @@ void Editor_ShowModal_UnsavedChanges(HWND hwnd,
                               std::move(wrapped));
 }
 
-// ─── Concrete wrapper: Delete-Confirm ──────────────────────────────────────
-
-void Editor_ShowModal_DeleteConfirm(HWND                              hwnd,
-                                    const std::wstring&               containerName,
-                                    int                               childCount,
-                                    std::function<void(bool)>         onChoice)
-{
-    const EditorTheme& th = *g_editorTheme;
-    // Body: name + scope-stating sentence. The audit-confirmed framing is
-    // "Delete '<name>' and its <N> children?" with direct-children count
-    // (not full descendant count) — clearer mental model. Empty containers
-    // never reach this modal (immediate delete); childCount is always > 0.
-    std::vector<ModalBodyLine> body;
-    {
-        wchar_t line[256];
-        const wchar_t* nameForBody = containerName.empty()
-            ? L"this container" : containerName.c_str();
-        if (childCount == 1) {
-            _snwprintf_s(line, _TRUNCATE, L"Delete '%ls' and its 1 child?", nameForBody);
-        } else {
-            _snwprintf_s(line, _TRUNCATE, L"Delete '%ls' and its %d children?",
-                       nameForBody, childCount);
-        }
-        body.push_back({line, th.textPrimary, false});
-        body.push_back({L"This removes the container and everything inside it.",
-                        th.textMuted, false});
-    }
-
-    // Pills. Both pills play the close-out tween (no DestroyWindow follows — editor
-    // continues).
-    std::vector<ModalPill> pills;
-    pills.push_back({L"Delete", /*isPrimary=*/true,  /*playCloseOut=*/true});
-    pills.push_back({L"Cancel", /*isPrimary=*/false, /*playCloseOut=*/true});
-
-    // Translate int callback → bool (true = Delete confirmed, false = any
-    // cancel path).
-    auto wrapped = [cb = std::move(onChoice)](int idx) {
-        if (cb) cb(idx == 0);
-    };
-
-    Editor_ShowModal_Generic(hwnd,
-                              L"Delete container?",
-                              std::move(body),
-                              std::move(pills),
-                              /*initialFocusIdx=*/1,
-                              /*dismissIdx=*/1,
-                              std::move(wrapped));
-}
-
 // ─── Lifecycle / input handlers ────────────────────────────────────────────
 
 bool Editor_Modal_IsActive() {
@@ -441,9 +393,14 @@ void Editor_Modal_Render(float winW, float winH) {
                                    .childGap = (uint16_t)kModalBodyLineGap,
                                    .layoutDirection = CLAY_TOP_TO_BOTTOM } }) {
                     for (size_t i = 0; i < bodyU8.size(); ++i) {
+                        // A line with spaceBefore is padded gapTight (s8) at its top; its text
+                        // is drawn below that padding.
+                        const uint16_t padTop = s_body[i].spaceBefore
+                                                    ? (uint16_t)EditorSemantic::gapTight : 0;
                         CLAY({ .id = Clay_GetElementId(cstr(bodyIds[i])),
                                .layout = { .sizing = { .width  = CLAY_SIZING_GROW(),
-                                                       .height = CLAY_SIZING_FIT() } } }) {
+                                                       .height = CLAY_SIZING_FIT() },
+                                           .padding = { .top = padTop } } }) {
                             CLAY_TEXT(cstr(bodyU8[i]),
                                       CLAY_TEXT_CONFIG({ .fontId   = EC_FONT_MODAL_BODY,
                                                          .wrapMode = CLAY_TEXT_WRAP_NONE }));
@@ -483,11 +440,9 @@ void Editor_Modal_Render(float winW, float winH) {
     // ── Draw from the computed geometry (window space). ──
     s_panelRect = Editor_Clay_RectById("modalPanel");
 
-    Editor_DrawFloatingPanel(s_panelRect,
-                             /*radius=*/EditorRadius::lg,
-                             alpha(th.glassPanel, tFade),
-                             alpha(th.floatingPanelEdge.solid, tFade),
-                             /*shadowAlpha=*/tFade);
+    // Glass style: floating glass panel over an opaque black base.
+    Editor_DrawFloatingGlass(s_panelRect, EditorRadius::panel, th.surfacePanel,
+                             th.chromeWindowBg, tFade);
 
     // Title.
     if (!s_title.empty()) {
@@ -500,9 +455,10 @@ void Editor_Modal_Render(float winW, float winH) {
     // Body lines.
     for (size_t i = 0; i < s_body.size(); ++i) {
         g_dynBrush->SetColor(alpha(s_body[i].color, tFade));
+        D2D1_RECT_F lineR = Editor_Clay_RectById(bodyIds[i].c_str());
+        if (s_body[i].spaceBefore) lineR.top += EditorSemantic::gapTight;
         g_rt->DrawTextW(s_body[i].text.c_str(), (UINT32)s_body[i].text.size(),
-                        g_fmtInspectorVal, Editor_Clay_RectById(bodyIds[i].c_str()),
-                        g_dynBrush);
+                        g_fmtInspectorVal, lineR, g_dynBrush);
     }
 
     // Pills — bg + focus ring + label, in semantic order.

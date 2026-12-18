@@ -28,8 +28,10 @@
 #include <cmath>
 #include <cstdio>      // swprintf_s
 #include <cwchar>      // wcslen
-#include <fstream>     // GLAZELINE_INSPECTOR_TRACE file sink
-#include <limits>      // F34a: numeric_limits for cyMax pass-through
+#include <atomic>
+#include <mutex>       // trace file handle
+#include <limits>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -42,14 +44,27 @@
 #include "editor_input.h"      // g_editorSelectIdx, g_activeProfileIdx,
                                 // Editor_ActiveProfileMut, ApplyFullLayoutPipeline
 #include "editor_undo.h"       // Editor_Undo_Begin/Commit/Abort
+#include "editor_modal.h"      // Apply to all layouts: its confirmation
+#include "editor_persist.h"    // Persist_FileChangedOnDisk
 #include "editor_popup.h"      // 5b-3: Editor_ShowPopup + PopupItem
 #include "editor_font_picker.h"  // Polish #8: Editor_ShowFontPicker (font_family row)
 #include "editor_scrollbar.h"  // shared scrollbar primitive (post)
 #include "editor_inspector_pickers.h"  // 5d: Editor_GradientEditor_Render
 #include "editor_field.h"      // P2-S1: InspectorFieldVisualState + field bg tokens + Editor_Field_DrawBackground
+#include "editor_controls.h"   // glass switch (effects "enabled" rows)
+#include "editor_surface.h"    // Editor_DrawGlass — inspector panel
 #include "editor_overlay.h"    // LayoutTypeStr
+#include "editor_pill.h"       // brand panel's Replace... / Remove pills
+#include "editor_logo.h"       // Editor_Logo_Replace / Editor_Logo_Remove
+#include "editor_widgets.h"    // Editor_Widget_MoveToSide
+#include "editor_structure.h"  // the ARRANGE card, Clear strip
+#include "../chrome/editor_clay.h"  // 2c: sections laid out by Clay
+#include "editor_source_card.h" // source card: syntax-colored layout JSON
+#include "../config/config_parse.h" // SerializeZoneSource (source card)
+#include "../render/render_text.h"  // MakeFmt (panel title format)
 #include "../app_config.h"     // g_cfg, AppConfig, EffectsConfig
 #include "../render/render_layout.h" // ResolveWindowHeight (root container size.h commit)
+#include "../layout/layout_compile.h"  // ResolveBrandShadow / ResolveClockShadow (Shadow cards)
 #include "../scene_types.h"    // ZoneConfig, TextAlign,
                                 // ZoneMode, RenderMode, Edges
 #include "../render/render_d2d.h"  // g_rt, g_dynBrush, g_fmtDebug,
@@ -66,6 +81,7 @@
 // (ArtboardWidth reads containerWidth directly).
 extern float         g_windowHeight;
 bool Editor_ApplyWindowSize(HWND hwnd);
+const std::wstring& ColorsJsonPath();             // main.cpp — colors.json, read and written
 
 // ─── GLAZELINE_INSPECTOR_TRACE — env-gated trace channel ───────────────────
 // Verbatim mirror of the GLAZELINE_DRAG_TRACE / GLAZELINE_HOVER_TRACE machinery in
@@ -94,18 +110,136 @@ namespace {
     }
 }
 bool Editor_InspectorTraceEnabled() { InspectorTraceProbe(); return s_itEnabled; }
+
+// ─── The trace file (GLAZELINE_TRACE_LOG) ──────────────────────────────────
+// One handle for every channel, opened on the first line and kept open. Append-only
+// access, so each WriteFile lands at the end of the file even if a test truncated it, and
+// shared read / write / delete so tests can read it while the app runs. WriteFile goes
+// straight to the system, so a reader sees each line as soon as it is written.
+namespace {
+    std::mutex s_traceFileMu;
+    HANDLE     s_traceFile       = INVALID_HANDLE_VALUE;
+    bool       s_traceFileProbed = false;
+    // Bumped by every inspector-channel line that is not a per-frame rect line; a rect line
+    // is written again after any such line (see Editor_InspectorTraceFrameLine).
+    std::atomic<uint32_t> s_traceEventGen{0};
+    // Bumped by every inspector-channel line (events and changed rect lines); the test sync
+    // watches it go quiet. The hover / drag channels and frame stats don't count: some of them
+    // write every frame.
+    std::atomic<uint32_t> s_traceWrites{0};
+}
+void Editor_TraceAppend(const wchar_t* line) {
+    if (!line || !*line) return;
+    std::lock_guard<std::mutex> lk(s_traceFileMu);
+    if (!s_traceFileProbed) {
+        s_traceFileProbed = true;
+        wchar_t p[MAX_PATH] = {};
+        const DWORD pl = GetEnvironmentVariableW(L"GLAZELINE_TRACE_LOG", p, MAX_PATH);
+        if (pl > 0 && pl < MAX_PATH)
+            s_traceFile = CreateFileW(p, FILE_APPEND_DATA,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    if (s_traceFile == INVALID_HANDLE_VALUE) return;
+    // UTF-8 into a stack buffer; a longer line (a joined block) goes through the heap.
+    constexpr int kStackBytes = 1024;
+    char stackBuf[kStackBytes];
+    const int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return;
+    std::string heapBuf;
+    char* out = stackBuf;
+    if (n > kStackBytes) { heapBuf.resize((size_t)n); out = heapBuf.data(); }
+    WideCharToMultiByte(CP_UTF8, 0, line, -1, out, n, nullptr, nullptr);
+    DWORD written = 0;
+    WriteFile(s_traceFile, out, (DWORD)(n - 1), &written, nullptr);
+}
+
+// ─── Test sync ─────────────────────────────────────────────────────────────
+namespace {
+    constexpr int kTestSyncMinFrames   = 2;   // frame starts after the request: one whole frame drawn
+    constexpr int kTestSyncQuietFrames = 2;   // frames in a row that wrote no trace line
+    uint32_t s_syncRequests = 0;   // requests seen (UI thread only)
+    uint32_t s_syncAcked    = 0;   // requests answered
+    int      s_syncFrames   = 0;   // frame starts since the newest request
+    int      s_syncQuiet    = 0;   // frame starts in a row with no trace write
+    uint32_t s_syncSeen     = 0;   // s_traceWrites at the last frame start
+}
+void Editor_TestSync_Request()
+{
+    if (!Editor_InspectorTraceEnabled()) return;
+    ++s_syncRequests;
+    s_syncFrames = 0;
+    s_syncQuiet  = 0;
+    s_syncSeen   = s_traceWrites.load(std::memory_order_relaxed);
+}
+void Editor_TestSync_Step()
+{
+    if (s_syncAcked == s_syncRequests) return;
+    const uint32_t w = s_traceWrites.load(std::memory_order_relaxed);
+    if (w != s_syncSeen) { s_syncSeen = w; s_syncQuiet = 0; }
+    else                 ++s_syncQuiet;
+    ++s_syncFrames;
+    if (s_syncFrames < kTestSyncMinFrames || s_syncQuiet < kTestSyncQuietFrames) return;
+    s_syncAcked = s_syncRequests;
+    wchar_t line[48];
+    swprintf_s(line, L"[test] sync n=%u\n", s_syncAcked);
+    Editor_TraceAppend(line);   // not an inspector-channel line: the answer is not activity
+}
+
 void Editor_InspectorTrace(const wchar_t* line) {
     InspectorTraceProbe();
     if (!s_itEnabled) return;
     OutputDebugStringW(line);
+    ++s_traceEventGen;
+    ++s_traceWrites;
     if (s_itPath.empty()) return;
-    std::ofstream f(s_itPath, std::ios::binary | std::ios::app);
-    if (!f.is_open()) return;
-    int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return;
-    std::string buf((size_t)n - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, line, -1, buf.data(), n, nullptr, nullptr);
-    f << buf;
+    Editor_TraceAppend(line);
+}
+
+// A rect line drawn every frame ("field-rect ... x= y= w= h="). Written when its text
+// changes, when it was not drawn the frame before, and once after any other inspector
+// line (so a test that reads the lines after an event still finds the rects). Otherwise
+// the same line, frame after frame, is skipped. Keyed by the text before " x=".
+namespace {
+    constexpr int kFrameLineSlots = 1024;   // power of two; open addressing
+    struct FrameLineSlot {
+        uint64_t key = 0, text = 0;
+        uint64_t frame = 0;
+        uint32_t gen = 0;
+        bool     used = false;
+    };
+    FrameLineSlot s_frameLines[kFrameLineSlots];
+    constexpr uint64_t kFnvOffset = 1469598103934665603ull;   // 64-bit FNV-1a
+    constexpr uint64_t kFnvPrime  = 1099511628211ull;
+    uint64_t Fnv1a(const wchar_t* s, size_t n) {
+        uint64_t h = kFnvOffset;
+        for (size_t i = 0; i < n; ++i) { h ^= (uint64_t)s[i]; h *= kFnvPrime; }
+        return h;
+    }
+}
+void Editor_InspectorTraceFrameLine(const wchar_t* line) {
+    InspectorTraceProbe();
+    if (!s_itEnabled || !line) return;
+    const size_t len = wcslen(line);
+    const wchar_t* xAt = wcsstr(line, L" x=");
+    const uint64_t key  = Fnv1a(line, xAt ? (size_t)(xAt - line) : len);
+    const uint64_t text = Fnv1a(line, len);
+    const uint64_t frame = Editor_FrameIndex();
+    FrameLineSlot* slot = nullptr;
+    for (int i = 0; i < kFrameLineSlots; ++i) {
+        FrameLineSlot& s = s_frameLines[(key + (uint64_t)i) & (kFrameLineSlots - 1)];
+        if (!s.used || s.key == key) { slot = &s; break; }
+    }
+    const uint32_t gen = s_traceEventGen.load(std::memory_order_relaxed);
+    if (slot && slot->used && slot->text == text && slot->gen == gen &&
+        (slot->frame == frame || slot->frame + 1 == frame)) {
+        slot->frame = frame;
+        return;
+    }
+    if (slot) *slot = FrameLineSlot{ key, text, frame, gen, true };
+    ++s_traceWrites;
+    OutputDebugStringW(line);
+    if (!s_itPath.empty()) Editor_TraceAppend(line);
 }
 
 // ─── Design-system spacing reference ────────────────
@@ -134,12 +268,8 @@ void Editor_InspectorTrace(const wchar_t* line) {
 // spacing scale (no semantic alias fits — paddingPanel=16, paddingControl=8).
 static constexpr float kInspectorContentPadX     = EditorSemantic::paddingPanel;
 static constexpr float kInspectorContentPadY     = EditorSpacing::s12;
-static constexpr float kInspectorSectionGapY     = EditorSemantic::gapSection;
 // Field-row geometry tokens. Field = the lozenge / hit-rect / text rect (all four agree at
-// kInspectorFieldH). Row pitch = field + inter-field gap; cy advances by kInspectorRowH
-// between rows so each field reads as a distinct chip with breathing room above/below. The
-// four-place invariant: drawn lozenge / text vertical-centering / hit rect / row pitch all
-// derive from these two values.
+// kInspectorFieldH). Cards put gapTight between rows.
 //
 // kInspectorFieldH: TRY 24 (strict 8-grid, 8×3). Fallback is 20 if 24 reads too tall /
 // radius under-rounded / text floats — flip this one constant and rebuild. The user makes
@@ -188,7 +318,7 @@ static constexpr float kInspectorChevronW = EditorSemantic::gapSection;
 
 // ─── Field-lozenge token (foundational inspector visual) ──────────────────
 // Three-state background drawn behind every focusable text + numeric field
-// (drawEditableTextField, drawEditableNumField, drawEditableNullableNumField). Render order
+// (drawEditableTextFieldAt, drawEditableNumFieldAt, drawEditableNullableNumFieldAt). Render order
 // inside the helper: base fill → vertical linear gradient overlay → stroke (two-layer for
 // enabled states). All pieces composite onto the inspector panel; no clip / translation /
 // text positioning is affected.
@@ -230,7 +360,7 @@ static constexpr float kInspectorChevronW = EditorSemantic::gapSection;
 
 // Horizontal text inset INSIDE the lozenge. Single source of truth — all
 // three paths that touch field-text position MUST reference this:
-//   1. unfocused text draw (drawEditableTextField / NumField /
+//   1. unfocused text draw (drawEditableTextFieldAt / NumField /
 //      NullableNumField / Dropdown)
 //   2. focused text draw (drawFocusedFieldBox)
 //   3. hit-test caret resolution (InspectorHitTestClickToCaret)
@@ -270,21 +400,6 @@ static constexpr float kInsFieldTextPadX               = EditorSemantic::padding
 // the mockup.
 static constexpr float kFieldPrefixSlotW               = 20.0f;
 
-// Text-prefix slot width — wider than the single-glyph numeric slot
-// so it fits the IDENTITY "ROLE" label at g_fmtInspectorPrefix
-// (ExtraBold 13). 36 px chosen to cover "ROLE" (~32 px measured) plus
-// ~4 px of typographic breath so ID (the shorter sibling, right-
-// aligned within the same slot via TRAILING text alignment) doesn't
-// kiss the slot's right edge. Shared by ROLE and ID so both VALUES
-// align at the same x.
-//
-// Why a separate token instead of expanding the numeric slot: the
-// numeric prefix (X/Y/W/H) is one glyph and benefits from a tight
-// 20 px slot — widening it would push every Geometry value 16 px to
-// the right with no benefit. Per-field slot width is the model (see
-// InspectorPrefixSlotW), but the two specific values stay distinct
-// constants so each domain owns its calibration.
-static constexpr float kFieldPrefixSlotTextW           = 36.0f;
 
 // Breathing gap between the prefix slot's right edge and the value text's left edge.
 // PER-FIELD (mirrors InspectorPrefixSlotW's per-field model) — text prefixes want more
@@ -307,12 +422,6 @@ static constexpr float kFieldPrefixSlotTextW           = 36.0f;
 //
 // InspectorPrefixGap(f) lives alongside InspectorPrefixSlotW(f) — see below for the
 // function body (defined after InspectorFieldId is in scope).
-
-// Paired-row inter-pair gap (X+Y on one row, W+H on the next).
-// EditorSemantic::gapTight lands the right lozenge edge exactly at cx1
-// (= outer.right - kInspectorScrollGutterTotal) — scrollbar gutter
-// respected for free. halfW = (cxW - kInspectorPairGap) / 2.
-static constexpr float kInspectorPairGap               = EditorSemantic::gapTight;
 
 // Editing-caret geometry (kInsCaretInsetY = 7.0, kCaretWidth = 2.0) lives in editor_field.h
 // alongside the field tokens.
@@ -491,17 +600,23 @@ static int InspectorComputeNodeBadges(int selIdx,
     return n;
 }
 
-// ─── Collapse-state map (file-static, session-scoped) ──────────────────────
+// ─── Collapse-state map ─────────────────────────────────────────────────────
 // Keys are stable internal identifiers (per A6); display strings live next to the section
 // calls. An ABSENT entry means "use the section's default collapsed state" — explicit
-// writes only happen when the user toggles.
-//
-// Session-scoped: not persisted to settings.json this slice (F15 follow-up). Storage shape
-// (string → bool) chosen so future serialization is trivial.
+// writes only happen when the user toggles. A toggle is kept between sessions
+// (settings.json, editor "cards_open": key -> open), read back on first use.
 static std::unordered_map<std::wstring, bool> s_collapseState;
+static constexpr const wchar_t* kInspectorSourceKey = L"source";
+extern UserSettings g_settings;
+extern std::wstring g_settingsPath;
 
 static bool InspectorIsCollapsed(const wchar_t* key, bool defaultCollapsed)
 {
+    static bool s_seeded = false;
+    if (!s_seeded) {
+        s_seeded = true;
+        for (const auto& kv : g_settings.editor.cardsOpen) s_collapseState[kv.first] = !kv.second;
+    }
     auto it = s_collapseState.find(key);
     return (it != s_collapseState.end()) ? it->second : defaultCollapsed;
 }
@@ -510,6 +625,28 @@ static void InspectorToggleCollapsed(const wchar_t* key, bool defaultCollapsed)
 {
     const bool cur = InspectorIsCollapsed(key, defaultCollapsed);
     s_collapseState[key] = !cur;
+    g_settings.editor.cardsOpen[key] = cur;   // was collapsed -> now open
+    SaveUserSettings(g_settingsPath.c_str(), g_settings);
+}
+
+// Reveal (the canvas quick bar): open a card and scroll the inspector to it on the next
+// frame. The card's header records its top when it draws; the frame's end scrolls to it.
+static std::wstring s_revealKey;
+static bool         s_revealFound = false;
+static float        s_revealTop   = 0.0f;   // card top, in content space (scroll backed out)
+static float        s_revealBottom = 0.0f;
+
+void Editor_Inspector_RevealSection(const wchar_t* key)
+{
+    if (!key || !*key) return;
+    s_collapseState[key] = false;
+    s_revealKey   = key;
+    s_revealFound = false;
+    if (Editor_InspectorTraceEnabled()) {
+        wchar_t tb[128];
+        swprintf_s(tb, L"[inspector] reveal key=%ls\n", key);
+        Editor_InspectorTrace(tb);
+    }
 }
 
 // ─── Section-header hit rects (published per frame, consumed at click) ─────
@@ -538,6 +675,8 @@ enum class InspectorFieldId : int {
     PositionY,
     SizeW,
     SizeH,
+    WidthKind,             // Segment; Fill / Fixed (2c step 5), on the layout entry
+    HeightKind,            // Segment; Fill / Fixed for the height
     // ── 5b Identity (Text) ──
     RoleId,
     ZoneId,
@@ -559,7 +698,7 @@ enum class InspectorFieldId : int {
     // Font — per-zone content font. Picker over the machine-installed font list, with an
     // "(inherit)" reset at the top.
     FontFamily,
-    // per-zone weight + italic dropdowns. Dropdowns (drawEditableDropdown vocabulary)
+    // per-zone weight + italic dropdowns. Dropdowns (drawMenuAt vocabulary)
     // backed by Editor_ShowPopup with fixed preset lists:
     // (inherit)/Light/Regular/Medium/Bold/Black for weight, (inherit)/Regular/Italic for
     // italic.
@@ -574,6 +713,11 @@ enum class InspectorFieldId : int {
     BackgroundEnabled,  // EffectsEnabledToggle; RegionBackground.enabled
     OverlayEnabled,     // EffectsEnabledToggle; RegionOverlay.enabled
     ShadowEnabled,      // EffectsEnabledToggle; RegionShadow.enabled
+    // ── Fade card (zones, brand, clock) ── effects.regions.<key>.fade. FadeWidth above is
+    // the EDGES card's Taper width (render.fade_width), hence FadeCardWidth here.
+    FadeEnabled,        // EffectsEnabledToggle; RegionFade.enabled
+    FadeSide,           // Segment (zones only; cmd 1 = left, 2 = right, 3 = both); RegionFade.side
+    FadeCardWidth,      // Number; RegionFade.width
     // ── — grid container params (4 pills) ── Container-bound (not zone-bound); commit
     // targets the selected grid container's ProfileLayout. Rows/Cols >= 1; Gaps >= 0;
     // shrink that would orphan placed children refuses with flash.
@@ -602,6 +746,42 @@ enum class InspectorFieldId : int {
     GradStopPos,        // stop position %  (0..100 → position 0..1)
     GradStopOpacity,    // stop opacity %   (0..100 → color.a 0..1)
     GradAngle,          // gradient angle in degrees (normalized [0,360))
+    // ── Brand and clock (phase 2b) ── Shown when the brand or clock is selected instead
+    // of a zone. The edit's zoneId holds kChromeKeyBrand / kChromeKeyClock.
+    ChromeWidth,        // Number; the brand / clock strip item's width
+    LogoReplace,        // ChromeButton; pick a new logo file
+    LogoRemove,         // ChromeButton; clear brand_chrome.image.path
+    BrandText,          // FocusableText; brand_chrome.text (empty = kDefaultBrandText)
+    BrandTextColor,     // ChromeButton; brand.color (this layout; colors.json's when unset)
+    SourceCopy,         // ChromeButton; source card Copy (layout JSON to the clipboard)
+    // ── Brand and clock: place, format and text ── zoneId kChromeKeyBrand / kChromeKeyClock.
+    WidgetSide,         // Segment; brand_chrome.side / clock_chrome.side (1 = left, 2 = right)
+    WidgetGap,          // Number; brand.margin_right / clock.margin_left
+    ClockHours,         // Segment; clock_chrome.hours (cmd 12 or 24)
+    ClockSeconds,       // switch (a Segment hit: cmd 1 = off, 2 = on); clock_chrome.seconds
+    ClockTextSize,      // Number; typography.roles.clock.size (this layout)
+    ClockTextWeight,    // Dropdown; typography.roles.clock.weight (this layout)
+    ClockTextColor,     // ChromeButton; clock.color (this layout; colors.json's when unset)
+    BrandApplyAll,      // ChromeButton; this layout's brand text color into every other layout
+    ClockApplyAll,      // ChromeButton; the same for the clock
+    // ── Containers and the strip: the ARRANGE card, Clear strip (format 2 step 4) ──
+    // zoneId empty; the selected rect (g_editorSelectIdx) is the container.
+    ContainerDirection, // Segment; ProfileLayout.type (cmd 1 = Across / Row, 2 = Stacked / Column)
+    ContainerGap,       // Number; the gap between items (rowGap and columnGap together)
+    ContainerGapQuick,  // Segment; a quick gap value (cmd = the pixels)
+    ContainerPadding,   // Number; padding, all four sides
+    ContainerPadQuick,  // Segment; a quick padding value (cmd = the pixels)
+    ClearStrip,         // ChromeButton; Editor_ClearStrip
+    // ── The SIZE card (format 2 step 5) ── on every item. WidthKind / HeightKind, SizeW /
+    // SizeH (zones, containers, the strip) and ChromeWidth (the brand / clock) above.
+    ChromeHeight,       // Number; the brand / clock item's Fixed height
+    FillWeight,         // Number; a Fill item's share along its container ({"fill": n})
+    MakeLastFill,       // ChromeButton; Editor_Size_MakeLastFill on the selected container
+    ClearMargin,        // ChromeButton; Editor_ClearMargin, every side, on the selected item
+    // ── The brand's / clock's Background card: Edge fade (step 7) ── zoneId "brand" / "clock".
+    BgFadeEdge,         // Segment; background.fade.edge (cmd: kBgFadeCmd*)
+    BgFadeWidth,        // Number; background.fade.width
+    BgFadeWidthQuick,   // Segment; a quick fade width (cmd = the pixels)
 };
 
 // Stable wide-string name for each InspectorFieldId. Used exclusively by
@@ -614,6 +794,8 @@ static const wchar_t* InspectorFieldName(InspectorFieldId f) {
         case InspectorFieldId::PositionY:          return L"PositionY";
         case InspectorFieldId::SizeW:              return L"SizeW";
         case InspectorFieldId::SizeH:              return L"SizeH";
+        case InspectorFieldId::WidthKind:          return L"WidthKind";
+        case InspectorFieldId::HeightKind:         return L"HeightKind";
         case InspectorFieldId::RoleId:             return L"RoleId";
         case InspectorFieldId::ZoneId:             return L"ZoneId";
         case InspectorFieldId::AlignmentDropdown:  return L"AlignmentDropdown";
@@ -638,7 +820,10 @@ static const wchar_t* InspectorFieldName(InspectorFieldId f) {
         case InspectorFieldId::BackgroundEnabled:  return L"BackgroundEnabled";
         case InspectorFieldId::OverlayEnabled:     return L"OverlayEnabled";
         case InspectorFieldId::ShadowEnabled:      return L"ShadowEnabled";
-        case InspectorFieldId::GridRows:           return L"GridRows";
+        case InspectorFieldId::FadeEnabled:        return L"FadeEnabled";
+        case InspectorFieldId::FadeSide:           return L"FadeSide";
+        case InspectorFieldId::FadeCardWidth:      return L"FadeCardWidth";
+        case InspectorFieldId::GridRows:          return L"GridRows";
         case InspectorFieldId::GridCols:           return L"GridCols";
         case InspectorFieldId::GridRowGap:         return L"GridRowGap";
         case InspectorFieldId::GridColGap:         return L"GridColGap";
@@ -651,32 +836,90 @@ static const wchar_t* InspectorFieldName(InspectorFieldId f) {
         case InspectorFieldId::GradStopPos:        return L"GradStopPos";
         case InspectorFieldId::GradStopOpacity:    return L"GradStopOpacity";
         case InspectorFieldId::GradAngle:          return L"GradAngle";
+        case InspectorFieldId::ChromeWidth:        return L"ChromeWidth";
+        case InspectorFieldId::LogoReplace:        return L"LogoReplace";
+        case InspectorFieldId::SourceCopy:         return L"SourceCopy";
+        case InspectorFieldId::LogoRemove:         return L"LogoRemove";
+        case InspectorFieldId::BrandText:          return L"BrandText";
+        case InspectorFieldId::BrandTextColor:     return L"BrandTextColor";
+        case InspectorFieldId::WidgetSide:         return L"WidgetSide";
+        case InspectorFieldId::WidgetGap:          return L"WidgetGap";
+        case InspectorFieldId::ClockHours:         return L"ClockHours";
+        case InspectorFieldId::ClockSeconds:       return L"ClockSeconds";
+        case InspectorFieldId::ClockTextSize:      return L"ClockTextSize";
+        case InspectorFieldId::ClockTextWeight:    return L"ClockTextWeight";
+        case InspectorFieldId::ClockTextColor:     return L"ClockTextColor";
+        case InspectorFieldId::BrandApplyAll:      return L"BrandApplyAll";
+        case InspectorFieldId::ClockApplyAll:      return L"ClockApplyAll";
+        case InspectorFieldId::ContainerDirection: return L"ContainerDirection";
+        case InspectorFieldId::ContainerGap:       return L"ContainerGap";
+        case InspectorFieldId::ContainerGapQuick:  return L"ContainerGapQuick";
+        case InspectorFieldId::ContainerPadding:   return L"ContainerPadding";
+        case InspectorFieldId::ContainerPadQuick:  return L"ContainerPadQuick";
+        case InspectorFieldId::ClearStrip:         return L"ClearStrip";
+        case InspectorFieldId::ChromeHeight:       return L"ChromeHeight";
+        case InspectorFieldId::FillWeight:         return L"FillWeight";
+        case InspectorFieldId::MakeLastFill:       return L"MakeLastFill";
+        case InspectorFieldId::ClearMargin:        return L"ClearMargin";
+        case InspectorFieldId::BgFadeEdge:         return L"BgFadeEdge";
+        case InspectorFieldId::BgFadeWidth:        return L"BgFadeWidth";
+        case InspectorFieldId::BgFadeWidthQuick:   return L"BgFadeWidthQuick";
     }
     return L"?";
 }
 
+// The Edge fade choices' cmd numbers (InspectorFieldId::BgFadeEdge) and the quick widths
+// under its Width field (px), as the ARRANGE card's quick values.
+static constexpr int kBgFadeCmdOff   = 1;
+static constexpr int kBgFadeCmdLeft  = 2;
+static constexpr int kBgFadeCmdRight = 3;
+static constexpr int kBgFadeCmdBoth  = 4;
+static constexpr int kBgFadeQuickPx[] = {0, 4, 8, 12, 16, 24};
+static constexpr const wchar_t* kBgFadeQuickLabel[] = {L"0", L"4", L"8", L"12", L"16", L"24"};
+static constexpr int kBgFadeQuickCount = (int)(sizeof(kBgFadeQuickPx) / sizeof(kBgFadeQuickPx[0]));
+
 // human-readable labels for the weight + italic dropdowns. Separate from FontWeightStr
 // (config_parse.cpp) which emits lowercase JSON tokens ("light", "bold") — the inspector
-// wants capitalized presentation ("Light", "Bold"). The 0-sentinel (inherit) gets the
-// standard "(inherit)" label the rest of the inspector uses for unset-overrides.
+// wants plain words ("Light", "Semibold", "Extra bold"). The 0-sentinel (no value of the
+// zone's own) shows "Default".
 //
 // Six-item preset for weight: Light/Regular/Medium/Bold/Black skips Thin/SemiBold/ExtraBold
 // from the picker (less common in signage), though ParseFontWeight still understands those
 // tokens for hand-authored JSON edge cases.
 static const wchar_t* FontWeightDisplay(DWRITE_FONT_WEIGHT w) {
-    if ((int)w == 0) return L"(inherit)";
+    if ((int)w == 0) return L"Default";
     switch (w) {
         case DWRITE_FONT_WEIGHT_THIN:       return L"Thin";
         case DWRITE_FONT_WEIGHT_LIGHT:      return L"Light";
         case DWRITE_FONT_WEIGHT_REGULAR:    return L"Regular";
         case DWRITE_FONT_WEIGHT_MEDIUM:     return L"Medium";
-        case DWRITE_FONT_WEIGHT_SEMI_BOLD:  return L"SemiBold";
+        case DWRITE_FONT_WEIGHT_SEMI_BOLD:  return L"Semibold";
         case DWRITE_FONT_WEIGHT_BOLD:       return L"Bold";
-        case DWRITE_FONT_WEIGHT_EXTRA_BOLD: return L"ExtraBold";
+        case DWRITE_FONT_WEIGHT_EXTRA_BOLD: return L"Extra bold";
         case DWRITE_FONT_WEIGHT_BLACK:      return L"Black";
         default:                            return L"Regular";
     }
 }
+
+// The clock's weights in the Weight menu: the Geist cuts the strip's font collection holds.
+struct ClockWeightChoice { const wchar_t* label; DWRITE_FONT_WEIGHT weight; };
+static constexpr ClockWeightChoice kClockWeights[] = {
+    { L"Regular",    DWRITE_FONT_WEIGHT_REGULAR    },
+    { L"Medium",     DWRITE_FONT_WEIGHT_MEDIUM     },
+    { L"Semibold",   DWRITE_FONT_WEIGHT_SEMI_BOLD  },
+    { L"Bold",       DWRITE_FONT_WEIGHT_BOLD       },
+    { L"Extra bold", DWRITE_FONT_WEIGHT_EXTRA_BOLD },
+    { L"Black",      DWRITE_FONT_WEIGHT_BLACK      },
+};
+static constexpr int kClockWeightCount = (int)(sizeof(kClockWeights) / sizeof(kClockWeights[0]));
+
+static const wchar_t* ClockWeightLabel(DWRITE_FONT_WEIGHT w)
+{
+    for (const ClockWeightChoice& c : kClockWeights)
+        if (c.weight == w) return c.label;
+    return FontWeightDisplay(w);
+}
+
 
 // Tri-state italic label. 0 = inherit / 1 = explicitly Regular / 2 =
 // Italic. Lined up with ZoneConfig::fontItalic's documented sentinels.
@@ -684,30 +927,29 @@ static const wchar_t* FontItalicDisplay(int tri) {
     switch (tri) {
         case 1:  return L"Regular";
         case 2:  return L"Italic";
-        case 0:  default: return L"(inherit)";
+        case 0:  default: return L"Default";
     }
 }
 
 // Prefix-mode predicate. Fields whose label renders INSIDE the lozenge as a fixed-width
 // prefix instead of in the separate label column. Every text-position path that hits one of
-// these fields must use the prefix variant: drawEditableNumFieldPrefix /
-// drawEditableTextFieldPrefix at draw time, drawFocusedFieldBox(prefixInsetL=...) when
+// these fields must use the prefix variant: drawEditableNumFieldPrefix at draw time, drawFocusedFieldBox(prefixInsetL=...) when
 // focused, InspectorHitTestClickToCaretPrefix(..., slotW) when click-routing or
 // drag-selecting. The field id IS the source of truth for mode — no per-hit flag needed.
 //
-// Numeric prefix family: X/Y/W/H (one glyph, 20 px slot). Text prefix family:    ROLE/ID
+// Numeric prefix family: X/Y (one glyph, 20 px slot). Text prefix family:    ROLE/ID
 // (label caps, 36 px shared slot). RoleId/ZoneId removed. The visual revert flipped the
-// live render dispatch for RoleId/ZoneId to drawEditableTextField (the non-prefix lambda,
+// live render dispatch for RoleId/ZoneId to drawEditableTextFieldAt (the non-prefix lambda,
 // separate label column + full-lozenge value at +4 from rect.left) but this predicate was
 // left claiming they were prefix-mode (+52 from rect.left). That's the 48 px hit-test bias
 // the user reported as "click on last char doesn't land at end" — render drew the value
 // text at +4 while the hit-test interpreted clicks against a +52 layout origin. Aligning
 // the predicate with the actual render dispatch dissolves the bias.
+// SizeW / SizeH left the family when the SIZE rows got their own Width / Height labels:
+// they draw through the same widget with no slot (InspectorPrefixSlotW returns 0).
 static bool InspectorFieldIsPrefix(InspectorFieldId f) {
     return f == InspectorFieldId::PositionX ||
-           f == InspectorFieldId::PositionY ||
-           f == InspectorFieldId::SizeW     ||
-           f == InspectorFieldId::SizeH;
+           f == InspectorFieldId::PositionY;
 }
 
 // Prefix glyph for prefix-mode field IDs. Numeric prefixes are one
@@ -726,8 +968,6 @@ static const wchar_t* InspectorPrefixGlyph(InspectorFieldId f) {
     switch (f) {
         case InspectorFieldId::PositionX: return L"X";
         case InspectorFieldId::PositionY: return L"Y";
-        case InspectorFieldId::SizeW:     return L"W";
-        case InspectorFieldId::SizeH:     return L"H";
         case InspectorFieldId::RoleId:    return L"Role";
         case InspectorFieldId::ZoneId:    return L"ID";
         default:                          return L"";
@@ -741,8 +981,7 @@ static const wchar_t* InspectorPrefixGlyph(InspectorFieldId f) {
 // the SAME value but at compile time for slot-rect geometry).
 //
 // LOAD-BEARING: must agree with the constant passed at the draw sites
-// — drawEditableNumFieldPrefix uses kFieldPrefixSlotW (20),
-// drawEditableTextFieldPrefix uses kFieldPrefixSlotTextW (36). If
+// — drawEditableNumFieldPrefix uses kFieldPrefixSlotW (20). If
 // this lookup returns a different value than the draw-time slot, the
 // hit-test interiorL diverges from where the value text was actually
 // drawn and click-to-caret lands offset.
@@ -751,8 +990,6 @@ static float InspectorPrefixSlotW(InspectorFieldId f) {
     switch (f) {
         case InspectorFieldId::PositionX:
         case InspectorFieldId::PositionY:
-        case InspectorFieldId::SizeW:
-        case InspectorFieldId::SizeH:
         case InspectorFieldId::GridRows:
         case InspectorFieldId::GridCols:
         case InspectorFieldId::GridRowGap:
@@ -771,8 +1008,6 @@ static float InspectorPrefixGap(InspectorFieldId f) {
     switch (f) {
         case InspectorFieldId::PositionX:
         case InspectorFieldId::PositionY:
-        case InspectorFieldId::SizeW:
-        case InspectorFieldId::SizeH:
         case InspectorFieldId::GridRows:
         case InspectorFieldId::GridCols:
         case InspectorFieldId::GridRowGap:
@@ -820,7 +1055,19 @@ enum class InspectorWidgetKind : int {
     GradientStopDrag,       // stop handle: LBDOWN arms a drag
                             // candidate (click→select, drag→reposition).
     GradientAngleDrag,      // angle disc: LBDOWN arms rotary drag.
+    ChromeButton,           // brand / clock panel pill button (Replace..., Remove);
+                            // dispatched by field id.
+    Segment,                // one choice of a segmented control: a click commits the
+                            // choice gradAux through the dropdown commit (same cmd numbers
+                            // the field's menu used).
+    Slider,                 // slider track: LBDOWN sets the value at the pointer and starts
+                            // a drag; one undo step per drag.
 };
+
+// Edit identity for the brand / clock width field (InspectorEditState::zoneId). Zone ids
+// never reach this field, so these can't be mistaken for a zone.
+static constexpr const wchar_t* kChromeKeyBrand = L"brand";
+static constexpr const wchar_t* kChromeKeyClock = L"clock";
 
 // Gradient editor (Part 1) — which Effects region a gradient hit targets.
 // Carried on InspectorFieldHit so the flat s_fieldHits dispatch loop can
@@ -1027,6 +1274,23 @@ static bool InspectorGradientDragMove(HWND hwnd, float px, float py);
 static bool InspectorGradientDragUp(HWND hwnd);
 static void InspectorGradientDragCaptureLost();
 
+// Slider drag (Shadow Width / Strength). LBDOWN on the track sets the value at the pointer
+// and captures; moves follow the pointer; LBUP ends it. One undo step per drag: the undo
+// memento opens at LBDOWN and is committed at LBUP (it discards itself if nothing changed).
+struct InspectorSliderDrag {
+    bool             active     = false;
+    InspectorFieldId field      = InspectorFieldId::None;
+    int              profileIdx = -1;
+    std::wstring     zoneId;
+    D2D1_RECT_F      track{};
+    bool             changed    = false;
+};
+static InspectorSliderDrag s_sliderDrag;
+static void InspectorSliderArm(HWND hwnd, const InspectorFieldHit& fh, float px);
+static bool InspectorSliderMove(HWND hwnd, float px);
+static bool InspectorSliderUp(HWND hwnd);
+static void InspectorSliderCaptureLost();
+
 // Forward decl for the helper that HandleClick (defined ABOVE the scrub
 // helpers block) uses to gate scrub-arm vs focus-on-click. Definition
 // sits with the other scrub helpers immediately before
@@ -1151,6 +1415,33 @@ static InspectorFontTooltipState s_fontTip;
 // any caller-side CancelEdit so s_edit.buffer / s_edit.profileIdx are
 // still populated. The trace is suppressed entirely when the channel is
 // off (single cached-bool branch).
+// The panel title (the selection's name, 2c step 7): Geist SemiBold 16, as the mockups'
+// panel heading. Made on first use, released by Editor_Inspector_ReleaseFormats.
+static constexpr float kInspectorTitleFontSize = 16.0f;
+static IDWriteTextFormat* s_fmtInspectorTitle = nullptr;
+static IDWriteTextFormat* InspectorTitleFormat() {
+    if (!s_fmtInspectorTitle && g_fontCollEditor) {
+        s_fmtInspectorTitle = MakeFmt(L"Geist", g_fontCollEditor, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                      DWRITE_FONT_STYLE_NORMAL, kInspectorTitleFontSize,
+                                      DWRITE_TEXT_ALIGNMENT_LEADING,
+                                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    return s_fmtInspectorTitle ? s_fmtInspectorTitle : g_fmtInspectorValue;
+}
+void Editor_Inspector_ReleaseFormats() {
+    if (s_fmtInspectorTitle) { s_fmtInspectorTitle->Release(); s_fmtInspectorTitle = nullptr; }
+}
+
+// Test trace: the panel title, whenever it changes.
+static void InspectorTraceTitle(const std::wstring& name, const wchar_t* kind) {
+    if (!Editor_InspectorTraceEnabled()) return;
+    static std::wstring s_last;
+    std::wstring line = L"[inspector] title name=\"" + name + L"\" kind=\"" + kind + L"\"\n";
+    if (line == s_last) return;
+    s_last = line;
+    Editor_InspectorTrace(line.c_str());
+}
+
 static void InspectorTraceCommit(InspectorFieldId field,
                                   const wchar_t* branch,
                                   bool committed,
@@ -1194,7 +1485,7 @@ static void InspectorTraceCommitExplicit(InspectorFieldId field,
 }
 
 // GLAZELINE_INSPECTOR_TRACE — per-frame per-field-rect emit. Called from
-// the drawEditable*Field / drawEditableDropdown / drawEditableMultiSelect /
+// the drawEditable*FieldAt / drawMenuAt / segment / slider /
 // sync-group-picker render sites after each s_fieldHits.push_back, so
 // scenario scripts can locate fields by ID at runtime (eliminates
 // brittle hardcoded click coords). Coords integer-truncated — scripts
@@ -1217,6 +1508,77 @@ static void InspectorTraceFieldRect(InspectorFieldId field,
         profileIdx, zoneId.c_str(),
         (int)r.left, (int)r.top,
         (int)(r.right - r.left), (int)(r.bottom - r.top));
+    Editor_InspectorTraceFrameLine(tb);
+}
+
+// A slider's typed value (the number on the line above it), so a test can click it.
+static void InspectorTraceSliderValueRect(InspectorFieldId field, const D2D1_RECT_F& r,
+                                          const std::wstring& zoneId)
+{
+    if (!Editor_InspectorTraceEnabled()) return;
+    wchar_t tb[256];
+    _snwprintf_s(tb, _TRUNCATE,
+        L"[inspector] slider-value-rect field=%ls zone=\"%ls\" x=%d y=%d w=%d h=%d\n",
+        InspectorFieldName(field), zoneId.c_str(),
+        (int)r.left, (int)r.top, (int)(r.right - r.left), (int)(r.bottom - r.top));
+    Editor_InspectorTraceFrameLine(tb);
+}
+
+// One choice of a segmented control, so a test can click a choice by its label.
+static void InspectorTraceSegmentRect(InspectorFieldId field, const wchar_t* choice,
+                                      bool chosen, const D2D1_RECT_F& r,
+                                      const std::wstring& zoneId, bool disabled = false)
+{
+    if (!Editor_InspectorTraceEnabled()) return;
+    wchar_t tb[256];
+    _snwprintf_s(tb, _TRUNCATE,
+        L"[inspector] segment-rect field=%ls choice=\"%ls\" chosen=%d zone=\"%ls\" "
+        L"x=%d y=%d w=%d h=%d%ls\n",
+        InspectorFieldName(field), choice, (int)chosen, zoneId.c_str(),
+        (int)r.left, (int)r.top, (int)(r.right - r.left), (int)(r.bottom - r.top),
+        disabled ? L" disabled=1" : L"");
+    Editor_InspectorTraceFrameLine(tb);
+}
+
+// A SIZE card caption row, so a test can read the card's order: which row it is (fixed:
+// "Width stays Fixed for now."; note: a typed value not kept; help: what Fill means and the
+// minimum; free: "N px free"), and where.
+static void InspectorTraceSizeCaption(const wchar_t* which, const wchar_t* row,
+                                      const D2D1_RECT_F& r, const wchar_t* text)
+{
+    if (!Editor_InspectorTraceEnabled()) return;
+    wchar_t tb[384];
+    _snwprintf_s(tb, _TRUNCATE,
+        L"[inspector] size-caption which=%ls row=%ls x=%d y=%d w=%d h=%d text=\"%ls\"\n",
+        which, row, (int)r.left, (int)r.top, (int)(r.right - r.left), (int)(r.bottom - r.top),
+        text);
+    Editor_InspectorTraceFrameLine(tb);
+}
+
+// A card's words, so a test can read them: its collapsed summary and its caption.
+static void InspectorTraceCardText(const wchar_t* key, const wchar_t* summary,
+                                   const wchar_t* caption)
+{
+    if (!Editor_InspectorTraceEnabled()) return;
+    wchar_t tb[512];
+    _snwprintf_s(tb, _TRUNCATE, L"[inspector] card-text key=%ls summary=\"%ls\" caption=\"%ls\"\n",
+                 key, summary ? summary : L"", caption ? caption : L"");
+    Editor_InspectorTraceFrameLine(tb);
+}
+
+// Test trace: a panel button's client rect, keyed by its label, written when it changes.
+static void InspectorTraceButton(const wchar_t* label, const D2D1_RECT_F& r)
+{
+    if (!Editor_InspectorTraceEnabled()) return;
+    wchar_t tb[192];
+    _snwprintf_s(tb, _TRUNCATE,
+        L"[glazeline] inspector-button label=\"%ls\" x=%d y=%d w=%d h=%d\n",
+        label, (int)r.left, (int)r.top,
+        (int)(r.right - r.left), (int)(r.bottom - r.top));
+    static std::unordered_map<std::wstring, std::wstring> s_last;
+    std::wstring& last = s_last[label];
+    if (last == tb) return;
+    last = tb;
     Editor_InspectorTrace(tb);
 }
 
@@ -1240,16 +1602,8 @@ static D2D1_RECT_F s_focusedFieldRect = {};
 
 // ─── F34a inspector content scroll ─────────────────────────────────────────
 // Preserve-across-selections (Q5 option A): scrollY persists when the active selection
-// changes. Per-frame clamp at BOTH start-of-frame (before the render reads scrollY for the
-// cursor offset, so the scrollbar sizes against the actual viewable range) AND end-of-frame
-// (after s_inspectorContentBottom updates from this frame's content, so the next frame's
-// clamp uses fresh data). The clamp self-heals when content height shrinks — no explicit
-// lifecycle hook needed.
-//
-// contentBottom = (final cy at end of render) + scrollY — i.e., the total content height in
-// inner-content-space, captured at the bottom of every frame. First frame after
-// editor-mode-on, contentBottom is 0; the first frame's scrollbar is hidden, the second
-// frame onward has accurate data. Acceptable one-frame lag.
+// changes. The panel's Clay pass gives the content height before anything paints, and the
+// offset clamps against it in the same frame (RenderInspectorPanel).
 static float s_inspectorScrollY      = 0.0f;
 static float s_inspectorContentH     = 0.0f;
 
@@ -1330,6 +1684,103 @@ struct InspectorRefuseHint {
 static InspectorRefuseHint s_refuseHint;
 
 static constexpr double kInspectorRefuseHintDurationSec = 2.5;
+
+// ─── The SIZE card's note (format 2 step 5) ────────────────────────────────────────────
+// When a typed size is not kept as typed (under the 24 px minimum, or more than the room
+// there is), the card says what it did, in one plain line under the rows: "Set to 24 px:
+// nothing can be smaller than 24 px." It stays while the same item is selected and its size
+// on that axis is still the value the note names; any other selection, an Undo or a new
+// size hides it. A refused change (the kept value is the one already there) changes nothing
+// in the file and still says why.
+struct InspectorSizeNote {
+    int             profileIdx = -1;
+    int             selectIdx  = -1;
+    EditorChromeSel chrome     = EditorChromeSel::None;
+    bool            axisW      = true;
+    float           value      = 0.0f;   // the size the note names, on axisW
+    std::wstring    text;
+};
+static InspectorSizeNote s_sizeNote;
+static constexpr float kSizeNoteSamePx = 0.5f;   // the item still has the size the note names
+
+static void InspectorSetSizeNote(bool axisW, float value, const std::wstring& text)
+{
+    s_sizeNote.profileIdx = g_activeProfileIdx;
+    s_sizeNote.selectIdx  = g_editorSelectIdx;
+    s_sizeNote.chrome     = g_editorChromeSel;
+    s_sizeNote.axisW      = axisW;
+    s_sizeNote.value      = value;
+    s_sizeNote.text       = text;
+    if (Editor_InspectorTraceEnabled()) {
+        wchar_t tb[320];
+        _snwprintf_s(tb, _TRUNCATE, L"[inspector] size-note axis=%ls value=%d text=\"%ls\"\n",
+                     axisW ? L"width" : L"height", (int)std::lround(value), text.c_str());
+        Editor_InspectorTrace(tb);
+    }
+}
+static void InspectorClearSizeNote() { s_sizeNote.text.clear(); }
+
+// The note for the current selection, given its sizes now ("" when none applies).
+static std::wstring InspectorSizeNoteFor(float nowW, float nowH, bool fillW, bool fillH)
+{
+    const InspectorSizeNote& n = s_sizeNote;
+    if (n.text.empty() || n.profileIdx != g_activeProfileIdx || n.selectIdx != g_editorSelectIdx ||
+        n.chrome != g_editorChromeSel)
+        return std::wstring();
+    if (n.axisW ? fillW : fillH) return std::wstring();
+    if (std::fabs((n.axisW ? nowW : nowH) - n.value) > kSizeNoteSamePx) return std::wstring();
+    return n.text;
+}
+
+// Why a typed size was not kept as typed. Min: under the minimum. Inside: less than what the
+// items inside need. Rest: more than the room the other items leave. Across: more than the
+// container is wide or tall. Largest: past the largest strip.
+enum class SizeClampWhy { None, Min, Inside, Rest, Across, Largest };
+
+// Rounds a typed size to whole pixels and keeps it within [lo, hi] (hi wins when lo > hi).
+static float InspectorClampTypedSize(float typed, float lo, float hi, SizeClampWhy loWhy,
+                                     SizeClampWhy hiWhy, SizeClampWhy& why)
+{
+    float v = std::round(typed);
+    why = SizeClampWhy::None;
+    if (v < lo) {
+        v = std::round(lo);
+        why = (lo <= LayoutCompile::kMinItemPx) ? SizeClampWhy::Min : loWhy;
+    }
+    if (hi > 0.0f && v > std::floor(hi)) { v = std::floor(hi); why = hiWhy; }
+    return v;
+}
+
+// The note's text. `where`: "strip" or "container" (Across only); `inside`: whose items
+// (Inside only): "on the strip" or "inside".
+static std::wstring InspectorSizeNoteText(SizeClampWhy why, float v, bool axisW,
+                                          const wchar_t* where, const wchar_t* inside)
+{
+    wchar_t b[192];
+    const int px = (int)std::lround(v);
+    switch (why) {
+        case SizeClampWhy::Min:
+            _snwprintf_s(b, _TRUNCATE, L"Set to %d px: nothing can be smaller than %d px.", px,
+                         (int)LayoutCompile::kMinItemPx);
+            break;
+        case SizeClampWhy::Inside:
+            _snwprintf_s(b, _TRUNCATE, L"Set to %d px: the items %ls need that much.", px, inside);
+            break;
+        case SizeClampWhy::Rest:
+            _snwprintf_s(b, _TRUNCATE, L"Stopped at %d px: the other items need the rest.", px);
+            break;
+        case SizeClampWhy::Across:
+            _snwprintf_s(b, _TRUNCATE, L"Stopped at %d px: the %ls is only that %ls.", px, where,
+                         axisW ? L"wide" : L"tall");
+            break;
+        case SizeClampWhy::Largest:
+            _snwprintf_s(b, _TRUNCATE, L"Stopped at %d px, the largest a strip can be.", px);
+            break;
+        default:
+            return std::wstring();
+    }
+    return b;
+}
 
 // True iff a field is currently focused. Editor input routes WM_CHAR /
 // WM_KEYDOWN here when this returns true.
@@ -1589,35 +2040,75 @@ static const ZoneConfig* InspectorFindSyncLeader(const DisplayProfile& p,
     return count >= 2 ? leader : nullptr;
 }
 
-// Effects-section enabled lookup. id is the user-authoring identity key in the effects map
-// (per the docs at app_config.h). We probe id first when set (instance-level override),
-// then fall back to role (semantic key). Returns the (explicitConfig, enabled) pair so the
-// indicator can distinguish "configured + on" from "not configured."
-struct InspectorEffectFlag {
-    bool configured = false;
-    bool enabled    = false;
-};
-template <typename TMap>
-static InspectorEffectFlag InspectorEffectFlagLookup(const TMap& m,
-                                                      const ZoneConfig& z)
+// The speed a zone actually scrolls at, in the renderer's order (ResolveZoneAnimation): a
+// per-role animation override, then the zone's own scroll_speed, then the global default.
+static float InspectorEffectiveScrollSpeed(const ZoneConfig& z)
 {
-    auto probe = [&](const std::wstring& k) -> const auto* {
-        if (k.empty()) return decltype(&m.begin()->second)(nullptr);
-        auto it = m.find(k);
-        return it != m.end() ? &it->second : decltype(&m.begin()->second)(nullptr);
-    };
-    if (const auto* hit = probe(z.id))   return {true, hit->enabled};
-    if (const auto* hit = probe(z.role)) return {true, hit->enabled};
-    return {};
+    float speed = z.scrollSpeed > 0.0f ? z.scrollSpeed : g_cfg.animation.scroll.speed;
+    const auto& overrides = ActiveAnimationOverrides();
+    if (auto it = overrides.find(z.role); it != overrides.end() && it->second.scrollSpeed > 0.0f)
+        speed = it->second.scrollSpeed;
+    return speed;
 }
 
 // F33-3/4: resolve the effects-map lookup key for a zone (id preferred,
 // role fallback). Returns the first non-empty of (id, role); empty wstring
 // means "no usable key" (defensive — shouldn't happen post-validation).
-static std::wstring InspectorEffectKeyFor(const ZoneConfig& z) {
+//
+// The renderer resolves each effect by role first, then id (ResolveZoneEffect), per map, so
+// an existing entry is edited where the renderer reads it: with `map` given, that map's
+// entry under the role, else under the id (the cards look entries up the same way). With
+// no entry there: under the role if any region has one there, else under the id if one
+// exists there; a zone with no entry at all gets a new one under its id (else role).
+enum class InspectorEffectMap : uint8_t { Any, Background, Overlay, Shadow, Fade };
+static std::wstring InspectorEffectKeyFor(const DisplayProfile& pp, const ZoneConfig& z,
+                                          InspectorEffectMap map = InspectorEffectMap::Any) {
+    if (pp.effects) {
+        const EffectsConfig& e = *pp.effects;
+        auto inMap = [&](const std::wstring& k) -> bool {
+            if (k.empty()) return false;
+            switch (map) {
+                case InspectorEffectMap::Background: return e.regionBackgrounds.count(k) > 0;
+                case InspectorEffectMap::Overlay:    return e.regionOverlays.count(k) > 0;
+                case InspectorEffectMap::Shadow:     return e.regionShadows.count(k) > 0;
+                case InspectorEffectMap::Fade:       return e.regionFades.count(k) > 0;
+                default:                             return false;
+            }
+        };
+        if (inMap(z.role)) return z.role;
+        if (inMap(z.id))   return z.id;
+        auto has = [&](const std::wstring& k) {
+            return !k.empty() && (e.regionBackgrounds.count(k) || e.regionOverlays.count(k) ||
+                                  e.regionShadows.count(k) || e.regionFades.count(k));
+        };
+        if (has(z.role)) return z.role;
+        if (has(z.id))   return z.id;
+    }
     if (!z.id.empty())   return z.id;
     if (!z.role.empty()) return z.role;
     return {};
+}
+
+// The map an effects field or gradient region edits.
+static InspectorEffectMap InspectorEffectMapOf(InspectorFieldId f) {
+    switch (f) {
+        case InspectorFieldId::BackgroundEnabled: return InspectorEffectMap::Background;
+        case InspectorFieldId::OverlayEnabled:
+        case InspectorFieldId::OverlayOpacity:    return InspectorEffectMap::Overlay;
+        case InspectorFieldId::ShadowEnabled:
+        case InspectorFieldId::ShadowSide:
+        case InspectorFieldId::ShadowWidth:
+        case InspectorFieldId::ShadowAlpha:       return InspectorEffectMap::Shadow;
+        case InspectorFieldId::FadeEnabled:
+        case InspectorFieldId::FadeSide:
+        case InspectorFieldId::FadeCardWidth:     return InspectorEffectMap::Fade;
+        default:                                  return InspectorEffectMap::Any;
+    }
+}
+static InspectorEffectMap InspectorEffectMapOf(InspectorEffectsRegion r) {
+    return r == InspectorEffectsRegion::Background ? InspectorEffectMap::Background
+         : r == InspectorEffectsRegion::Overlay    ? InspectorEffectMap::Overlay
+                                                   : InspectorEffectMap::Any;
 }
 
 // F33-3/4: ensure p.effects allocated. Created lazily so profiles that
@@ -1658,6 +2149,17 @@ static void InspectorEnterFieldEdit(InspectorFieldId field,
                                     const wchar_t* initialValue,
                                     int profileIdx,
                                     const std::wstring& zoneId);
+static void InspectorOpenBrandTextColor(HWND hwnd, const D2D1_RECT_F& anchor);
+static void InspectorOpenClockTextColor(HWND hwnd, const D2D1_RECT_F& anchor);
+static void InspectorAskApplyToAll(HWND hwnd, bool brand);
+static void InspectorCommitWidgetChoice(HWND hwnd, InspectorFieldId field, int profileIdx,
+                                        const std::wstring& zoneId, int cmd);
+static void InspectorWidgetEditEnd(HWND hwnd, int profileIdx, const std::wstring& zoneId,
+                                   bool mutated, bool fonts);
+static void InspectorCommitFadeSide(HWND hwnd, int profileIdx, const std::wstring& zoneId,
+                                    int cmd);
+static void InspectorCommitBgFade(HWND hwnd, InspectorFieldId field, int profileIdx,
+                                  const std::wstring& zoneId, int cmd);
 struct InspectorFieldHit;
 static void InspectorOpenDropdownPopup(HWND hwnd,
                                        const InspectorFieldHit& fh);
@@ -1671,6 +2173,154 @@ static void InspectorOpenFontFamilyPicker(HWND hwnd,
                                           const InspectorFieldHit& fh);
 static void InspectorHandleGradientClick(HWND hwnd,
                                          const InspectorFieldHit& fh);
+// An item's size kind on one axis (2c steps 5 and 8; every item since format 2 step 5):
+// Fill takes the space the parent leaves it, Fixed keeps a number of pixels. These two
+// controls (Width, Height) are the only place a kind changes; canvas drags and typed numbers
+// never change it. In the file a Fixed size is a number, Fill is "fill" or { "fill": n }:
+//   along the container (a Row child's width, a Column child's height)
+//                 Fill shares the leftover by its share n.
+//   across it (a Row child's height, a Column child's width), or in a grid
+//                 Fill takes the whole extent (or its cells); Fixed is cut to it.
+// Switching keeps a zone or container where it is: Fixed freezes the size it has now; going
+// to Fill along the container gets the share that gives it that size (pixels per share from
+// a Fill sibling, as a drag does), or 1 when it is the only Fill item. The strip
+// (InspectorCommitStripKind) and the brand and clock (InspectorCommitWidgetKind) have their
+// own rules. cmd 1 = Fill, 2 = Fixed. The selection is the item shown in the inspector, so
+// the selected rect (or widget) is the target.
+static constexpr float kSizeKindFlexDecimals = 1000.0f;   // flex kept to 3 decimals
+static constexpr float kSizeKindMinFlex      = 0.001f;
+
+// Whether a child's size on one axis is Fill (see InspectorCommitSizeKind).
+static bool InspectorAxisIsFill(const LayoutChild& lc, LayoutType /*parentType*/, bool axisW) {
+    return (axisW ? lc.w : lc.h).IsFill();
+}
+
+// The strip's Width / Height kind: Fill is the window size (written "fill"; 0 in memory),
+// Fixed keeps the size it has now. The runtime window follows, as for a typed size.
+static void InspectorCommitStripKind(HWND hwnd, DisplayProfile& pp, int profileIdx, bool toFill,
+                                     bool axisW, InspectorFieldId fid, const wchar_t* branch)
+{
+    float& stored = axisW ? pp.containerWidth : pp.containerHeight;
+    if ((stored <= 0.0f) == toFill) {
+        InspectorTraceCommitExplicit(fid, branch, profileIdx, true, false, true);
+        return;
+    }
+    const float now = std::round(axisW ? ArtboardWidth() : ResolveWindowHeight());
+    Editor_Undo_Begin(profileIdx);
+    stored = toFill ? 0.0f : std::max(LayoutCompile::kMinItemPx, now);
+    g_windowHeight = ResolveWindowHeight();
+    Editor_ApplyWindowSize(hwnd);
+    ApplyFullLayoutPipeline();
+    Editor_Undo_Commit(profileIdx, std::wstring{});
+    InvalidateRect(hwnd, nullptr, FALSE);
+    InspectorTraceCommitExplicit(fid, branch, profileIdx, true, true, false);
+}
+
+static bool InspectorIsWidgetKey(const std::wstring& key);
+
+// The brand's or clock's Width / Height kind. Height: Fill spans the strip (painted from its
+// top down to the first ticker row, as always), Fixed keeps the height it has now. Width
+// stays Fixed for now: a Fill width would need the strip's drawing to size the logo and the
+// clock from the compiled item, so the card dims the Fill segment (no hit) and says so in a
+// line under the Width row that always shows; a Fill width that reaches here changes nothing.
+static void InspectorCommitWidgetKind(HWND hwnd, int profileIdx, const std::wstring& key,
+                                      bool toFill, bool axisW, InspectorFieldId fid,
+                                      const wchar_t* branch)
+{
+    DisplayProfile& pp = g_cfg.profiles[(size_t)profileIdx];
+    const bool clock = key == kChromeKeyClock;
+    const EditorChromeSel which = clock ? EditorChromeSel::Clock : EditorChromeSel::Brand;
+    LayoutChild* item = FindStripWidget(pp, clock ? StripWidget::Clock : StripWidget::Brand);
+    if (!item) {
+        InspectorTraceCommitExplicit(fid, branch, profileIdx, false, false, false);
+        return;
+    }
+    AxisSize& axis = axisW ? item->w : item->h;
+    if (axis.IsFill() == toFill) {
+        InspectorTraceCommitExplicit(fid, branch, profileIdx, true, false, true);
+        return;
+    }
+    const D2D1_RECT_F cr = Editor_ChromeRect(which);
+    if (axisW && toFill) {
+        InspectorTraceCommitExplicit(fid, branch, profileIdx, false, false, false);
+        return;
+    }
+    const float now = std::round(axisW ? cr.right - cr.left : cr.bottom - cr.top);
+    Editor_Undo_Begin(profileIdx);
+    axis = toFill ? AxisSize::Fill() : AxisSize::Fixed(std::max(LayoutCompile::kMinItemPx, now));
+    InspectorWidgetEditEnd(hwnd, profileIdx, key, /*mutated=*/true, /*fonts=*/axisW);
+    InspectorTraceCommitExplicit(fid, branch, profileIdx, true, true, false);
+}
+
+static void InspectorCommitSizeKind(HWND hwnd, int profileIdx, int cmd, bool axisW,
+                                    const std::wstring& key) {
+    const InspectorFieldId fid = axisW ? InspectorFieldId::WidthKind
+                                       : InspectorFieldId::HeightKind;
+    const wchar_t* branch = axisW ? L"width-kind" : L"height-kind";
+    if (profileIdx < 0 || profileIdx >= (int)g_cfg.profiles.size()) return;
+    if (Editor_RefuseReadOnly(profileIdx, branch)) return;
+    DisplayProfile& pp = g_cfg.profiles[(size_t)profileIdx];
+    const bool toFill = cmd == 1;
+    if (cmd != 1 && cmd != 2) return;
+    if (InspectorIsWidgetKey(key)) {
+        InspectorCommitWidgetKind(hwnd, profileIdx, key, toFill, axisW, fid, branch);
+        return;
+    }
+    const int idx = g_editorSelectIdx;
+    if (idx < 0 || idx >= (int)pp.debugRects.size()) return;
+    const LayoutDebugRect& sd = pp.debugRects[(size_t)idx];
+    if (sd.isContainer && !sd.editChild) {   // the strip
+        InspectorCommitStripKind(hwnd, pp, profileIdx, toFill, axisW, fid, branch);
+        return;
+    }
+    LayoutChild* lc = sd.editChild;
+    ProfileLayout* parent = sd.editParent;
+    const LayoutType pt = parent ? parent->type : LayoutType::Unset;
+    if (!lc || !parent || (cmd != 1 && cmd != 2) ||
+        (pt != LayoutType::Row && pt != LayoutType::Column && pt != LayoutType::Grid)) {
+        InspectorTraceCommitExplicit(fid, branch, profileIdx, false, false, false);
+        return;
+    }
+    const bool mainAxis = (pt == LayoutType::Row && axisW) ||
+                          (pt == LayoutType::Column && !axisW);
+    if (InspectorAxisIsFill(*lc, pt, axisW) == toFill) {
+        InspectorTraceCommitExplicit(fid, branch, profileIdx, true, false, true);
+        return;
+    }
+    const float now = std::round(axisW ? sd.outerW : sd.outerH);
+    // Pixels per flex unit, from a Fill sibling (same parent) before the change.
+    float unit = 0.0f;
+    if (mainAxis && toFill) {
+        for (const LayoutDebugRect& o : pp.debugRects) {
+            if (&o == &sd || o.parentIdx != sd.parentIdx || !o.editChild) continue;
+            const LayoutChild& oc = *o.editChild;
+            const AxisSize& om = MainSize(oc, pt);
+            if (om.IsFill() && om.value > 0.0f) {
+                unit = (axisW ? o.outerW : o.outerH) / om.value;
+                break;
+            }
+        }
+    }
+    Editor_Undo_Begin(profileIdx);
+    AxisSize& axis = axisW ? lc->w : lc->h;
+    if (mainAxis && toFill) {
+        axis = AxisSize::Fill(unit > 0.0f
+            ? std::max(kSizeKindMinFlex,
+                       std::round(now / unit * kSizeKindFlexDecimals) / kSizeKindFlexDecimals)
+            : 1.0f);
+    } else {
+        axis = toFill ? AxisSize::Fill() : AxisSize::Fixed(now);
+    }
+    const std::wstring zoneId = sd.zoneId;   // sd is rebuilt by the pipeline
+    ApplyFullLayoutPipeline();
+    Editor_Undo_Commit(profileIdx, zoneId);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    InspectorTraceCommitExplicit(fid, branch, profileIdx, true, true, false);
+}
+
+static bool InspectorClipboardSet(HWND hwnd, const std::wstring& s);
+static void InspectorCommitDropdown(HWND hwnd, InspectorFieldId field, int profileIdx,
+                                    const std::wstring& zoneId, int cmd);
 
 // pixel→caret-index inverse hit test. Mirrors drawFocusedFieldBox's forward transform: that
 // lambda draws text at `interiorL - scrollX`, so a click at client x = px corresponds to
@@ -2060,6 +2710,94 @@ bool Editor_Inspector_HandleClick(HWND hwnd,
                         Editor_Inspector_FlushOnFocusChange(hwnd);
                     }
                     InspectorGradientDragArm(hwnd, captured, px, py);
+                    return true;
+                }
+                case InspectorWidgetKind::ChromeButton: {
+                    if (s_edit.field != InspectorFieldId::None) {
+                        Editor_Inspector_FlushOnFocusChange(hwnd);
+                    }
+                    if (captured.field == InspectorFieldId::LogoReplace) Editor_Logo_Replace(hwnd);
+                    if (captured.field == InspectorFieldId::LogoRemove)  Editor_Logo_Remove(hwnd);
+                    if (captured.field == InspectorFieldId::ClearStrip)  Editor_ClearStrip(hwnd);
+                    if (captured.field == InspectorFieldId::MakeLastFill)
+                        Editor_Size_MakeLastFill(hwnd, g_editorSelectIdx);
+                    if (captured.field == InspectorFieldId::ClearMargin) {
+                        // The selected zone or container, or the selected brand or clock.
+                        LayoutChild* item = nullptr;
+                        if (DisplayProfile* cp = Editor_ActiveProfileMut()) {
+                            if (g_editorSelectIdx >= 0 && g_editorSelectIdx < (int)cp->debugRects.size())
+                                item = cp->debugRects[(size_t)g_editorSelectIdx].editChild;
+                            else if (g_editorChromeSel != EditorChromeSel::None)
+                                item = FindStripWidget(*cp, g_editorChromeSel == EditorChromeSel::Brand
+                                                                ? StripWidget::Brand : StripWidget::Clock);
+                        }
+                        if (item) Editor_ClearMargin(hwnd, item, ItemSide::Left, /*allSides=*/true);
+                    }
+                    if (captured.field == InspectorFieldId::BrandTextColor)
+                        InspectorOpenBrandTextColor(hwnd, captured.rect);
+                    if (captured.field == InspectorFieldId::ClockTextColor)
+                        InspectorOpenClockTextColor(hwnd, captured.rect);
+                    if (captured.field == InspectorFieldId::BrandApplyAll)
+                        InspectorAskApplyToAll(hwnd, /*brand=*/true);
+                    if (captured.field == InspectorFieldId::ClockApplyAll)
+                        InspectorAskApplyToAll(hwnd, /*brand=*/false);
+                    if (captured.field == InspectorFieldId::SourceCopy &&
+                        captured.profileIdx >= 0 &&
+                        captured.profileIdx < (int)g_cfg.profiles.size())
+                    {
+                        const std::wstring text = SerializeZoneSource(
+                            g_cfg.profiles[(size_t)captured.profileIdx], g_editorSelectIdx);
+                        const bool placed = InspectorClipboardSet(hwnd, text);
+                        if (Editor_InspectorTraceEnabled()) {
+                            wchar_t tb[96];
+                            _snwprintf_s(tb, _TRUNCATE,
+                                         L"[inspector] source-copy chars=%u ok=%d\n",
+                                         (unsigned)text.size(), placed ? 1 : 0);
+                            Editor_InspectorTrace(tb);
+                        }
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return true;
+                }
+                case InspectorWidgetKind::Segment: {
+                    if (s_edit.field != InspectorFieldId::None) {
+                        Editor_Inspector_FlushOnFocusChange(hwnd);
+                    }
+                    if (captured.field == InspectorFieldId::WidthKind ||
+                        captured.field == InspectorFieldId::HeightKind)
+                        InspectorCommitSizeKind(hwnd, captured.profileIdx, captured.gradAux,
+                                                captured.field == InspectorFieldId::WidthKind,
+                                                captured.zoneId);
+                    else if (captured.field == InspectorFieldId::WidgetSide ||
+                             captured.field == InspectorFieldId::ClockHours ||
+                             captured.field == InspectorFieldId::ClockSeconds)
+                        InspectorCommitWidgetChoice(hwnd, captured.field, captured.profileIdx,
+                                                    captured.zoneId, captured.gradAux);
+                    else if (captured.field == InspectorFieldId::FadeSide)
+                        InspectorCommitFadeSide(hwnd, captured.profileIdx, captured.zoneId,
+                                                captured.gradAux);
+                    else if (captured.field == InspectorFieldId::ContainerDirection)
+                        Editor_SetContainerDirection(hwnd, g_editorSelectIdx,
+                                                     captured.gradAux == 2 ? LayoutType::Column
+                                                                           : LayoutType::Row);
+                    else if (captured.field == InspectorFieldId::ContainerGapQuick)
+                        Editor_SetContainerGap(hwnd, g_editorSelectIdx, captured.gradAux);
+                    else if (captured.field == InspectorFieldId::ContainerPadQuick)
+                        Editor_SetContainerPadding(hwnd, g_editorSelectIdx, captured.gradAux);
+                    else if (captured.field == InspectorFieldId::BgFadeEdge ||
+                             captured.field == InspectorFieldId::BgFadeWidthQuick)
+                        InspectorCommitBgFade(hwnd, captured.field, captured.profileIdx,
+                                              captured.zoneId, captured.gradAux);
+                    else
+                        InspectorCommitDropdown(hwnd, captured.field, captured.profileIdx,
+                                                captured.zoneId, captured.gradAux);
+                    return true;
+                }
+                case InspectorWidgetKind::Slider: {
+                    if (s_edit.field != InspectorFieldId::None) {
+                        Editor_Inspector_FlushOnFocusChange(hwnd);
+                    }
+                    InspectorSliderArm(hwnd, captured, px);
                     return true;
                 }
             }
@@ -2511,6 +3249,7 @@ bool Editor_Inspector_HandleMouseMove(HWND hwnd, LPARAM lParam)
         const float px = (float)(int)(short)LOWORD(lParam);
         const float py = (float)(int)(short)HIWORD(lParam);
         if (InspectorGradientDragMove(hwnd, px, py)) return true;
+        if (InspectorSliderMove(hwnd, px)) return true;
     }
 
     // Thumb hover for tint. Doesn't consume the event — falls through
@@ -2732,6 +3471,7 @@ bool Editor_Inspector_HandleMouseUp(HWND hwnd)
     // Gradient drag release — commit (escalated) or stop-select (handle click without
     // drag). Before the scrub / drag-select paths.
     if (InspectorGradientDragUp(hwnd)) return true;
+    if (InspectorSliderUp(hwnd)) return true;
 
 
     // ── — scrub release ── Resolves the gesture identity at LBUP:
@@ -2819,6 +3559,7 @@ void Editor_Inspector_OnCaptureLost()
     }
     // Gradient drag — same contract.
     InspectorGradientDragCaptureLost();
+    InspectorSliderCaptureLost();
     // No matrix cleanup needed on capture loss — the reworked hover-
     // preview + click-commit model holds no capture and accumulates no
     // pending snapshot. The next WM_MOUSEMOVE inside the panel will
@@ -2883,7 +3624,8 @@ static bool InspectorFieldIsTextual(InspectorFieldId f)
 {
     return f == InspectorFieldId::RoleId ||
            f == InspectorFieldId::ZoneId ||
-           f == InspectorFieldId::SyncGroup;  // "(new...)" Text edit path
+           f == InspectorFieldId::SyncGroup ||  // "(new...)" Text edit path
+           f == InspectorFieldId::BrandText;
 }
 
 // per-field char-accept predicate. Used by HandleChar (keystroke input) AND by the Ctrl+V
@@ -2920,7 +3662,7 @@ static bool InspectorAcceptCharForField(InspectorFieldId f, wchar_t ch)
 static bool InspectorClipboardGet(HWND hwnd, std::wstring& out)
 {
     out.clear();
-    if (!OpenClipboard(hwnd)) return false;
+    if (!Editor_OpenClipboard(hwnd)) return false;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     if (!h) { CloseClipboard(); return false; }
     const wchar_t* p = (const wchar_t*)GlobalLock(h);
@@ -2938,12 +3680,13 @@ static bool InspectorClipboardGet(HWND hwnd, std::wstring& out)
 }
 
 // write a wide string to the Windows clipboard as CF_UNICODETEXT. Standard idiom with the
-// MOVEABLE allocation pattern Win32 expects. No return value — failure is silent (clipboard
-// ops can fail under foreground-window contention; the keystroke gesture has no meaningful
-// recovery path). Allocates n+1 wchar_t for the trailing NUL.
-static void InspectorClipboardSet(HWND hwnd, const std::wstring& s)
+// MOVEABLE allocation pattern Win32 expects. Returns whether the text was placed; opening
+// the clipboard is retried briefly (Editor_OpenClipboard). Allocates n+1 wchar_t for the
+// trailing NUL.
+static bool InspectorClipboardSet(HWND hwnd, const std::wstring& s)
 {
-    if (!OpenClipboard(hwnd)) return;
+    if (!Editor_OpenClipboard(hwnd)) return false;
+    bool placed = false;
     EmptyClipboard();
     const SIZE_T bytes = (s.size() + 1) * sizeof(wchar_t);
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -2955,7 +3698,9 @@ static void InspectorClipboardSet(HWND hwnd, const std::wstring& s)
             GlobalUnlock(hMem);
             // After SetClipboardData succeeds, ownership of hMem
             // transfers to the system — do NOT GlobalFree.
-            if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+            if (SetClipboardData(CF_UNICODETEXT, hMem)) {
+                placed = true;
+            } else {
                 GlobalFree(hMem);
             }
         } else {
@@ -2963,6 +3708,7 @@ static void InspectorClipboardSet(HWND hwnd, const std::wstring& s)
         }
     }
     CloseClipboard();
+    return placed;
 }
 
 // Strict numeric parser. Accepts decimal floats; rejects empty buffers, non-numeric
@@ -2991,6 +3737,395 @@ static ZoneConfig* InspectorFindZoneConfigMut(DisplayProfile& pp,
         if (key == zoneId) return &z;
     }
     return nullptr;
+}
+
+// Brand / clock Text color: this layout's brand.color / clock.color (the brand or clock item's
+// "color"); without one the layout shows colors.json's. The picker previews on the strip while
+// it is open. Choosing a color is a draft change like any other: one undo step, "Not saved"
+// until the layout is saved. Choosing the color already shown sets nothing, so an untouched
+// layout never gains the key. Cancel puts it back. colors.json is never written.
+// `traceName` names the trace lines ("brand-text-color").
+// Sets layout idx's brand or clock text color (`set` false: none, colors.json's shows) and
+// what the strip draws.
+static void InspectorSetTextColor(int idx, bool brand, const ColorSpec& color, bool set)
+{
+    if (idx < 0 || idx >= (int)g_cfg.profiles.size()) return;
+    DisplayProfile& p = g_cfg.profiles[(size_t)idx];
+    if (brand) { p.brandChrome.color = color; p.brandChrome.colorSet = set; }
+    else       { p.clockChrome.color = color; p.clockChrome.colorSet = set; }
+    ResolveActiveWidgetTextColors();
+}
+static void InspectorOpenTextColor(HWND hwnd, const D2D1_RECT_F& anchor, bool brand,
+                                   const wchar_t* traceName)
+{
+    const int idx = g_activeProfileIdx;
+    if (idx < 0 || idx >= (int)g_cfg.profiles.size()) return;
+    if (Editor_RefuseReadOnly(idx, traceName)) return;
+    const DisplayProfile& p = g_cfg.profiles[(size_t)idx];
+    const ColorSpec before    = brand ? p.brandChrome.color    : p.clockChrome.color;
+    const bool      beforeSet = brand ? p.brandChrome.colorSet : p.clockChrome.colorSet;
+    const ColorSpec shown     = brand ? BrandTextColorFor(p.brandChrome)
+                                      : ClockTextColorFor(p.clockChrome);
+    const std::wstring name = traceName;
+    auto trace = [name](const wchar_t* what, const std::wstring& value) {
+        if (!Editor_InspectorTraceEnabled()) return;
+        const std::wstring line = L"[inspector] " + name + L" " + std::wstring(what) +
+                                  L" value=\"" + value + L"\"\n";
+        Editor_InspectorTrace(line.c_str());
+    };
+    trace(L"open", EmitColorSpecValue(shown));
+    Editor_ColorPicker_Show(
+        hwnd, anchor, shown, /*initiallyInherit=*/false,
+        [hwnd, idx, brand, before, beforeSet, shown, trace](ColorSpec chosen, bool /*wantsInherit*/) {
+            // The preview is put back first, so the undo step starts from the layout as it was.
+            InspectorSetTextColor(idx, brand, before, beforeSet);
+            const std::wstring value = EmitColorSpecValue(chosen);
+            if (value != EmitColorSpecValue(shown)) {
+                Editor_Undo_Begin(idx);
+                InspectorSetTextColor(idx, brand, chosen, true);
+                Editor_Undo_Commit(idx, std::wstring{});
+                trace(L"draft", value);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        },
+        [hwnd, idx, brand](ColorSpec live) {
+            InspectorSetTextColor(idx, brand, live, true);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        },
+        [hwnd, idx, brand, before, beforeSet]() {
+            InspectorSetTextColor(idx, brand, before, beforeSet);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        });
+}
+static void InspectorOpenBrandTextColor(HWND hwnd, const D2D1_RECT_F& anchor)
+{
+    InspectorOpenTextColor(hwnd, anchor, /*brand=*/true, L"brand-text-color");
+}
+static void InspectorOpenClockTextColor(HWND hwnd, const D2D1_RECT_F& anchor)
+{
+    InspectorOpenTextColor(hwnd, anchor, /*brand=*/false, L"clock-text-color");
+}
+
+// ─── Apply to all layouts (brand / clock text color) ───────────────────────
+// Writes the active layout's brand (or clock) text color, as it shows, into every other
+// layout that has the brand (or clock) on its strip and shows a different color: the item's
+// "color" key, the same key the Text color well writes. colors.json is never written. One
+// undo step (Editor_Undo_BeginMany / CommitMany) covers every layout it changed, and the
+// layouts are drafts ("Not saved") until saved like any other edit. A read-only layout, and
+// one whose file changed on disk since the editor read it (Persist_FileChangedOnDisk), is
+// left out and named.
+
+namespace {
+struct ApplyAllPlan {
+    std::vector<int>          change;     // the layouts that will get the color
+    std::vector<std::wstring> onDisk;     // differ, but their file changed on disk
+    std::vector<std::wstring> readOnly;   // differ, but read-only
+};
+
+// Joins names as "A", "A and B" or "A, B and C".
+std::wstring JoinNames(const std::vector<std::wstring>& names)
+{
+    std::wstring out;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i > 0) out += (i + 1 == names.size()) ? L" and " : L", ";
+        out += names[i];
+    }
+    return out;
+}
+
+// The color the active layout's brand (or clock) shows, as text.
+std::wstring ShownTextColor(const DisplayProfile& p, bool brand)
+{
+    return EmitColorSpecValue(brand ? BrandTextColorFor(p.brandChrome)
+                                    : ClockTextColorFor(p.clockChrome));
+}
+
+// What Apply to all layouts would do now. `checkDisk` reads each candidate's file time, so
+// the inspector's drawing leaves it off and the click turns it on.
+ApplyAllPlan PlanApplyToAll(bool brand, bool checkDisk)
+{
+    ApplyAllPlan plan;
+    const int active = g_activeProfileIdx;
+    if (active < 0 || active >= (int)g_cfg.profiles.size()) return plan;
+    const WidgetKind kind = brand ? WidgetKind::Brand : WidgetKind::Clock;
+    const std::wstring color = ShownTextColor(g_cfg.profiles[(size_t)active], brand);
+    for (int i = 0; i < (int)g_cfg.profiles.size(); ++i) {
+        if (i == active) continue;
+        const DisplayProfile& p = g_cfg.profiles[(size_t)i];
+        // A layout without the brand (or clock) on its strip shows no such color and keeps
+        // no entry for it in its file.
+        if (!Editor_Widget_IsOnStrip(p, kind)) continue;
+        if (ShownTextColor(p, brand) == color) continue;
+        if (IsLayoutReadOnly(p))                            plan.readOnly.push_back(p.name);
+        else if (checkDisk && Persist_FileChangedOnDisk(i)) plan.onDisk.push_back(p.name);
+        else                                                plan.change.push_back(i);
+    }
+    return plan;
+}
+
+void TraceApplyAll(const std::wstring& line)
+{
+    if (Editor_InspectorTraceEnabled()) Editor_InspectorTrace(line.c_str());
+}
+
+// Sets the color in every planned layout as one undo step, and says what happened on the
+// status line.
+void ApplyToAll(HWND hwnd, bool brand)
+{
+    const int active = g_activeProfileIdx;
+    if (active < 0 || active >= (int)g_cfg.profiles.size()) return;
+    const ApplyAllPlan plan = PlanApplyToAll(brand, /*checkDisk=*/true);
+    const DisplayProfile& src = g_cfg.profiles[(size_t)active];
+    const ColorSpec color = brand ? BrandTextColorFor(src.brandChrome)
+                                  : ClockTextColorFor(src.clockChrome);
+    std::vector<std::wstring> names;
+    if (!plan.change.empty()) {
+        Editor_Undo_BeginMany(plan.change);
+        for (int i : plan.change) {
+            DisplayProfile& p = g_cfg.profiles[(size_t)i];
+            if (brand) { p.brandChrome.color = color; p.brandChrome.colorSet = true; }
+            else       { p.clockChrome.color = color; p.clockChrome.colorSet = true; }
+            names.push_back(p.name);
+        }
+        Editor_Undo_CommitMany();
+    }
+    std::wstring note;
+    if (!names.empty())
+        note = std::wstring(brand ? L"Brand" : L"Clock") + L" text color changed in " +
+               std::to_wstring(names.size()) + (names.size() == 1 ? L" layout: " : L" layouts: ") +
+               JoinNames(names) + L".";
+    if (!plan.onDisk.empty()) {
+        if (!note.empty()) note += L" ";
+        note += JoinNames(plan.onDisk) + (plan.onDisk.size() == 1 ? L" changed on disk and was left out."
+                                                                  : L" changed on disk and were left out.");
+    }
+    if (!note.empty()) Editor_Widget_SetStripNote(g_cfg.profiles[(size_t)active], note.c_str());
+    TraceApplyAll(std::wstring(L"[inspector] apply-all done which=") + (brand ? L"brand" : L"clock") +
+                  L" changed=" + std::to_wstring(names.size()) + L" names=\"" + JoinNames(names) +
+                  L"\" skipped=\"" + JoinNames(plan.onDisk) + L"\"\n");
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+}  // namespace
+
+// The button's words and whether it can be pressed: "Apply to all layouts (3)", or, with
+// nothing to change, why not.
+static std::wstring InspectorApplyAllLabel(bool brand, bool* enabled)
+{
+    const ApplyAllPlan plan = PlanApplyToAll(brand, /*checkDisk=*/false);
+    *enabled = !plan.change.empty();
+    if (*enabled) return L"Apply to all layouts (" + std::to_wstring(plan.change.size()) + L")";
+    if (!plan.readOnly.empty()) return L"The other layouts are read-only";
+    return L"All layouts already use this color";
+}
+
+// The Text card's Apply to all layouts pill on `row`: as wide as its words plus s16 each side
+// (at most the row). Dimmed, and saying why, when there is nothing to change.
+static void InspectorDrawApplyAllPill(const D2D1_RECT_F& row, bool brand, const EditorTheme& th,
+                                      float fade)
+{
+    bool enabled = false;
+    const std::wstring label = InspectorApplyAllLabel(brand, &enabled);
+    const float pillH = EditorSize::controlHeight;
+    const float padX  = EditorSpacing::s16;
+    float textW = 0.0f;
+    IDWriteTextLayout* tl = nullptr;
+    if (g_dw && g_fmtPillCenter &&
+        SUCCEEDED(g_dw->CreateTextLayout(label.c_str(), (UINT32)label.size(), g_fmtPillCenter,
+                                         row.right - row.left, pillH, &tl)) && tl) {
+        DWRITE_TEXT_METRICS m{};
+        tl->GetMetrics(&m);
+        textW = m.width;
+        tl->Release();
+    }
+    const float w = std::min(row.right - row.left, std::ceil(textW) + 2.0f * padX);
+    const D2D1_RECT_F r = {row.left, row.top, row.left + w, row.top + pillH};
+    PillBackgroundSpec spec = { r, Editor_PillRadius(r), PillVariant::Glass,
+                                /*zeroAlphaIdle=*/false, /*paintActiveStroke=*/false };
+    const PillBackgroundState st = { 0.0f, false, !enabled, fade };
+    Editor_PillButton_DrawBackground(spec, st, th);
+    g_dynBrush->SetColor(Editor_PillButton_LabelColor(spec, st, th));
+    g_rt->DrawTextW(label.c_str(), (UINT32)label.size(), g_fmtPillCenter, r, g_dynBrush);
+    if (enabled) {
+        s_fieldHits.push_back({ r, brand ? InspectorFieldId::BrandApplyAll : InspectorFieldId::ClockApplyAll,
+                                InspectorWidgetKind::ChromeButton, g_activeProfileIdx,
+                                brand ? kChromeKeyBrand : kChromeKeyClock, std::wstring{} });
+    }
+    if (Editor_InspectorTraceEnabled()) {
+        wchar_t tb[256];
+        _snwprintf_s(tb, _TRUNCATE,
+            L"[inspector] apply-all button which=%ls enabled=%d label=\"%ls\" x=%d y=%d w=%d h=%d\n",
+            brand ? L"brand" : L"clock", enabled ? 1 : 0, label.c_str(), (int)r.left, (int)r.top,
+            (int)(r.right - r.left), (int)(r.bottom - r.top));
+        static std::wstring s_last[2];
+        std::wstring& last = s_last[brand ? 0 : 1];
+        if (last != tb) { last = tb; Editor_InspectorTrace(tb); }
+    }
+}
+
+// Apply to all layouts: a confirmation that names the count and the layouts, and any left
+// out; Change applies (ApplyToAll), Cancel changes nothing.
+static void InspectorAskApplyToAll(HWND hwnd, bool brand)
+{
+    if (Editor_RefuseReadOnly(g_activeProfileIdx, L"apply-all")) return;
+    const ApplyAllPlan plan = PlanApplyToAll(brand, /*checkDisk=*/true);
+    const EditorTheme& th = *g_editorTheme;
+    std::vector<std::wstring> names;
+    for (int i : plan.change) names.push_back(g_cfg.profiles[(size_t)i].name);
+    const wchar_t* what = brand ? L"brand" : L"clock";
+    std::vector<ModalBodyLine> body;
+    std::wstring lead;
+    if (!names.empty()) {
+        lead = std::wstring(L"Change ") + what + L" text color in " + std::to_wstring(names.size()) +
+               (names.size() == 1 ? L" layout:" : L" layouts:");
+        body.push_back({lead, th.textPrimary, false});
+        for (const auto& n : names) body.push_back({L"• " + n, th.textPrimary, true});
+    } else {
+        lead = std::wstring(L"No layout can take the ") + what + L" text color now.";
+        body.push_back({lead, th.textPrimary, false});
+    }
+    std::wstring diskLine, roLine;
+    if (!plan.onDisk.empty())
+        diskLine = JoinNames(plan.onDisk) + L" changed on disk and will be left out.";
+    if (!plan.readOnly.empty())
+        roLine = JoinNames(plan.readOnly) + L" can't be changed (read-only) and will be left out.";
+    if (!diskLine.empty()) body.push_back({diskLine, th.textMuted, false});
+    if (!roLine.empty())   body.push_back({roLine, th.textMuted, false});
+    if (!names.empty())
+        body.push_back({L"Nothing is written until you save.", th.textMuted, false,
+                        /*spaceBefore=*/true});
+    TraceApplyAll(std::wstring(L"[inspector] apply-all confirm which=") + what +
+                  L" count=" + std::to_wstring(names.size()) + L" names=\"" + JoinNames(names) +
+                  L"\" lead=\"" + lead + L"\" disk=\"" + diskLine + L"\"\n");
+    // No close tween: applying changes layouts, which must not happen inside a paint.
+    std::vector<ModalPill> pills;
+    if (!names.empty()) {
+        pills.push_back({L"Change", /*isPrimary=*/true,  /*playCloseOut=*/false});
+        pills.push_back({L"Cancel", /*isPrimary=*/false, /*playCloseOut=*/false});
+    } else {
+        pills.push_back({L"OK", /*isPrimary=*/true, /*playCloseOut=*/false});
+    }
+    const int cancelIdx = (int)pills.size() - 1;
+    const bool canApply = !names.empty();
+    Editor_ShowModal_Generic(hwnd, L"Apply to all layouts?", std::move(body), std::move(pills),
+                             /*initialFocusIdx=*/0, cancelIdx,
+                             [hwnd, brand, canApply](int choice) {
+        if (canApply && choice == 0) { ApplyToAll(hwnd, brand); return; }
+        TraceApplyAll(std::wstring(L"[inspector] apply-all cancel which=") +
+                      (brand ? L"brand" : L"clock") + L"\n");
+    });
+}
+
+static bool InspectorIsWidgetKey(const std::wstring& key)
+{
+    return key == kChromeKeyBrand || key == kChromeKeyClock;
+}
+
+// The target of an effects edit: the zone with this id, or the brand / clock
+// (kChromeKeyBrand / kChromeKeyClock), whose effects live under effects.regions.brand /
+// .clock. Each stand-in has role and id equal to its key, so InspectorEffectKeyFor gives
+// that key. A zone wins if one has that id.
+static ZoneConfig* InspectorEffectTargetMut(DisplayProfile& pp, const std::wstring& zoneId)
+{
+    if (ZoneConfig* z = InspectorFindZoneConfigMut(pp, zoneId)) return z;
+    if (zoneId == kChromeKeyBrand) {
+        static ZoneConfig s_brand;
+        s_brand.role = kChromeKeyBrand;
+        s_brand.id   = kChromeKeyBrand;
+        return &s_brand;
+    }
+    if (zoneId == kChromeKeyClock) {
+        static ZoneConfig s_clock;
+        s_clock.role = kChromeKeyClock;
+        s_clock.id   = kChromeKeyClock;
+        return &s_clock;
+    }
+    return nullptr;
+}
+
+// The brand / clock shadow as the strip draws it: effects.regions.<key>.shadow when the
+// layout has one, else the values carried over from the older keys (LayoutCompile).
+static LayoutCompile::WidgetShadow InspectorWidgetShadow(const DisplayProfile& pp,
+                                                         const std::wstring& key)
+{
+    const EffectsConfig& fx = pp.effects ? *pp.effects : g_cfg.effects;
+    return key == kChromeKeyClock ? LayoutCompile::ResolveClockShadow(pp, fx)
+                                  : LayoutCompile::ResolveBrandShadow(pp, fx);
+}
+
+// The widget's effects.regions.<key>.shadow entry, made on the first change from the values
+// the card shows (InspectorWidgetShadow), so the first edit changes only what was edited.
+// The side is not used for widgets; a new entry gets the side facing the content (the
+// brand at the left end casts to the right).
+static RegionShadow* InspectorWidgetShadowEnsure(DisplayProfile& pp, const std::wstring& key,
+                                                 bool* created)
+{
+    const LayoutCompile::WidgetShadow shown = InspectorWidgetShadow(pp, key);
+    EffectsConfig* fx = InspectorEnsureEffects(pp);
+    auto it = fx->regionShadows.find(key);
+    if (it != fx->regionShadows.end() && it->second.explicitConfig) return &it->second;
+    const WidgetSide end = (key == kChromeKeyClock) ? pp.clockChrome.side : pp.brandChrome.side;
+    RegionShadow rs;
+    rs.explicitConfig = true;
+    rs.enabled        = shown.enabled;
+    rs.width          = shown.width;
+    rs.alpha          = shown.alpha;
+    rs.side           = (end == WidgetSide::Left) ? ShadowSide::Right : ShadowSide::Left;
+    fx->regionShadows[key] = rs;
+    if (created) *created = true;
+    return &fx->regionShadows[key];
+}
+
+// The brand / clock fade as the strip draws it: effects.regions.<key>.fade when the layout
+// has one, else what the older keys carry over (the clock's clock_chrome.fade_width).
+static LayoutCompile::WidgetFade InspectorWidgetFade(const DisplayProfile& pp,
+                                                     const std::wstring& key)
+{
+    const EffectsConfig& fx = pp.effects ? *pp.effects : g_cfg.effects;
+    return key == kChromeKeyClock ? LayoutCompile::ResolveClockFade(pp, fx)
+                                  : LayoutCompile::ResolveBrandFade(pp, fx);
+}
+
+// The widget's effects.regions.<key>.fade entry, made on the first change from the values
+// the card shows (InspectorWidgetFade), as InspectorWidgetShadowEnsure. No side: a widget's
+// fade always runs toward its inner edge.
+static RegionFade* InspectorWidgetFadeEnsure(DisplayProfile& pp, const std::wstring& key,
+                                             bool* created)
+{
+    const LayoutCompile::WidgetFade shown = InspectorWidgetFade(pp, key);
+    EffectsConfig* fx = InspectorEnsureEffects(pp);
+    auto it = fx->regionFades.find(key);
+    if (it != fx->regionFades.end() && it->second.explicitConfig) return &it->second;
+    RegionFade rf;
+    rf.explicitConfig = true;
+    rf.enabled        = shown.enabled;
+    rf.width          = shown.width > 0.0f ? shown.width : kDefaultFadeWidth;
+    fx->regionFades[key] = rf;
+    if (created) *created = true;
+    return &fx->regionFades[key];
+}
+
+// The side of a widget its shadow and fade run from: the edge facing the content (a
+// widget at the left end of the strip faces right).
+static bool InspectorWidgetFacesRight(const DisplayProfile& pp, const std::wstring& key)
+{
+    const WidgetSide end = (key == kChromeKeyClock) ? pp.clockChrome.side : pp.brandChrome.side;
+    return end == WidgetSide::Left;
+}
+
+// A new brand background starts as the brand's color from colors.json, so turning it on
+// changes nothing on screen until it is edited; a new clock background starts as
+// colors.json clock.background (which the strip never paints on its own). A solid color
+// becomes two equal stops, at the angle new backgrounds use (top to bottom).
+static ColorSpec InspectorWidgetStartGradient(const std::wstring& key)
+{
+    constexpr float kStartAngleDeg = 180.0f;
+    const ColorSpec& from = (key == kChromeKeyClock) ? g_clockBg : g_brandBg;
+    if (from.isGradient && from.gradStops.size() >= 2) return from;
+    ColorSpec cs = from;
+    cs.isGradient = true;
+    cs.gradAngle  = kStartAngleDeg;
+    cs.gradStops  = { {0.0f, from.solid}, {1.0f, from.solid} };
+    return cs;
 }
 
 // Resolve the LayoutDebugRect that matches the in-flight edit. Returns -1
@@ -3142,7 +4277,7 @@ static void InspectorCommitDropdown(HWND hwnd,
         // (config_parse.cpp).
         const ShadowSide newSide = (cmd == 2) ? ShadowSide::Left
                                               : ShadowSide::Right;
-        const std::wstring key = InspectorEffectKeyFor(*zc);
+        const std::wstring key = InspectorEffectKeyFor(pp, *zc, InspectorEffectMap::Shadow);
         if (key.empty()) {
             Editor_Undo_Abort();
             InspectorTraceCommit(field, L"dropdown",
@@ -3226,12 +4361,12 @@ static void InspectorOpenDropdownPopup(HWND hwnd,
     } else if (fh.field == InspectorFieldId::FontWeight) {
         // six-item weight preset (Thin / SemiBold / ExtraBold deliberately skipped from the
         // picker; less common in signage). cmd encoding matches the commit branch:
-        //   1=(inherit), 2=Light, 3=Regular, 4=Medium, 5=Bold, 6=Black.
-        // currentValue is the display-label string ("Light", "Bold", etc. or "(inherit)")
+        //   1=Default, 2=Light, 3=Regular, 4=Medium, 5=Bold, 6=Black.
+        // currentValue is the display-label string ("Light", "Bold", etc. or "Default")
         // published by the render path — compare against it for the checked-state marker.
         const wchar_t* cur = fh.currentValue.c_str();
-        items.push_back({PopupItemKind::Action, L"(inherit)", 1,
-                         wcscmp(cur, L"(inherit)") == 0, false, false, {}});
+        items.push_back({PopupItemKind::Action, L"Default", 1,
+                         wcscmp(cur, L"Default") == 0, false, false, {}});
         items.push_back({PopupItemKind::Separator, L"", 0, false, false, false, {}});
         items.push_back({PopupItemKind::Action, L"Light",     2,
                          wcscmp(cur, L"Light")     == 0, false, false, {}});
@@ -3243,12 +4378,18 @@ static void InspectorOpenDropdownPopup(HWND hwnd,
                          wcscmp(cur, L"Bold")      == 0, false, false, {}});
         items.push_back({PopupItemKind::Action, L"Black",     6,
                          wcscmp(cur, L"Black")     == 0, false, false, {}});
+    } else if (fh.field == InspectorFieldId::ClockTextWeight) {
+        // The clock's weights (kClockWeights); cmd = index + 1. currentValue is the label.
+        for (int i = 0; i < kClockWeightCount; ++i) {
+            items.push_back({PopupItemKind::Action, kClockWeights[i].label, i + 1,
+                             fh.currentValue == kClockWeights[i].label, false, false, {}});
+        }
     } else if (fh.field == InspectorFieldId::FontItalic) {
         // Tri-state italic. cmd encoding for the commit branch:
         //   1=(inherit), 2=Regular, 3=Italic.
         const wchar_t* cur = fh.currentValue.c_str();
-        items.push_back({PopupItemKind::Action, L"(inherit)", 1,
-                         wcscmp(cur, L"(inherit)") == 0, false, false, {}});
+        items.push_back({PopupItemKind::Action, L"Default", 1,
+                         wcscmp(cur, L"Default") == 0, false, false, {}});
         items.push_back({PopupItemKind::Separator, L"", 0, false, false, false, {}});
         items.push_back({PopupItemKind::Action, L"Regular",   2,
                          wcscmp(cur, L"Regular") == 0, false, false, {}});
@@ -3263,7 +4404,7 @@ static void InspectorOpenDropdownPopup(HWND hwnd,
         // (the typed value persists in the lozenge regardless).
         const wchar_t* cur = fh.currentValue.c_str();
         const bool curInherit = (cur[0] == 0);
-        items.push_back({PopupItemKind::Action, L"(inherit)", 1,
+        items.push_back({PopupItemKind::Action, L"Default", 1,
                          curInherit, false, false, {}});
         items.push_back({PopupItemKind::Separator, L"", 0, false, false, false, {}});
         struct SizePreset { const wchar_t* label; int cmd; };
@@ -3287,9 +4428,13 @@ static void InspectorOpenDropdownPopup(HWND hwnd,
                      std::move(items),
                      [hwnd, capturedField, capturedProfile,
                       capturedZoneId](int cmd) {
-                         InspectorCommitDropdown(hwnd, capturedField,
-                                                 capturedProfile,
-                                                 capturedZoneId, cmd);
+                         if (capturedField == InspectorFieldId::ClockTextWeight)
+                             InspectorCommitWidgetChoice(hwnd, capturedField, capturedProfile,
+                                                         capturedZoneId, cmd);
+                         else
+                             InspectorCommitDropdown(hwnd, capturedField,
+                                                     capturedProfile,
+                                                     capturedZoneId, cmd);
                      });
 }
 
@@ -3465,7 +4610,7 @@ static void InspectorOpenSyncGroupPicker(HWND hwnd,
     std::sort(groups.begin(), groups.end());
 
     std::vector<PopupItem> items;
-    items.push_back({PopupItemKind::Action, L"(independent)", 1,
+    items.push_back({PopupItemKind::Action, L"None", 1,
                      fh.currentValue.empty(), false, false, {}});
     if (!groups.empty()) {
         items.push_back({PopupItemKind::Separator, L"", 0, false, false,
@@ -3480,7 +4625,7 @@ static void InspectorOpenSyncGroupPicker(HWND hwnd,
     items.push_back({PopupItemKind::Separator, L"", 0, false, false,
                      false, {}});
     const int newCmd = 2 + (int)groups.size();
-    items.push_back({PopupItemKind::Action, L"(new...)", newCmd,
+    items.push_back({PopupItemKind::Action, L"New group…", newCmd,
                      false, false, false, {}});
 
     const int          capturedProfile = fh.profileIdx;
@@ -3586,23 +4731,86 @@ static void InspectorToggleMultiSelectBit(HWND hwnd,
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-// F33-4: toggle one of three Effects.enabled flags (BackgroundEnabled / OverlayEnabled /
-// ShadowEnabled). Create-on-edit: if the corresponding region override is absent for this
-// zone, allocate p.effects (if needed) and insert a default RegionBackground/Overlay/Shadow
-// entry, then flip enabled. Single-commit semantics; trace emits the Q3 contract
-// (committed=true mutated=true) on the mutate path and (committed=true mutated=false
-// noop=true) on the defensive no-op path (no user-reachable no-op exists today; emitted for
-// shape uniformity).
+// What an effect starts with when its switch creates it: the shipped Ticker layout's
+// values (assets/profiles/ticker.json). Its headlines background (four stops) and overlay
+// (black from the top, clear by 60%, at 98%); it has no zone shadow, so a shadow starts
+// like its brand edge shadow (right, 12 px, alpha 0.95; brand_chrome.shadow_width and
+// the brand shadow's alpha in render_d2d.cpp).
+static constexpr const wchar_t* kNewBackgroundGradient =
+    L"linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)";
+static constexpr const wchar_t* kNewOverlayGradient =
+    L"linear(180,#000000 0%,#00000000 60%,#00000000 100%)";
+static constexpr float kNewOverlayOpacity = 0.98f;
+static constexpr float kNewShadowWidthPx  = 12.0f;
+static constexpr float kNewShadowAlpha    = 0.95f;
+
+// The brand / clock Shadow card's switch: turns the shadow the strip draws off or on. The
+// first change writes effects.regions.<key>.shadow from the values shown, so turning it
+// off and on again gives back the same fade. One undo step.
+static void InspectorToggleWidgetShadow(HWND hwnd, const InspectorFieldHit& fh)
+{
+    DisplayProfile& pp = g_cfg.profiles[(size_t)fh.profileIdx];
+    const bool wasOn = InspectorWidgetShadow(pp, fh.zoneId).enabled;
+    const EditorChromeSel which = (fh.zoneId == kChromeKeyClock) ? EditorChromeSel::Clock
+                                                                 : EditorChromeSel::Brand;
+    Editor_Undo_Begin(fh.profileIdx);
+    bool created = false;
+    RegionShadow* rs = InspectorWidgetShadowEnsure(pp, fh.zoneId, &created);
+    rs->enabled = !wasOn;
+    if (rs->enabled && rs->width <= 0.0f) rs->width = kNewShadowWidthPx;
+    if (rs->enabled && rs->alpha <= 0.0f) rs->alpha = kNewShadowAlpha;
+    if (created) InspectorTraceOverrideCreated(fh.field, fh.profileIdx, fh.zoneId, L"shadow");
+    ApplyFullLayoutPipeline();
+    Editor_Undo_Commit(fh.profileIdx, std::wstring{});
+    g_editorChromeSel = which;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    InspectorTraceCommitExplicit(fh.field, L"effects-toggle", fh.profileIdx,
+                                 /*committed*/true, /*mutated*/true, /*noop*/false);
+}
+
+// The brand / clock Fade card's switch, as the Shadow card's above: the first change writes
+// effects.regions.<key>.fade from the values shown; off writes enabled false and keeps the
+// width. One undo step.
+static void InspectorToggleWidgetFade(HWND hwnd, const InspectorFieldHit& fh)
+{
+    DisplayProfile& pp = g_cfg.profiles[(size_t)fh.profileIdx];
+    const bool wasOn = InspectorWidgetFade(pp, fh.zoneId).enabled;
+    Editor_Undo_Begin(fh.profileIdx);
+    bool created = false;
+    RegionFade* rf = InspectorWidgetFadeEnsure(pp, fh.zoneId, &created);
+    rf->enabled = !wasOn;
+    if (rf->enabled && rf->width <= 0.0f) rf->width = kDefaultFadeWidth;
+    if (created) InspectorTraceOverrideCreated(fh.field, fh.profileIdx, fh.zoneId, L"fade");
+    InspectorWidgetEditEnd(hwnd, fh.profileIdx, fh.zoneId, /*mutated*/true, /*fonts*/false);
+    InspectorTraceCommitExplicit(fh.field, L"effects-toggle", fh.profileIdx,
+                                 /*committed*/true, /*mutated*/true, /*noop*/false);
+}
+
+// F33-4: a card's header switch (BackgroundEnabled / OverlayEnabled / ShadowEnabled).
+// Flips enabled on the zone's entry. A zone with no entry shows the switch off, so the
+// switch creates one that is on (backgrounds and overlays with a starting gradient,
+// shadows with RegionShadow's defaults), allocating p.effects if needed. Traces the Q3
+// contract: committed=1 mutated=1 on a change, committed=1 noop=1 otherwise.
 static void InspectorToggleEffectsEnabled(HWND hwnd,
                                            const InspectorFieldHit& fh)
 {
     if (fh.profileIdx < 0 ||
         fh.profileIdx >= (int)g_cfg.profiles.size()) return;
     DisplayProfile& pp = g_cfg.profiles[(size_t)fh.profileIdx];
-    ZoneConfig* zc = InspectorFindZoneConfigMut(pp, fh.zoneId);
+    if (fh.field == InspectorFieldId::ShadowEnabled && InspectorIsWidgetKey(fh.zoneId) &&
+        !InspectorFindZoneConfigMut(pp, fh.zoneId)) {
+        InspectorToggleWidgetShadow(hwnd, fh);
+        return;
+    }
+    if (fh.field == InspectorFieldId::FadeEnabled && InspectorIsWidgetKey(fh.zoneId) &&
+        !InspectorFindZoneConfigMut(pp, fh.zoneId)) {
+        InspectorToggleWidgetFade(hwnd, fh);
+        return;
+    }
+    ZoneConfig* zc = InspectorEffectTargetMut(pp, fh.zoneId);
     if (!zc) return;
 
-    const std::wstring key = InspectorEffectKeyFor(*zc);
+    const std::wstring key = InspectorEffectKeyFor(pp, *zc, InspectorEffectMapOf(fh.field));
     if (key.empty()) {
         InspectorTraceCommitExplicit(fh.field, L"effects-toggle", fh.profileIdx,
                                      /*committed*/false, /*mutated*/false,
@@ -3621,9 +4829,15 @@ static void InspectorToggleEffectsEnabled(HWND hwnd,
             EffectsConfig* fx = InspectorEnsureEffects(pp);
             auto it = fx->regionBackgrounds.find(key);
             if (it == fx->regionBackgrounds.end()) {
+                // No background in the file draws none, and the card's switch shows it
+                // off, so turning it on creates one that is on, with a starting gradient.
                 RegionBackground rb;
                 rb.explicitConfig = true;
-                rb.enabled        = false;  // toggle from implicit-true → explicit-false
+                rb.enabled        = true;
+                rb.gradient       = (key == kChromeKeyBrand ||
+                                     (key == kChromeKeyClock && !InspectorFindZoneConfigMut(pp, key)))
+                                        ? InspectorWidgetStartGradient(key)
+                                        : ParseColorSpec(kNewBackgroundGradient);
                 fx->regionBackgrounds[key] = rb;
                 createdOverride = true;
             } else {
@@ -3638,9 +4852,11 @@ static void InspectorToggleEffectsEnabled(HWND hwnd,
             EffectsConfig* fx = InspectorEnsureEffects(pp);
             auto it = fx->regionOverlays.find(key);
             if (it == fx->regionOverlays.end()) {
-                RegionOverlay ro;
+                RegionOverlay ro;   // as the background above
                 ro.explicitConfig = true;
-                ro.enabled        = false;
+                ro.enabled        = true;
+                ro.gradient       = ParseColorSpec(kNewOverlayGradient);
+                ro.opacity        = kNewOverlayOpacity;
                 fx->regionOverlays[key] = ro;
                 createdOverride = true;
             } else {
@@ -3655,14 +4871,43 @@ static void InspectorToggleEffectsEnabled(HWND hwnd,
             EffectsConfig* fx = InspectorEnsureEffects(pp);
             auto it = fx->regionShadows.find(key);
             if (it == fx->regionShadows.end()) {
+                // No shadow in the file draws none, and the header switch shows it off,
+                // so turning it on creates one that is on, starting as the Ticker's.
                 RegionShadow rs;
                 rs.explicitConfig = true;
-                rs.enabled        = false;
+                rs.enabled        = true;
+                rs.side           = ShadowSide::Right;
+                rs.width          = kNewShadowWidthPx;
+                rs.alpha          = kNewShadowAlpha;
                 fx->regionShadows[key] = rs;
                 createdOverride = true;
             } else {
                 it->second.enabled        = !it->second.enabled;
                 it->second.explicitConfig = true;
+            }
+            mutated = true;
+            break;
+        }
+        case InspectorFieldId::FadeEnabled: {
+            kind = L"fade";
+            EffectsConfig* fx = InspectorEnsureEffects(pp);
+            auto it = fx->regionFades.find(key);
+            if (it == fx->regionFades.end()) {
+                // As the shadow above: the switch creates one that is on, at the right
+                // edge and the default width, with the side written out.
+                RegionFade rf;
+                rf.explicitConfig = true;
+                rf.enabled        = true;
+                rf.side           = FadeSide::Right;
+                rf.sideSet        = true;
+                rf.width          = kDefaultFadeWidth;
+                fx->regionFades[key] = rf;
+                createdOverride = true;
+            } else {
+                it->second.enabled        = !it->second.enabled;
+                it->second.explicitConfig = true;
+                if (it->second.enabled && it->second.width <= 0.0f)
+                    it->second.width = kDefaultFadeWidth;
             }
             mutated = true;
             break;
@@ -3771,9 +5016,9 @@ static void InspectorHandleGradientClick(HWND hwnd,
         fh.profileIdx >= (int)g_cfg.profiles.size()) return;
     if (fh.gradRegion == InspectorEffectsRegion::None) return;
     DisplayProfile& pp = g_cfg.profiles[(size_t)fh.profileIdx];
-    ZoneConfig* zc = InspectorFindZoneConfigMut(pp, fh.zoneId);
+    ZoneConfig* zc = InspectorEffectTargetMut(pp, fh.zoneId);
     if (!zc) return;
-    const std::wstring key = InspectorEffectKeyFor(*zc);
+    const std::wstring key = InspectorEffectKeyFor(pp, *zc, InspectorEffectMapOf(fh.gradRegion));
     if (key.empty()) return;
 
     const InspectorEffectsRegion region = fh.gradRegion;
@@ -3831,9 +5076,9 @@ static void InspectorHandleGradientClick(HWND hwnd,
                 if (profileIdx < 0 ||
                     profileIdx >= (int)g_cfg.profiles.size()) return;
                 DisplayProfile& p = g_cfg.profiles[(size_t)profileIdx];
-                ZoneConfig* z = InspectorFindZoneConfigMut(p, zoneId);
+                ZoneConfig* z = InspectorEffectTargetMut(p, zoneId);
                 if (!z) return;
-                const std::wstring k = InspectorEffectKeyFor(*z);
+                const std::wstring k = InspectorEffectKeyFor(p, *z, InspectorEffectMapOf(region));
                 if (k.empty()) return;
                 Editor_Undo_Begin(profileIdx);
                 bool created2 = false;
@@ -4018,9 +5263,9 @@ static void InspectorGradientDragArm(HWND hwnd, const InspectorFieldHit& fh,
         fh.profileIdx >= (int)g_cfg.profiles.size()) return;
     if (fh.gradRegion == InspectorEffectsRegion::None) return;
     DisplayProfile& pp = g_cfg.profiles[(size_t)fh.profileIdx];
-    ZoneConfig* zc = InspectorFindZoneConfigMut(pp, fh.zoneId);
+    ZoneConfig* zc = InspectorEffectTargetMut(pp, fh.zoneId);
     if (!zc) return;
-    const std::wstring key = InspectorEffectKeyFor(*zc);
+    const std::wstring key = InspectorEffectKeyFor(pp, *zc, InspectorEffectMapOf(fh.gradRegion));
     if (key.empty()) return;
     const ColorSpec* cs = InspectorFindRegionGradient(pp, key, fh.gradRegion);
     if (!cs) return;
@@ -4084,9 +5329,10 @@ static bool InspectorGradientDragMove(HWND hwnd, float px, float py)
     if (s_gradDrag.profileIdx < 0 ||
         s_gradDrag.profileIdx >= (int)g_cfg.profiles.size()) return true;
     DisplayProfile& pp = g_cfg.profiles[(size_t)s_gradDrag.profileIdx];
-    ZoneConfig* zc = InspectorFindZoneConfigMut(pp, s_gradDrag.zoneId);
+    ZoneConfig* zc = InspectorEffectTargetMut(pp, s_gradDrag.zoneId);
     if (!zc) return true;
-    const std::wstring key = InspectorEffectKeyFor(*zc);
+    const std::wstring key = InspectorEffectKeyFor(pp, *zc,
+                                                   InspectorEffectMapOf(s_gradDrag.region));
     if (key.empty()) return true;
     bool created = false;
     ColorSpec* cs = InspectorEnsureRegionGradient(pp, key,
@@ -4157,16 +5403,183 @@ static void InspectorGradientDragCaptureLost()
     }
 }
 
+// ─── Sliders ───────────────────────────────────────────────────────────────
+// The range each slider covers. Typing is limited the same way (owner, 2026-12-15); a value
+// past it already in the file still loads, with the knob at the end. A drag writes whole
+// pixels or whole percent.
+static constexpr float kShadowWidthSliderMaxPx = 64.0f;   // widest edge shadow a drag sets
+static constexpr float kWidgetGapMaxPx         = 256.0f;  // widest brand / clock gap typed
+static constexpr float kContainerSpacingMaxPx  = 256.0f;  // widest container gap / padding typed
+// Widest fade a drag sets: room above the 96 px default and the clock's carried-over 140.
+static constexpr float kFadeWidthSliderMaxPx   = 256.0f;
+// Widest edge fade typed on a brand / clock background (the fade stays inside the widget,
+// which the renderer also limits to its width).
+static constexpr float kBgFadeWidthMaxPx       = 256.0f;
+
+static float InspectorSliderMax(InspectorFieldId f)
+{
+    if (f == InspectorFieldId::ShadowWidth)   return kShadowWidthSliderMaxPx;
+    if (f == InspectorFieldId::FadeCardWidth) return kFadeWidthSliderMaxPx;
+    return 1.0f;
+}
+
+// Slider position 0..1 to the stored value: whole pixels for the widths, whole percent for
+// Strength and Opacity (0..1).
+static float InspectorSliderValueFrom01(InspectorFieldId f, float v01)
+{
+    v01 = std::clamp(v01, 0.0f, 1.0f);
+    if (f == InspectorFieldId::ShadowWidth || f == InspectorFieldId::FadeCardWidth)
+        return std::round(v01 * InspectorSliderMax(f));
+    return std::round(v01 * 100.0f) / 100.0f;
+}
+
+// Writes a slider value into the zone's shadow (Width, Strength) or overlay (Opacity),
+// creating the entry if the zone has none (a slider is only shown while its effect is on,
+// so it normally exists). Returns true if the stored value changed.
+static bool InspectorSliderApply(HWND hwnd, float px)
+{
+    if (s_sliderDrag.profileIdx < 0 ||
+        s_sliderDrag.profileIdx >= (int)g_cfg.profiles.size()) return false;
+    DisplayProfile& pp = g_cfg.profiles[(size_t)s_sliderDrag.profileIdx];
+    ZoneConfig* zc = InspectorEffectTargetMut(pp, s_sliderDrag.zoneId);
+    if (!zc) return false;
+    const std::wstring key = InspectorEffectKeyFor(pp, *zc,
+                                                   InspectorEffectMapOf(s_sliderDrag.field));
+    if (key.empty()) return false;
+    const float v = InspectorSliderValueFrom01(
+        s_sliderDrag.field, Editor_SliderValueAt(s_sliderDrag.track, px));
+
+    EffectsConfig* fx = InspectorEnsureEffects(pp);
+    float* slot = nullptr;
+    bool*  explicitFlag = nullptr;
+    bool   widgetCreated = false;   // a widget entry made now is a change even at the same value
+    if (s_sliderDrag.field == InspectorFieldId::OverlayOpacity) {
+        auto it = fx->regionOverlays.find(key);
+        if (it == fx->regionOverlays.end()) {
+            RegionOverlay ro;
+            ro.explicitConfig = true;
+            it = fx->regionOverlays.emplace(key, ro).first;
+            InspectorTraceOverrideCreated(s_sliderDrag.field, s_sliderDrag.profileIdx,
+                                          s_sliderDrag.zoneId, L"overlay");
+        }
+        slot = &it->second.opacity;
+        explicitFlag = &it->second.explicitConfig;
+    } else if (s_sliderDrag.field == InspectorFieldId::FadeCardWidth) {
+        RegionFade* rf = nullptr;
+        if (InspectorIsWidgetKey(s_sliderDrag.zoneId) &&
+            !InspectorFindZoneConfigMut(pp, s_sliderDrag.zoneId)) {
+            // The brand / clock fade: made from the shown values on the first change.
+            rf = InspectorWidgetFadeEnsure(pp, s_sliderDrag.zoneId, &widgetCreated);
+        } else {
+            auto it = fx->regionFades.find(key);
+            if (it == fx->regionFades.end()) {
+                RegionFade nf;
+                nf.explicitConfig = true;
+                nf.sideSet        = true;
+                it = fx->regionFades.emplace(key, nf).first;
+                widgetCreated = true;   // a new entry is a change even at the same width
+            }
+            rf = &it->second;
+        }
+        if (widgetCreated)
+            InspectorTraceOverrideCreated(s_sliderDrag.field, s_sliderDrag.profileIdx,
+                                          s_sliderDrag.zoneId, L"fade");
+        slot = &rf->width;
+        explicitFlag = &rf->explicitConfig;
+    } else if (InspectorIsWidgetKey(s_sliderDrag.zoneId) &&
+               !InspectorFindZoneConfigMut(pp, s_sliderDrag.zoneId)) {
+        // The brand / clock shadow: made from the shown values on the first change.
+        RegionShadow* rs = InspectorWidgetShadowEnsure(pp, s_sliderDrag.zoneId, &widgetCreated);
+        if (widgetCreated)
+            InspectorTraceOverrideCreated(s_sliderDrag.field, s_sliderDrag.profileIdx,
+                                          s_sliderDrag.zoneId, L"shadow");
+        slot = (s_sliderDrag.field == InspectorFieldId::ShadowWidth) ? &rs->width : &rs->alpha;
+        explicitFlag = &rs->explicitConfig;
+    } else {
+        auto it = fx->regionShadows.find(key);
+        if (it == fx->regionShadows.end()) {
+            RegionShadow rs;
+            rs.explicitConfig = true;
+            it = fx->regionShadows.emplace(key, rs).first;
+            InspectorTraceOverrideCreated(s_sliderDrag.field, s_sliderDrag.profileIdx,
+                                          s_sliderDrag.zoneId, L"shadow");
+        }
+        slot = (s_sliderDrag.field == InspectorFieldId::ShadowWidth) ? &it->second.width
+                                                                     : &it->second.alpha;
+        explicitFlag = &it->second.explicitConfig;
+    }
+    if (*slot == v && !widgetCreated) return false;
+    *slot = v;
+    *explicitFlag = true;
+    ApplyFullLayoutPipeline();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+static void InspectorSliderArm(HWND hwnd, const InspectorFieldHit& fh, float px)
+{
+    if (fh.profileIdx < 0 || fh.profileIdx >= (int)g_cfg.profiles.size()) return;
+    s_sliderDrag            = {};
+    s_sliderDrag.active     = true;
+    s_sliderDrag.field      = fh.field;
+    s_sliderDrag.profileIdx = fh.profileIdx;
+    s_sliderDrag.zoneId     = fh.zoneId;
+    s_sliderDrag.track      = fh.rect;
+    Editor_Undo_Begin(fh.profileIdx);
+    s_sliderDrag.changed = InspectorSliderApply(hwnd, px);
+    SetCapture(hwnd);
+}
+
+static bool InspectorSliderMove(HWND hwnd, float px)
+{
+    if (!s_sliderDrag.active) return false;
+    if (InspectorSliderApply(hwnd, px)) s_sliderDrag.changed = true;
+    return true;
+}
+
+static void InspectorSliderFinish()
+{
+    const InspectorSliderDrag d = s_sliderDrag;
+    s_sliderDrag = {};
+    if (d.changed) Editor_Undo_Commit(d.profileIdx, d.zoneId);
+    else           Editor_Undo_Abort();
+    InspectorTraceCommitExplicit(d.field, L"slider", d.profileIdx,
+                                 /*committed*/true, /*mutated*/d.changed,
+                                 /*noop*/!d.changed);
+}
+
+static bool InspectorSliderUp(HWND hwnd)
+{
+    if (!s_sliderDrag.active) return false;
+    InspectorSliderFinish();
+    if (GetCapture() == hwnd) ReleaseCapture();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+static void InspectorSliderCaptureLost()
+{
+    if (s_sliderDrag.active) InspectorSliderFinish();
+}
+
 // Largest value each numeric field accepts. Bigger input is clamped, so a slip
 // of the keyboard can't produce a window or font too large to work with.
 static float InspectorFieldMax(InspectorFieldId f)
 {
     switch (f) {
-        case InspectorFieldId::ShadowAlpha:
-        case InspectorFieldId::OverlayOpacity: return 1.0f;
-        case InspectorFieldId::FontSize:       return 400.0f;
-        case InspectorFieldId::FadeWidth:
-        case InspectorFieldId::ShadowWidth:    return 1000.0f;
+        // Shadow Strength is typed in percent (the file keeps alpha 0..1); Width up to the
+        // slider's end. Typing is limited the same way the sliders are.
+        case InspectorFieldId::ShadowAlpha:    return 100.0f;
+        case InspectorFieldId::ShadowWidth:    return kShadowWidthSliderMaxPx;
+        case InspectorFieldId::FadeCardWidth:  return kFadeWidthSliderMaxPx;
+        case InspectorFieldId::BgFadeWidth:    return kBgFadeWidthMaxPx;
+        case InspectorFieldId::OverlayOpacity: return 100.0f;   // percent, as Strength
+        case InspectorFieldId::FontSize:
+        case InspectorFieldId::ClockTextSize:  return 400.0f;
+        case InspectorFieldId::WidgetGap:      return kWidgetGapMaxPx;
+        case InspectorFieldId::ContainerGap:
+        case InspectorFieldId::ContainerPadding: return kContainerSpacingMaxPx;
+        case InspectorFieldId::FadeWidth:      return 1000.0f;
         case InspectorFieldId::ScrollSpeed:    return 4000.0f;
         case InspectorFieldId::SizeW:
         case InspectorFieldId::SizeH:          return 8192.0f;
@@ -4181,13 +5594,762 @@ static std::wstring InspectorNumberText(float v)
     return b;
 }
 
+// Typed brand / clock width. Same rules as the canvas drag (Editor_Chrome_OnLButtonUp):
+// whole pixels within [kEditorMinZonePx, strip width - the other chrome's width -
+// kEditorMinZonePx], one undo step, nothing stored when the width doesn't change, and the
+// logo reloaded because it is rasterized at the brand width.
+static bool InspectorCommitChromeWidth(HWND hwnd)
+{
+    const EditorChromeSel which = (s_edit.zoneId == kChromeKeyClock) ? EditorChromeSel::Clock
+                                                                      : EditorChromeSel::Brand;
+    if (!s_edit.bufferDirty) {
+        s_edit.primedForReplace = true;
+        InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+        return true;
+    }
+    float typed = 0.0f;
+    if (!InspectorParseNumber(s_edit.buffer, typed)) {
+        InspectorTraceCommit(s_edit.field, L"parse-failed", false, false, false);
+        return false;
+    }
+    // Editor_ChromeRect reads the active profile; an edit pinned to another one is stale.
+    DisplayProfile* p = Editor_ActiveProfileMut();
+    if (!p || s_edit.profileIdx != g_activeProfileIdx || !Editor_ChromeResizable(which)) {
+        InspectorTraceCommit(s_edit.field, L"chrome-width", false, false, false);
+        return false;
+    }
+    const D2D1_RECT_F cur = Editor_ChromeRect(which);
+    // At least the minimum; at most the strip less everything else on it at its smallest.
+    const float maxW = Editor_Size_WidgetMaxWidth(*p, which == EditorChromeSel::Brand
+                                                          ? StripWidget::Brand : StripWidget::Clock);
+    SizeClampWhy why = SizeClampWhy::None;
+    const float w = InspectorClampTypedSize(typed, kEditorMinZonePx, maxW, SizeClampWhy::Min,
+                                            SizeClampWhy::Rest, why);
+    s_edit.buffer = InspectorNumberText(w);   // show the value that was kept
+    s_edit.caret = s_edit.anchor = (int)s_edit.buffer.size();
+    s_edit.primedForReplace = true;
+    s_edit.bufferDirty      = false;
+    if (why != SizeClampWhy::None)
+        InspectorSetSizeNote(true, w, InspectorSizeNoteText(why, w, true, L"strip", L"on the strip"));
+    constexpr float kSameWidthPx = 0.5f;   // same "really changed" test as the drag
+    if (std::fabs(w - (cur.right - cur.left)) < kSameWidthPx) {
+        InspectorTraceCommit(s_edit.field, L"chrome-width", true, false, true);
+        return true;
+    }
+    const int profileIdx = s_edit.profileIdx;
+    Editor_Undo_Begin(profileIdx);
+    if (LayoutChild* item = FindStripWidget(*p, which == EditorChromeSel::Brand ? StripWidget::Brand
+                                                                                : StripWidget::Clock))
+        item->w = AxisSize::Fixed(w);
+    ApplyFullLayoutPipeline();
+    Editor_RefreshAfterEdit(hwnd);   // the logo is rasterized at the brand width; the window keeps its size
+    Editor_Undo_Commit(profileIdx, std::wstring{});
+    g_editorChromeSel = which;   // the rebuild leaves zone selection empty
+    InvalidateRect(hwnd, nullptr, FALSE);
+    InspectorTraceCommit(s_edit.field, L"chrome-width", true, true, false);
+    return true;
+}
+
+// Typed brand / clock height (shown while its Height is Fixed): whole pixels, at least the
+// minimum, at most the strip's height inside its padding. One undo step.
+static bool InspectorCommitChromeHeight(HWND hwnd)
+{
+    if (!s_edit.bufferDirty) {
+        s_edit.primedForReplace = true;
+        InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+        return true;
+    }
+    float typed = 0.0f;
+    DisplayProfile* p = Editor_ActiveProfileMut();
+    const bool clock = s_edit.zoneId == kChromeKeyClock;
+    LayoutChild* item = p ? FindStripWidget(*p, clock ? StripWidget::Clock : StripWidget::Brand) : nullptr;
+    if (!InspectorParseNumber(s_edit.buffer, typed) || !item || s_edit.profileIdx != g_activeProfileIdx) {
+        InspectorTraceCommit(s_edit.field, L"chrome-height", false, false, false);
+        return false;
+    }
+    const float maxH = ResolveWindowHeight() - (float)(p->strip.padTop + p->strip.padBottom);
+    SizeClampWhy why = SizeClampWhy::None;
+    const float h = InspectorClampTypedSize(typed, kEditorMinZonePx, maxH, SizeClampWhy::Min,
+                                            SizeClampWhy::Across, why);
+    s_edit.buffer = InspectorNumberText(h);
+    s_edit.caret = s_edit.anchor = (int)s_edit.buffer.size();
+    s_edit.primedForReplace = true;
+    s_edit.bufferDirty      = false;
+    if (why != SizeClampWhy::None)
+        InspectorSetSizeNote(false, h, InspectorSizeNoteText(why, h, false, L"strip", L"on the strip"));
+    if (item->h == AxisSize::Fixed(h)) {
+        InspectorTraceCommit(s_edit.field, L"chrome-height", true, false, true);
+        return true;
+    }
+    const int profileIdx = s_edit.profileIdx;
+    Editor_Undo_Begin(profileIdx);
+    item->h = AxisSize::Fixed(h);
+    InspectorWidgetEditEnd(hwnd, profileIdx, s_edit.zoneId, /*mutated=*/true, /*fonts=*/false);
+    InspectorTraceCommit(s_edit.field, L"chrome-height", true, true, false);
+    return true;
+}
+
+// Typed share of a Fill item along its container ({"fill": n}; 1 is written "fill"). Kept to
+// three decimals, more than 0. One undo step.
+static constexpr float kFillWeightDecimals = 1000.0f;
+static constexpr float kFillWeightMin      = 0.001f;
+static bool InspectorCommitFillWeight(HWND hwnd)
+{
+    if (!s_edit.bufferDirty) {
+        s_edit.primedForReplace = true;
+        InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+        return true;
+    }
+    DisplayProfile& pp = g_cfg.profiles[(size_t)s_edit.profileIdx];
+    const int idx = s_edit.zoneId.empty() ? g_editorSelectIdx
+                                          : InspectorResolveRectIdx(pp, s_edit.zoneId);
+    float typed = 0.0f;
+    const bool parsed = InspectorParseNumber(s_edit.buffer, typed);
+    const float w = std::round(typed * kFillWeightDecimals) / kFillWeightDecimals;
+    if (!parsed || w < kFillWeightMin || idx < 0 || idx >= (int)pp.debugRects.size() ||
+        !pp.debugRects[(size_t)idx].editChild || !pp.debugRects[(size_t)idx].editParent) {
+        InspectorTraceCommit(s_edit.field, L"fill-weight", false, false, false);
+        InspectorTriggerFieldFlash(s_edit.field, s_edit.profileIdx, s_edit.zoneId, hwnd);
+        return false;
+    }
+    const LayoutDebugRect& sd = pp.debugRects[(size_t)idx];
+    AxisSize& m = MainSize(*sd.editChild, sd.editParent->type);
+    s_edit.buffer = InspectorNumberText(w);
+    s_edit.caret = s_edit.anchor = (int)s_edit.buffer.size();
+    s_edit.primedForReplace = true;
+    s_edit.bufferDirty      = false;
+    if (!IsLinearLayout(sd.editParent->type) || !m.IsFill() || m.value == w) {
+        InspectorTraceCommit(s_edit.field, L"fill-weight", true, false, true);
+        return true;
+    }
+    const std::wstring zoneId = s_edit.zoneId;
+    Editor_Undo_Begin(s_edit.profileIdx);
+    m = AxisSize::Fill(w);
+    ApplyFullLayoutPipeline();
+    Editor_Undo_Commit(s_edit.profileIdx, zoneId);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    InspectorTraceCommit(s_edit.field, L"fill-weight", true, true, false);
+    return true;
+}
+
+// ─── Brand / clock panel commits ───────────────────────────────────────────
+// Each is one undo step on the active layout. A key absent from the file is set only when the
+// value really changes (choosing what is already shown changes nothing), so untouched
+// layouts save as they were.
+
+static constexpr float kClockTextMinPx = 6.0f;   // smallest clock text a typed size keeps
+
+static EditorChromeSel InspectorWidgetOf(const std::wstring& zoneId)
+{
+    return zoneId == kChromeKeyClock ? EditorChromeSel::Clock : EditorChromeSel::Brand;
+}
+
+// Ends a widget edit begun with Editor_Undo_Begin: recompile, rebuild the strip's text
+// formats when the clock's text changed, push the undo step, keep the widget selected.
+static void InspectorWidgetEditEnd(HWND hwnd, int profileIdx, const std::wstring& zoneId,
+                                   bool mutated, bool fonts)
+{
+    if (!mutated) { Editor_Undo_Abort(); return; }
+    ApplyFullLayoutPipeline();
+    if (fonts) Editor_RefreshAfterEdit(hwnd);   // the window keeps its size
+    Editor_Undo_Commit(profileIdx, std::wstring{});
+    g_editorChromeSel = InspectorWidgetOf(zoneId);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Side, 12 / 24 hour, Seconds and Weight: a click on a choice (or the Weight menu).
+static void InspectorCommitWidgetChoice(HWND hwnd, InspectorFieldId field, int profileIdx,
+                                        const std::wstring& zoneId, int cmd)
+{
+    if (cmd <= 0 || profileIdx < 0 || profileIdx >= (int)g_cfg.profiles.size()) return;
+    DisplayProfile& p = g_cfg.profiles[(size_t)profileIdx];
+    const bool isClock = (zoneId == kChromeKeyClock);
+    Editor_Undo_Begin(profileIdx);
+    bool mutated = false;
+    bool fonts   = false;
+    switch (field) {
+        case InspectorFieldId::WidgetSide: {
+            const WidgetSide want = (cmd == 2) ? WidgetSide::Right : WidgetSide::Left;
+            WidgetSide& side = isClock ? p.clockChrome.side : p.brandChrome.side;
+            if (side != want) {
+                side = want;
+                Editor_Widget_MoveToSide(p, isClock ? StripWidget::Clock : StripWidget::Brand);
+                mutated = true;
+            }
+            break;
+        }
+        case InspectorFieldId::ClockHours: {
+            const int want = (cmd == 24) ? 24 : 12;
+            if (p.clockChrome.hours != want) {
+                p.clockChrome.hours = want; p.clockChrome.hoursSet = true; mutated = true;
+            }
+            break;
+        }
+        case InspectorFieldId::ClockSeconds: {
+            const bool want = (cmd == 2);
+            if (p.clockChrome.seconds != want) {
+                p.clockChrome.seconds = want; p.clockChrome.secondsSet = true; mutated = true;
+            }
+            break;
+        }
+        case InspectorFieldId::ClockTextWeight: {
+            if (cmd > kClockWeightCount) break;
+            const DWRITE_FONT_WEIGHT want = kClockWeights[cmd - 1].weight;
+            if (p.typography.clock.weight != want) {
+                p.typography.clock.weight = want; mutated = true; fonts = true;
+            }
+            break;
+        }
+        default: break;
+    }
+    InspectorWidgetEditEnd(hwnd, profileIdx, zoneId, mutated, fonts);
+    InspectorTraceCommitExplicit(field, L"widget", profileIdx,
+                                 /*committed*/true, mutated, /*noop*/!mutated);
+}
+
+// Typed Gap (brand.margin_right / clock.margin_left) and clock text Size
+// (typography.roles.clock.size): whole pixels.
+static bool InspectorCommitWidgetNumber(HWND hwnd)
+{
+    if (!s_edit.bufferDirty) {
+        s_edit.primedForReplace = true;
+        InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+        return true;
+    }
+    float typed = 0.0f;
+    if (!InspectorParseNumber(s_edit.buffer, typed) || typed < 0.0f) {
+        InspectorTraceCommit(s_edit.field, L"parse-failed", false, false, false);
+        InspectorTriggerFieldFlash(s_edit.field, s_edit.profileIdx, s_edit.zoneId, hwnd);
+        return false;
+    }
+    DisplayProfile& p = g_cfg.profiles[(size_t)s_edit.profileIdx];
+    const bool isClock = (s_edit.zoneId == kChromeKeyClock);
+    const bool isSize  = (s_edit.field == InspectorFieldId::ClockTextSize);
+    const float minV   = isSize ? kClockTextMinPx : 0.0f;
+    const float v = std::round(std::clamp(typed, minV, InspectorFieldMax(s_edit.field)));
+    s_edit.buffer = InspectorNumberText(v);   // show the value that was kept
+    s_edit.caret = s_edit.anchor = (int)s_edit.buffer.size();
+    s_edit.primedForReplace = true;
+    s_edit.bufferDirty      = false;
+
+    const int profileIdx = s_edit.profileIdx;
+    Editor_Undo_Begin(profileIdx);
+    bool mutated = false;
+    if (isSize) {
+        if (p.typography.clock.size != v) { p.typography.clock.size = v; mutated = true; }
+    } else if (isClock) {
+        if (EffectiveClockGap(p) != v) { p.clockGap = v; p.hasClockGap = true; mutated = true; }
+    } else {
+        if (EffectiveBrandGap(p) != v) { p.brandGap = v; p.hasBrandGap = true; mutated = true; }
+    }
+    InspectorWidgetEditEnd(hwnd, profileIdx, s_edit.zoneId, mutated, isSize);
+    InspectorTraceCommit(s_edit.field, L"widget", true, mutated, !mutated);
+    return true;
+}
+
+// Typed Shadow Width (pixels) / Strength (percent) on the brand or clock card.
+static bool InspectorCommitWidgetShadowNum(HWND hwnd)
+{
+    if (!s_edit.bufferDirty) {
+        s_edit.primedForReplace = true;
+        InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+        return true;
+    }
+    float typed = 0.0f;
+    if (!InspectorParseNumber(s_edit.buffer, typed) || typed < 0.0f) {
+        InspectorTraceCommit(s_edit.field, L"parse-failed", false, false, false);
+        InspectorTriggerFieldFlash(s_edit.field, s_edit.profileIdx, s_edit.zoneId, hwnd);
+        return false;
+    }
+    DisplayProfile& p = g_cfg.profiles[(size_t)s_edit.profileIdx];
+    const bool isWidth = (s_edit.field == InspectorFieldId::ShadowWidth);
+    const float shownV = std::round(std::min(typed, InspectorFieldMax(s_edit.field)));
+    const float v      = isWidth ? shownV : shownV / 100.0f;
+    s_edit.buffer = InspectorNumberText(shownV);
+    s_edit.caret = s_edit.anchor = (int)s_edit.buffer.size();
+    s_edit.primedForReplace = true;
+    s_edit.bufferDirty      = false;
+
+    const LayoutCompile::WidgetShadow shown = InspectorWidgetShadow(p, s_edit.zoneId);
+    if ((isWidth ? shown.width : shown.alpha) == v) {
+        InspectorTraceCommit(s_edit.field, L"widget-shadow", true, false, true);
+        return true;
+    }
+    const int profileIdx = s_edit.profileIdx;
+    Editor_Undo_Begin(profileIdx);
+    bool created = false;
+    RegionShadow* rs = InspectorWidgetShadowEnsure(p, s_edit.zoneId, &created);
+    if (isWidth) rs->width = v;
+    else         rs->alpha = v;
+    if (created) InspectorTraceOverrideCreated(s_edit.field, profileIdx, s_edit.zoneId, L"shadow");
+    InspectorWidgetEditEnd(hwnd, profileIdx, s_edit.zoneId, /*mutated*/true, /*fonts*/false);
+    InspectorTraceCommit(s_edit.field, L"widget-shadow", true, true, false);
+    return true;
+}
+
+// Parses a typed effect number (whole units, at most the field's maximum) and shows the kept
+// value in the field. False (with a flash) when it isn't a number.
+static bool InspectorTakeTypedEffectNumber(HWND hwnd, float* out)
+{
+    float typed = 0.0f;
+    if (!InspectorParseNumber(s_edit.buffer, typed) || typed < 0.0f) {
+        InspectorTraceCommit(s_edit.field, L"parse-failed", false, false, false);
+        InspectorTriggerFieldFlash(s_edit.field, s_edit.profileIdx, s_edit.zoneId, hwnd);
+        return false;
+    }
+    *out = std::round(std::min(typed, InspectorFieldMax(s_edit.field)));
+    s_edit.buffer = InspectorNumberText(*out);
+    s_edit.caret = s_edit.anchor = (int)s_edit.buffer.size();
+    s_edit.primedForReplace = true;
+    s_edit.bufferDirty      = false;
+    return true;
+}
+
+// Typed Fade width, on a zone, the brand or the clock. A zone with no fade gets one (on, at
+// the right edge); the brand / clock entry is made from the shown values. One undo step.
+static bool InspectorCommitFadeWidth(HWND hwnd)
+{
+    if (!s_edit.bufferDirty) {
+        s_edit.primedForReplace = true;
+        InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+        return true;
+    }
+    float v = 0.0f;
+    if (!InspectorTakeTypedEffectNumber(hwnd, &v)) return false;
+    const int profileIdx = s_edit.profileIdx;
+    DisplayProfile& p = g_cfg.profiles[(size_t)profileIdx];
+    const bool widget = InspectorIsWidgetKey(s_edit.zoneId) &&
+                        !InspectorFindZoneConfigMut(p, s_edit.zoneId);
+    if (widget) {
+        if (InspectorWidgetFade(p, s_edit.zoneId).width == v) {
+            InspectorTraceCommit(s_edit.field, L"fade", true, false, true);
+            return true;
+        }
+        Editor_Undo_Begin(profileIdx);
+        bool created = false;
+        RegionFade* rf = InspectorWidgetFadeEnsure(p, s_edit.zoneId, &created);
+        rf->width = v;
+        if (created) InspectorTraceOverrideCreated(s_edit.field, profileIdx, s_edit.zoneId, L"fade");
+        InspectorWidgetEditEnd(hwnd, profileIdx, s_edit.zoneId, /*mutated*/true, /*fonts*/false);
+        InspectorTraceCommit(s_edit.field, L"fade", true, true, false);
+        return true;
+    }
+    ZoneConfig* zc = InspectorFindZoneConfigMut(p, s_edit.zoneId);
+    const std::wstring key = zc ? InspectorEffectKeyFor(p, *zc, InspectorEffectMap::Fade)
+                                : std::wstring{};
+    if (key.empty()) {
+        InspectorTraceCommit(s_edit.field, L"fade", false, false, false);
+        return false;
+    }
+    if (p.effects) {
+        auto it = p.effects->regionFades.find(key);
+        if (it != p.effects->regionFades.end() && it->second.width == v) {
+            InspectorTraceCommit(s_edit.field, L"fade", true, false, true);
+            return true;
+        }
+    }
+    Editor_Undo_Begin(profileIdx);
+    EffectsConfig* fx = InspectorEnsureEffects(p);
+    auto it = fx->regionFades.find(key);
+    if (it == fx->regionFades.end()) {
+        RegionFade rf;
+        rf.sideSet = true;
+        it = fx->regionFades.emplace(key, rf).first;
+        InspectorTraceOverrideCreated(s_edit.field, profileIdx, s_edit.zoneId, L"fade");
+    }
+    it->second.explicitConfig = true;
+    it->second.width          = v;
+    const std::wstring zoneId = s_edit.zoneId;
+    ApplyFullLayoutPipeline();
+    Editor_Undo_Commit(profileIdx, zoneId);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    InspectorTraceCommit(s_edit.field, L"fade", true, true, false);
+    return true;
+}
+
+// Typed Opacity on the brand / clock Overlay card (percent; the file keeps 0..1). The card
+// shows its body only while an overlay exists, so the entry is there. One undo step.
+static bool InspectorCommitWidgetOverlayOpacity(HWND hwnd)
+{
+    if (!s_edit.bufferDirty) {
+        s_edit.primedForReplace = true;
+        InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+        return true;
+    }
+    float pct = 0.0f;
+    if (!InspectorTakeTypedEffectNumber(hwnd, &pct)) return false;
+    const float v = pct / 100.0f;
+    const int profileIdx = s_edit.profileIdx;
+    DisplayProfile& p = g_cfg.profiles[(size_t)profileIdx];
+    RegionOverlay* ro = nullptr;
+    if (EffectsConfig* fx = p.effects.get()) {
+        auto it = fx->regionOverlays.find(s_edit.zoneId);
+        if (it != fx->regionOverlays.end()) ro = &it->second;
+    }
+    if (!ro) {
+        InspectorTraceCommit(s_edit.field, L"effects-num", false, false, false);
+        return false;
+    }
+    if (ro->opacity == v) {
+        InspectorTraceCommit(s_edit.field, L"effects-num", true, false, true);
+        return true;
+    }
+    Editor_Undo_Begin(profileIdx);
+    ro->opacity        = v;
+    ro->explicitConfig = true;
+    InspectorWidgetEditEnd(hwnd, profileIdx, s_edit.zoneId, /*mutated*/true, /*fonts*/false);
+    InspectorTraceCommit(s_edit.field, L"effects-num", true, true, false);
+    return true;
+}
+
+// A zone Fade card's Edge choice: cmd 1 = left, 2 = right, 3 = both. A zone with no fade
+// gets one (on, the default width). The side is written out. One undo step.
+static void InspectorCommitFadeSide(HWND hwnd, int profileIdx, const std::wstring& zoneId,
+                                    int cmd)
+{
+    if (cmd < 1 || cmd > 3 || profileIdx < 0 || profileIdx >= (int)g_cfg.profiles.size())
+        return;
+    DisplayProfile& p = g_cfg.profiles[(size_t)profileIdx];
+    ZoneConfig* zc = InspectorFindZoneConfigMut(p, zoneId);
+    const std::wstring key = zc ? InspectorEffectKeyFor(p, *zc, InspectorEffectMap::Fade)
+                                : std::wstring{};
+    if (key.empty()) {
+        InspectorTraceCommitExplicit(InspectorFieldId::FadeSide, L"fade", profileIdx,
+                                     false, false, false);
+        return;
+    }
+    const FadeSide want = cmd == 1 ? FadeSide::Left : cmd == 2 ? FadeSide::Right : FadeSide::Both;
+    Editor_Undo_Begin(profileIdx);
+    EffectsConfig* fx = InspectorEnsureEffects(p);
+    bool mutated = false;
+    auto it = fx->regionFades.find(key);
+    if (it == fx->regionFades.end()) {
+        RegionFade rf;
+        rf.explicitConfig = true;
+        rf.side           = want;
+        rf.sideSet        = true;
+        fx->regionFades[key] = rf;
+        InspectorTraceOverrideCreated(InspectorFieldId::FadeSide, profileIdx, zoneId, L"fade");
+        mutated = true;
+    } else if (it->second.side != want || !it->second.sideSet) {
+        it->second.side           = want;
+        it->second.sideSet        = true;
+        it->second.explicitConfig = true;
+        mutated = true;
+    }
+    if (!mutated) {
+        Editor_Undo_Abort();
+        InspectorTraceCommitExplicit(InspectorFieldId::FadeSide, L"fade", profileIdx,
+                                     true, false, true);
+        return;
+    }
+    ApplyFullLayoutPipeline();
+    Editor_Undo_Commit(profileIdx, zoneId);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    InspectorTraceCommitExplicit(InspectorFieldId::FadeSide, L"fade", profileIdx,
+                                 true, true, false);
+}
+
+// The brand's / clock's background entry (effects.regions.<key>.background), which the
+// Background card's Edge fade row edits; it exists while the row shows.
+static RegionBackground* InspectorWidgetBgMut(DisplayProfile& p, const std::wstring& key)
+{
+    if (!InspectorIsWidgetKey(key) || InspectorFindZoneConfigMut(p, key) || !p.effects)
+        return nullptr;
+    auto it = p.effects->regionBackgrounds.find(key);
+    return it == p.effects->regionBackgrounds.end() ? nullptr : &it->second;
+}
+
+// Sets a widget background's edge fade; one undo step. A width above 0 set while the fade is
+// off turns it on toward the content (the inner edge, which follows Side); turning it on with
+// no width gives it the default width.
+static void InspectorSetBgFade(HWND hwnd, InspectorFieldId field, int profileIdx,
+                               const std::wstring& zoneId, bool setEdge, BgFadeEdge edge,
+                               bool setWidth, float width)
+{
+    if (profileIdx < 0 || profileIdx >= (int)g_cfg.profiles.size()) return;
+    DisplayProfile& p = g_cfg.profiles[(size_t)profileIdx];
+    RegionBackground* rb = InspectorWidgetBgMut(p, zoneId);
+    if (!rb) {
+        InspectorTraceCommitExplicit(field, L"bg-fade", profileIdx, false, false, false);
+        return;
+    }
+    BgFadeEdge newEdge  = setEdge ? edge : rb->fadeEdge;
+    float      newWidth = setWidth ? width : rb->fadeWidth;
+    if (setWidth && newWidth > 0.0f && newEdge == BgFadeEdge::Off)
+        newEdge = InspectorWidgetFacesRight(p, zoneId) ? BgFadeEdge::Right : BgFadeEdge::Left;
+    if (setEdge && newEdge != BgFadeEdge::Off && newWidth <= 0.0f)
+        newWidth = kDefaultBgFadeWidth;
+    if (newEdge == rb->fadeEdge && newWidth == rb->fadeWidth) {
+        InspectorTraceCommitExplicit(field, L"bg-fade", profileIdx, true, false, true);
+        return;
+    }
+    Editor_Undo_Begin(profileIdx);
+    rb->fadeEdge       = newEdge;
+    rb->fadeWidth      = newWidth;
+    rb->explicitConfig = true;
+    InspectorWidgetEditEnd(hwnd, profileIdx, zoneId, /*mutated*/true, /*fonts*/false);
+    InspectorTraceCommitExplicit(field, L"bg-fade", profileIdx, true, true, false);
+}
+
+// A click on an Edge fade choice (cmd kBgFadeCmd*) or a quick width (cmd = the pixels).
+static void InspectorCommitBgFade(HWND hwnd, InspectorFieldId field, int profileIdx,
+                                  const std::wstring& zoneId, int cmd)
+{
+    if (field == InspectorFieldId::BgFadeWidthQuick) {
+        if (cmd < 0) return;
+        InspectorSetBgFade(hwnd, field, profileIdx, zoneId, false, BgFadeEdge::Off, true,
+                           (float)cmd);
+        return;
+    }
+    BgFadeEdge edge;
+    switch (cmd) {
+        case kBgFadeCmdOff:   edge = BgFadeEdge::Off;   break;
+        case kBgFadeCmdLeft:  edge = BgFadeEdge::Left;  break;
+        case kBgFadeCmdRight: edge = BgFadeEdge::Right; break;
+        case kBgFadeCmdBoth:  edge = BgFadeEdge::Both;  break;
+        default:              return;
+    }
+    InspectorSetBgFade(hwnd, field, profileIdx, zoneId, true, edge, false, 0.0f);
+}
+
+// The typed Width under Edge fade: whole pixels, at most kBgFadeWidthMaxPx.
+static bool InspectorCommitBgFadeWidthTyped(HWND hwnd)
+{
+    if (!s_edit.bufferDirty) {
+        s_edit.primedForReplace = true;
+        InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+        return true;
+    }
+    float v = 0.0f;
+    if (!InspectorTakeTypedEffectNumber(hwnd, &v)) return false;
+    InspectorSetBgFade(hwnd, InspectorFieldId::BgFadeWidth, s_edit.profileIdx, s_edit.zoneId,
+                       false, BgFadeEdge::Off, true, v);
+    return true;
+}
+
+// Gradient editor typed-edit commit (Part 1). Targets the effects region's gradient
+// (resolved via s_edit.gradRegion + s_edit.gradStopIdx) rather than the debugRect.
+// GradAngle normalizes to [0,360); GradStopPos sets position and re-sorts the ramp;
+// GradStopOpacity sets the stop alpha. Same effects-override + undo path as the click
+// controls; drafty until Ctrl+S.
+static bool InspectorFieldIsGradientTyped(InspectorFieldId f)
+{
+    return f == InspectorFieldId::GradStopPos || f == InspectorFieldId::GradStopOpacity ||
+           f == InspectorFieldId::GradAngle;
+}
+static bool InspectorCommitGradientField(HWND hwnd, DisplayProfile& pp)
+{
+    ZoneConfig* zc = InspectorEffectTargetMut(pp, s_edit.zoneId);
+    if (!zc) return false;
+    const std::wstring key = InspectorEffectKeyFor(pp, *zc,
+                                                   InspectorEffectMapOf(s_edit.gradRegion));
+    if (key.empty()) return false;
+
+    wchar_t* endp = nullptr;
+    const float typed = wcstof(s_edit.buffer.c_str(), &endp);
+    if (endp == s_edit.buffer.c_str()) {   // non-numeric → reject + flash
+        InspectorTriggerFieldFlash(s_edit.field, s_edit.profileIdx,
+                                   s_edit.zoneId, hwnd);
+        return false;
+    }
+
+    Editor_Undo_Begin(s_edit.profileIdx);
+    bool created = false;
+    ColorSpec* cs = InspectorEnsureRegionGradient(pp, key,
+                                                  s_edit.gradRegion,
+                                                  &created);
+    if (!cs || !cs->isGradient) { Editor_Undo_Abort(); return false; }
+
+    bool mutated = false;
+    if (s_edit.field == InspectorFieldId::GradAngle) {
+        float a = std::fmod(typed, 360.0f);
+        if (a < 0.0f) a += 360.0f;
+        if (cs->gradAngle != a) { cs->gradAngle = a; mutated = true; }
+    } else if (s_edit.gradStopIdx >= 0 &&
+               s_edit.gradStopIdx < (int)cs->gradStops.size()) {
+        auto& stop = cs->gradStops[(size_t)s_edit.gradStopIdx];
+        if (s_edit.field == InspectorFieldId::GradStopPos) {
+            const float pos = std::clamp(typed / 100.0f, 0.0f, 1.0f);
+            if (stop.position != pos) {
+                stop.position = pos;
+                Gradient_SortStops(*cs);  // ramp may reorder
+                mutated = true;
+            }
+        } else {  // GradStopOpacity
+            const float al = std::clamp(typed / 100.0f, 0.0f, 1.0f);
+            if (stop.color.a != al) { stop.color.a = al; mutated = true; }
+        }
+    }
+
+    const int          committedProfile = s_edit.profileIdx;
+    const std::wstring committedZone     = s_edit.zoneId;
+    if (!mutated) {
+        Editor_Undo_Abort();
+        Editor_Inspector_CancelEdit();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return true;
+    }
+    if (created) {
+        InspectorTraceOverrideCreated(
+            s_edit.field, committedProfile, committedZone,
+            s_edit.gradRegion == InspectorEffectsRegion::Background
+                ? L"background" : L"overlay");
+    }
+    Editor_Inspector_CancelEdit();
+    ApplyFullLayoutPipeline();
+    Editor_Undo_Commit(committedProfile, committedZone);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+void Editor_Inspector_EditBrandText(HWND hwnd)
+{
+    const DisplayProfile* p = Editor_ActiveProfileMut();
+    if (!p) return;
+    Editor_Inspector_RevealSection(L"chrome.text");
+    if (s_edit.field != InspectorFieldId::None) Editor_Inspector_FlushOnFocusChange(hwnd);
+    const std::wstring shown = p->brandChrome.text.empty() ? std::wstring(kDefaultBrandText)
+                                                           : p->brandChrome.text;
+    InspectorEnterFieldEdit(InspectorFieldId::BrandText, shown.c_str(), g_activeProfileIdx,
+                            kChromeKeyBrand);
+    s_edit.anchor = 0;                              // the whole text selected:
+    s_edit.caret  = (int)s_edit.buffer.size();      // typing replaces it
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void Editor_Inspector_EditZoneName(HWND hwnd, const std::wstring& zoneId)
+{
+    DisplayProfile* p = Editor_ActiveProfileMut();
+    if (!p) return;
+    const ZoneConfig* zc = InspectorFindZoneConfigMut(*p, zoneId);
+    if (!zc) return;
+    Editor_Inspector_RevealSection(InspectorSectionKeys::kIdentity);
+    if (s_edit.field != InspectorFieldId::None) Editor_Inspector_FlushOnFocusChange(hwnd);
+    InspectorEnterFieldEdit(InspectorFieldId::RoleId, zc->role.c_str(), g_activeProfileIdx,
+                            zoneId);
+    s_edit.anchor = 0;                              // the whole name selected:
+    s_edit.caret  = (int)s_edit.buffer.size();      // typing replaces it
+    if (Editor_InspectorTraceEnabled()) {
+        wchar_t tb[160];
+        _snwprintf_s(tb, _TRUNCATE, L"[inspector] name-ready zone=\"%ls\" name=\"%ls\" anchor=%d caret=%d\n",
+                     zoneId.c_str(), s_edit.buffer.c_str(), s_edit.anchor, s_edit.caret);
+        Editor_InspectorTrace(tb);
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Typed brand text (brand_chrome.text). One undo step; nothing stored when it doesn't
+// change. Empty, or the default text itself, stores nothing (the key stays absent). The
+// layout file writes strings as they are, so quotes, backslashes and control characters
+// are left out. Spaces at either end are trimmed.
+static bool InspectorCommitBrandText(HWND hwnd)
+{
+    if (!s_edit.bufferDirty) {
+        s_edit.primedForReplace = true;
+        InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+        return true;
+    }
+    DisplayProfile* p = Editor_ActiveProfileMut();
+    if (!p || s_edit.profileIdx != g_activeProfileIdx) {
+        InspectorTraceCommit(s_edit.field, L"brand-text", false, false, false);
+        return false;
+    }
+    std::wstring t;
+    for (wchar_t c : s_edit.buffer)
+        if (c != L'"' && c != L'\\' && c >= L' ') t.push_back(c);
+    const size_t a = t.find_first_not_of(L' ');
+    t = (a == std::wstring::npos) ? std::wstring() : t.substr(a, t.find_last_not_of(L' ') - a + 1);
+    if (t == kDefaultBrandText) t.clear();
+    s_edit.buffer = t.empty() ? std::wstring(kDefaultBrandText) : t;   // show what was kept
+    s_edit.caret = s_edit.anchor = (int)s_edit.buffer.size();
+    s_edit.primedForReplace = true;
+    s_edit.bufferDirty      = false;
+    if (p->brandChrome.text == t) {
+        InspectorTraceCommit(s_edit.field, L"brand-text", true, false, true);
+        return true;
+    }
+    const int profileIdx = s_edit.profileIdx;
+    Editor_Undo_Begin(profileIdx);
+    p->brandChrome.text = t;
+    ApplyFullLayoutPipeline();
+    Editor_Undo_Commit(profileIdx, std::wstring{});
+    g_editorChromeSel = EditorChromeSel::Brand;   // the rebuild leaves zone selection empty
+    InvalidateRect(hwnd, nullptr, FALSE);
+    InspectorTraceCommit(s_edit.field, L"brand-text", true, true, false);
+    return true;
+}
+
+// Typed Gap or Padding on the selected container or the strip: whole pixels, 0 up to
+// kContainerSpacingMaxPx. The field stays focused, as other typed numbers do.
+static bool InspectorCommitContainerSpacing(HWND hwnd)
+{
+    if (!s_edit.bufferDirty) {
+        s_edit.primedForReplace = true;
+        InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+        return true;
+    }
+    float typed = 0.0f;
+    if (!InspectorParseNumber(s_edit.buffer, typed) || typed < 0.0f) {
+        InspectorTraceCommit(s_edit.field, L"parse-failed", false, false, false);
+        InspectorTriggerFieldFlash(s_edit.field, s_edit.profileIdx, s_edit.zoneId, hwnd);
+        return false;
+    }
+    const int v = (int)std::round(std::clamp(typed, 0.0f, InspectorFieldMax(s_edit.field)));
+    s_edit.buffer = InspectorNumberText((float)v);   // show the value that was kept
+    s_edit.caret = s_edit.anchor = (int)s_edit.buffer.size();
+    s_edit.primedForReplace = true;
+    s_edit.bufferDirty      = false;
+    const auto version = Editor_Undo_Version();
+    if (s_edit.field == InspectorFieldId::ContainerGap)
+        Editor_SetContainerGap(hwnd, g_editorSelectIdx, v, /*typed=*/true);
+    else
+        Editor_SetContainerPadding(hwnd, g_editorSelectIdx, v, /*typed=*/true);
+    const bool mutated = Editor_Undo_Version() != version;
+    InspectorTraceCommit(s_edit.field, L"container", true, mutated, !mutated);
+    return true;
+}
+
 static bool InspectorCommitFocusedField(HWND hwnd)
 {
     if (s_edit.field == InspectorFieldId::None) return false;
 
     if (s_edit.profileIdx < 0 ||
         s_edit.profileIdx >= (int)g_cfg.profiles.size()) return false;
+    // Brand / clock aren't layout rects, so they skip the rect resolution below.
+    if (s_edit.field == InspectorFieldId::ChromeWidth) return InspectorCommitChromeWidth(hwnd);
+    if (s_edit.field == InspectorFieldId::ChromeHeight) return InspectorCommitChromeHeight(hwnd);
+    if (s_edit.field == InspectorFieldId::FillWeight)  return InspectorCommitFillWeight(hwnd);
+    if (s_edit.field == InspectorFieldId::BrandText)   return InspectorCommitBrandText(hwnd);
+    if (InspectorIsWidgetKey(s_edit.zoneId) &&
+        !InspectorFindZoneConfigMut(g_cfg.profiles[(size_t)s_edit.profileIdx], s_edit.zoneId)) {
+        if (s_edit.field == InspectorFieldId::WidgetGap ||
+            s_edit.field == InspectorFieldId::ClockTextSize)
+            return InspectorCommitWidgetNumber(hwnd);
+        if (s_edit.field == InspectorFieldId::ShadowWidth ||
+            s_edit.field == InspectorFieldId::ShadowAlpha)
+            return InspectorCommitWidgetShadowNum(hwnd);
+        if (s_edit.field == InspectorFieldId::OverlayOpacity)
+            return InspectorCommitWidgetOverlayOpacity(hwnd);
+        if (s_edit.field == InspectorFieldId::BgFadeWidth)
+            return InspectorCommitBgFadeWidthTyped(hwnd);
+    }
+    // The Fade card's width: the same commit on a zone, the brand and the clock.
+    if (s_edit.field == InspectorFieldId::FadeCardWidth) return InspectorCommitFadeWidth(hwnd);
+    if (s_edit.field == InspectorFieldId::ContainerGap ||
+        s_edit.field == InspectorFieldId::ContainerPadding) return InspectorCommitContainerSpacing(hwnd);
     DisplayProfile& pp = g_cfg.profiles[(size_t)s_edit.profileIdx];
+    // The brand's and clock's Background / Overlay cards: their gradient fields have no
+    // layout rect either.
+    if (InspectorIsWidgetKey(s_edit.zoneId) && !InspectorFindZoneConfigMut(pp, s_edit.zoneId) &&
+        InspectorFieldIsGradientTyped(s_edit.field)) {
+        if (!s_edit.bufferDirty) {
+            s_edit.primedForReplace = true;
+            InspectorTraceCommit(s_edit.field, L"no-edit", true, false, true);
+            return true;
+        }
+        return InspectorCommitGradientField(hwnd, pp);
+    }
 
     // Resolve which debugRect the edit lands on. Containers have empty
     // zoneId (they aren't bound to a ZoneConfig), so InspectorResolveRectIdx
@@ -4253,76 +6415,8 @@ static bool InspectorCommitFocusedField(HWND hwnd)
         return true;
     }
 
-    // Gradient editor typed-edit commit (Part 1). Targets the effects region's gradient
-    // (resolved via s_edit.gradRegion + s_edit.gradStopIdx) rather than the debugRect.
-    // GradAngle normalizes to [0,360); GradStopPos sets position and re-sorts the ramp;
-    // GradStopOpacity sets the stop alpha. Same effects-override + undo path as the click
-    // controls; drafty until Ctrl+S.
-    if (s_edit.field == InspectorFieldId::GradStopPos     ||
-        s_edit.field == InspectorFieldId::GradStopOpacity ||
-        s_edit.field == InspectorFieldId::GradAngle)
-    {
-        ZoneConfig* zc = InspectorFindZoneConfigMut(pp, s_edit.zoneId);
-        if (!zc) return false;
-        const std::wstring key = InspectorEffectKeyFor(*zc);
-        if (key.empty()) return false;
-
-        wchar_t* endp = nullptr;
-        const float typed = wcstof(s_edit.buffer.c_str(), &endp);
-        if (endp == s_edit.buffer.c_str()) {   // non-numeric → reject + flash
-            InspectorTriggerFieldFlash(s_edit.field, s_edit.profileIdx,
-                                       s_edit.zoneId, hwnd);
-            return false;
-        }
-
-        Editor_Undo_Begin(s_edit.profileIdx);
-        bool created = false;
-        ColorSpec* cs = InspectorEnsureRegionGradient(pp, key,
-                                                      s_edit.gradRegion,
-                                                      &created);
-        if (!cs || !cs->isGradient) { Editor_Undo_Abort(); return false; }
-
-        bool mutated = false;
-        if (s_edit.field == InspectorFieldId::GradAngle) {
-            float a = std::fmod(typed, 360.0f);
-            if (a < 0.0f) a += 360.0f;
-            if (cs->gradAngle != a) { cs->gradAngle = a; mutated = true; }
-        } else if (s_edit.gradStopIdx >= 0 &&
-                   s_edit.gradStopIdx < (int)cs->gradStops.size()) {
-            auto& stop = cs->gradStops[(size_t)s_edit.gradStopIdx];
-            if (s_edit.field == InspectorFieldId::GradStopPos) {
-                const float pos = std::clamp(typed / 100.0f, 0.0f, 1.0f);
-                if (stop.position != pos) {
-                    stop.position = pos;
-                    Gradient_SortStops(*cs);  // ramp may reorder
-                    mutated = true;
-                }
-            } else {  // GradStopOpacity
-                const float al = std::clamp(typed / 100.0f, 0.0f, 1.0f);
-                if (stop.color.a != al) { stop.color.a = al; mutated = true; }
-            }
-        }
-
-        const int          committedProfile = s_edit.profileIdx;
-        const std::wstring committedZone     = s_edit.zoneId;
-        if (!mutated) {
-            Editor_Undo_Abort();
-            Editor_Inspector_CancelEdit();
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return true;
-        }
-        if (created) {
-            InspectorTraceOverrideCreated(
-                s_edit.field, committedProfile, committedZone,
-                s_edit.gradRegion == InspectorEffectsRegion::Background
-                    ? L"background" : L"overlay");
-        }
-        Editor_Inspector_CancelEdit();
-        ApplyFullLayoutPipeline();
-        Editor_Undo_Commit(committedProfile, committedZone);
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return true;
-    }
+    // Gradient editor typed-edit commit (Part 1): InspectorCommitGradientField.
+    if (InspectorFieldIsGradientTyped(s_edit.field)) return InspectorCommitGradientField(hwnd, pp);
 
     // 5b-5: SyncGroup text commit (no collision concept — sync groups
     // are deliberately many-to-one). Empty buffer commits as "" which
@@ -4438,7 +6532,7 @@ static bool InspectorCommitFocusedField(HWND hwnd)
             //   • EffectsConfig::transitions — region-pair keys ("brand_to_main"), anchored
             //     on role-named regions, not on zone ids.
             //   • DisplayProfile::animationOverrides — keyed by ROLE.
-            //   • g_contentZones (content.scl id-override binding) — cross-file, ledgered
+            //   • g_contentZones (content.gzl id-override binding) — cross-file, ledgered
             //     as separate task per RULING (c).
             //   • RoleId branch (immediately above) — has its own holder set
             //     (animationOverrides, transitions, content role-match), separate fix when
@@ -4480,6 +6574,7 @@ static bool InspectorCommitFocusedField(HWND hwnd)
                     rekey(pp.effects->regionBackgrounds, L"regionBackgrounds");
                     rekey(pp.effects->regionOverlays,    L"regionOverlays");
                     rekey(pp.effects->regionShadows,     L"regionShadows");
+                    rekey(pp.effects->regionFades,       L"regionFades");
                 }
             }
         }
@@ -4742,7 +6837,7 @@ static bool InspectorCommitFocusedField(HWND hwnd)
                                  /*noop*/false);
             return false;
         }
-        const std::wstring key = InspectorEffectKeyFor(*zc);
+        const std::wstring key = InspectorEffectKeyFor(pp, *zc, InspectorEffectMapOf(s_edit.field));
         if (key.empty()) {
             InspectorTraceCommit(s_edit.field, L"effects-num",
                                  /*committed*/false, /*mutated*/false,
@@ -4753,6 +6848,12 @@ static bool InspectorCommitFocusedField(HWND hwnd)
         const bool isShadowField =
             (s_edit.field == InspectorFieldId::ShadowWidth ||
              s_edit.field == InspectorFieldId::ShadowAlpha);
+        // Typed like the sliders: whole pixels, whole percent (Strength's and Opacity's
+        // percent become the file's 0..1).
+        if (s_edit.field == InspectorFieldId::ShadowWidth) newVal = std::round(newVal);
+        if (s_edit.field == InspectorFieldId::ShadowAlpha ||
+            s_edit.field == InspectorFieldId::OverlayOpacity)
+            newVal = std::round(newVal) / 100.0f;
         const wchar_t* kindStr = isShadowField ? L"shadow" : L"overlay";
 
         // Read current value (from existing override OR from defaults if
@@ -4948,6 +7049,19 @@ static bool InspectorCommitFocusedField(HWND hwnd)
     // + SaveUserSettings inline) retired with the per-profile-width move —
     // width and height are now symmetric profile data.
     if (sd.isContainer && !sd.editChild) {
+        // Whole pixels, never less than the strip's items need (and the 24 px minimum); the
+        // card says so when the typed value was not kept (format 2 step 5).
+        if (s_edit.field == InspectorFieldId::SizeW || s_edit.field == InspectorFieldId::SizeH) {
+            const bool axisW = s_edit.field == InspectorFieldId::SizeW;
+            SizeClampWhy why = SizeClampWhy::None;
+            newVal = InspectorClampTypedSize(newVal, Editor_Size_StripMin(pp, axisW), /*hi=*/0.0f,
+                                             SizeClampWhy::Inside, SizeClampWhy::Largest, why);
+            s_edit.buffer = InspectorNumberText(newVal);
+            s_edit.caret = s_edit.anchor = (int)s_edit.buffer.size();
+            if (why != SizeClampWhy::None)
+                InspectorSetSizeNote(axisW, newVal,
+                                     InspectorSizeNoteText(why, newVal, axisW, L"strip", L"on the strip"));
+        }
         if (s_edit.field == InspectorFieldId::SizeW) {
             if (newVal > 0.0f && pp.containerWidth != newVal) {
                 pp.containerWidth = newVal;
@@ -5036,6 +7150,46 @@ static bool InspectorCommitFocusedField(HWND hwnd)
     }
     const LayoutType pt = parent->type;
 
+    // Typing never changes a zone's kind: a Fill axis shows no number, and a typed value
+    // that reaches one anyway (focus held across a kind change) is dropped.
+    if ((s_edit.field == InspectorFieldId::SizeW || s_edit.field == InspectorFieldId::SizeH) &&
+        (pt == LayoutType::Row || pt == LayoutType::Column || pt == LayoutType::Grid) &&
+        InspectorAxisIsFill(*lc, pt, s_edit.field == InspectorFieldId::SizeW)) {
+        Editor_Undo_Abort();
+        InspectorTraceCommit(s_edit.field, L"layout-child",
+                             /*committed*/false, /*mutated*/false, /*noop*/false);
+        return false;
+    }
+
+    // A typed width or height never overflows the space the parent leaves this zone: the
+    // same limit a drag stops at (Editor_ChildSizeLimit), in whole pixels. Before, any
+    // value was stored and the layout squeezed it to fit, so the file and the screen
+    // disagreed with only a warning to show it.
+    // Whole pixels, at least the 24 px minimum (a container: at least what its items need),
+    // and the card says so when the typed value was not kept (format 2 step 5).
+    if (s_edit.field == InspectorFieldId::SizeW || s_edit.field == InspectorFieldId::SizeH) {
+        const bool axisW = s_edit.field == InspectorFieldId::SizeW;
+        const float lim = Editor_ChildSizeLimit(pp, rectIdx, axisW);
+        const bool  mainAxis = (pt == LayoutType::Row && axisW) || (pt == LayoutType::Column && !axisW);
+        float lo = kEditorMinZonePx;
+        if (lc->nested) lo = std::max(lo, Editor_Size_ContainerMin(pp, *lc->nested, axisW));
+        SizeClampWhy why = SizeClampWhy::None;
+        newVal = InspectorClampTypedSize(newVal, lo, lim, SizeClampWhy::Inside,
+                                         (pt == LayoutType::Grid || !mainAxis) ? SizeClampWhy::Across
+                                                                              : SizeClampWhy::Rest,
+                                         why);
+        s_edit.buffer = InspectorNumberText(newVal);
+        s_edit.caret = s_edit.anchor = (int)s_edit.buffer.size();
+        if (why != SizeClampWhy::None) {
+            const bool inStrip = sd.parentIdx == 0;
+            InspectorSetSizeNote(axisW, newVal,
+                                 InspectorSizeNoteText(why, newVal, axisW,
+                                                       pt == LayoutType::Grid ? L"grid cell"
+                                                       : inStrip ? L"strip" : L"container",
+                                                       L"inside"));
+        }
+    }
+
     // No-op short-circuit: parsed value matches stored value AND the
     // override flags are already in the post-commit state (so the
     // switch's assignments below would be no-ops). Each condition
@@ -5053,22 +7207,12 @@ static bool InspectorCommitFocusedField(HWND hwnd)
     // must dirty.
     {
         bool noOp = false;
-        if (s_edit.field == InspectorFieldId::SizeW) {
-            if (pt == LayoutType::Row) {
-                noOp = lc->hasSize && lc->size == newVal &&
-                       lc->flex == 0.0f && !lc->hasFlex;
-            } else if (pt == LayoutType::Column ||
-                       pt == LayoutType::Grid) {
-                noOp = lc->hasWidth && lc->width == newVal;
-            }
-        } else if (s_edit.field == InspectorFieldId::SizeH) {
-            if (pt == LayoutType::Column) {
-                noOp = lc->hasSize && lc->size == newVal &&
-                       lc->flex == 0.0f && !lc->hasFlex;
-            } else if (pt == LayoutType::Row ||
-                       pt == LayoutType::Grid) {
-                noOp = lc->hasHeight && lc->height == newVal;
-            }
+        const bool knownParent = pt == LayoutType::Row || pt == LayoutType::Column ||
+                                 pt == LayoutType::Grid;
+        if (knownParent && s_edit.field == InspectorFieldId::SizeW) {
+            noOp = lc->w == AxisSize::Fixed(newVal);
+        } else if (knownParent && s_edit.field == InspectorFieldId::SizeH) {
+            noOp = lc->h == AxisSize::Fixed(newVal);
         }
         if (noOp) {
             Editor_Undo_Abort();
@@ -5084,29 +7228,16 @@ static bool InspectorCommitFocusedField(HWND hwnd)
         // B: PositionX/PositionY commits retired with the absolute layout type — no shape
         // authors x/y any more. The inspector still DISPLAYS compiled x/y read-only (solver
         // output); the typed-edit commit paths are gone.
+        // A typed width or height is Fixed, along the parent or across it.
         case InspectorFieldId::SizeW:
-            if (pt == LayoutType::Row) {
-                lc->size    = newVal;
-                lc->hasSize = true;
-                lc->flex    = 0.0f;
-                lc->hasFlex = false;
-                mutated = true;
-            } else if (pt == LayoutType::Column || pt == LayoutType::Grid) {
-                lc->width    = newVal;
-                lc->hasWidth = true;
+            if (pt == LayoutType::Row || pt == LayoutType::Column || pt == LayoutType::Grid) {
+                lc->w   = AxisSize::Fixed(newVal);
                 mutated = true;
             }
             break;
         case InspectorFieldId::SizeH:
-            if (pt == LayoutType::Column) {
-                lc->size    = newVal;
-                lc->hasSize = true;
-                lc->flex    = 0.0f;
-                lc->hasFlex = false;
-                mutated = true;
-            } else if (pt == LayoutType::Row || pt == LayoutType::Grid) {
-                lc->height    = newVal;
-                lc->hasHeight = true;
+            if (pt == LayoutType::Row || pt == LayoutType::Column || pt == LayoutType::Grid) {
+                lc->h   = AxisSize::Fixed(newVal);
                 mutated = true;
             }
             break;
@@ -5475,7 +7606,7 @@ bool Editor_Inspector_HandleKey(HWND hwnd, WPARAM vk)
 }
 
 // chevron-down indicator shared by inspector dropdown / picker / preset-combo field
-// rendering. The 4 consumer sites (drawEditableDropdown, Typography preset combo via
+// rendering. The consumer sites (menus, Typography preset combo via
 // showPresetChevron, font_family picker row, SyncGroup picker row) all painted the same
 // Unicode "▾" glyph in g_fmtInspectorValue with th.inspectorKey color × fade. This helper
 // consolidates the boilerplate (~4-line block × 4 sites → 1-line call × 4).
@@ -5499,117 +7630,238 @@ static void DrawInspectorChevron(const D2D1_RECT_F& slotRect,
     g_rt->DrawTextW(L"▾", 1, g_fmtInspectorValue, slotRect, g_dynBrush);
 }
 
-// single labeled on/off toggle row, extracted from the drawEditableEffectsToggle lambda
-// inside RenderInspectorPanel. Consumed by the three Effects.enabled toggle sites
-// (BackgroundEnabled / OverlayEnabled / ShadowEnabled). Path C analog of
-// DrawInspectorChevron: narrow inspector-scoped helper for the EffectsEnabledToggle widget
-// family.
-//
-// MultiSelectRow (drawEditableMultiSelectRow at editor_inspector.cpp) has a different
-// widget shape (24×20 letter cells with single-letter glyph inside) and is NOT consumed by
-// this helper. Future slices may revisit MultiSelectRow's visual treatment if the design
-// vocabulary stabilizes.
-//
-// Migration applied:
-//   • Box dimension 14 → 16 via EditorSize::toggleBoxSize
-//   • Label gap 6 → 8 via EditorSemantic::gapTight
-//   • Corner radius 2.5 → 4 via EditorRadius::sm (pre-migration radius was 2.5f, not 3.0f
-//     as spec implied; the audit surfaced the discrepancy and the migration target 4 is the
-//     design system's EditorRadius::sm honest semantic)
-//
-// Deliberate visual change — NOT pixel-identical to the pre-extraction lambda. Verified at
-// spot-check before commit.
-static void DrawInspectorToggle(float& cy, float cyMax,
-                                 float cx0, float cx1,
-                                 const wchar_t* keyLabel,
-                                 InspectorFieldId fieldId,
-                                 bool checked,
-                                 const std::wstring& currentZoneId,
-                                 const EditorTheme& theme,
-                                 float fade)
-{
-    if (cy + kInspectorRowH >= cyMax) return;
+// ============================================================================
+// Panel layout (phase 2c). The whole panel is one Clay tree (InspectorLayoutBlocks, below);
+// RenderInspectorPanel paints at the rects it gives and publishes the same rects as hit
+// targets. A caption row is the height DirectWrite gives the wrapped caption at the column
+// width (Clay wraps word by word without DirectWrite's emergency break, so a caption is
+// measured whole and handed to Clay as a fixed height).
+// ============================================================================
+static constexpr float kInspectorIndicatorW = 14.0f;  // header ● / ○ glyph slot
+static constexpr int   kInsMaxSectionRows   = 16;
 
-    // alphaScale inlined — the lambda of the same name inside
-    // RenderInspectorPanel is not visible at file scope. Mathematically
-    // identical: returns ColorF(c.r, c.g, c.b, c.a * k).
-    auto alphaScale = [](const D2D1_COLOR_F& c, float k) -> D2D1_COLOR_F {
-        return D2D1::ColorF(c.r, c.g, c.b, c.a * k);
+struct InsHeaderRects { D2D1_RECT_F row, title, indicator, chevron; };
+struct InsRowRects    { D2D1_RECT_F row, label, value; };
+
+// ============================================================================
+// A card: a section drawn as its own glass surface inside the panel (the redesign's "card",
+// GLAZELINE_REDESIGN.md section 5). One Clay column, the same shape as a section, inside a
+// padded box:
+//
+//   open card     padding s12 all round; header row, then the body rows gapTight (s8)
+//                 apart. Header row: title (with the summary slot), then a switch slot
+//                 (EditorSize::switchWidth x switchHeight, and the header is that tall) or
+//                 a chevron slot (kInspectorChevronW), s4 apart.
+//   closed card   one header row, padding s12 left / right and s8 top / bottom, drawn as a
+//                 pill (32 tall: s16 header + 2 x s8).
+//
+// Body rows: Field (label track + value track), Full (one control across the card), Caption
+// (a label line above a Full row, or a line of text) and Split (a label that takes the rest
+// of the line, then a value of fixed width at the right: the line above a slider, the one
+// exception to the label-track grid the owner allowed). Each row's height is given:
+// kInspectorFieldH for a field, kInsSegmentRowH for a segmented control, kInspectorHeaderH
+// for a label line, EditorSize::sliderKnob for a slider.
+static constexpr float kInsSegmentInset = EditorSpacing::s4;   // well edge to its pills
+static constexpr float kInsSegmentRowH  = EditorSize::segmentHeight + 2.0f * kInsSegmentInset;
+enum class InsCardRow : uint8_t { Field, Full, Caption, Split };
+struct InsCardRowSpec {
+    InsCardRow kind;
+    float      h;
+    float      valueW = 0.0f;   // Split rows: the value's width
+};
+struct InsCardLayout {
+    D2D1_RECT_F    card;      // the glass surface
+    D2D1_RECT_F    hit;       // header click target: the closed pill, or the open header band
+    InsHeaderRects header;    // indicator unused; chevron (or the switch, when the card has
+                              // a switch and no chevron) in .chevron
+    D2D1_RECT_F    sw;        // the header switch, when the card has one
+    InsRowRects    rows[kInsMaxSectionRows];
+    float          bottom;    // card bottom
+};
+
+// One part of the panel (2c step 9). A card has a header (title, then a switch and / or a
+// chevron) and, when open, its rows; a plain block is rows only, with no frame, padding or
+// header (the panel title). Sections add blocks with a painter; InspectorLayoutBlocks lays
+// all of them out in one pass, then each painter draws at its block's rects.
+struct InsBlock {
+    bool           plain            = false;
+    bool           open             = true;
+    bool           hasSwitch        = false;
+    bool           switchAndChevron = false;
+    InsCardRowSpec rows[kInsMaxSectionRows] = {};
+    int            rowCount         = 0;
+    std::function<void(const InsCardLayout&)> paint;
+};
+
+// The panel's one Clay tree: a viewport (the panel's inner area; it clips and scrolls its
+// content by childOffset) holding a column of blocks gapStandard apart, with gapStandard
+// below the last so the panel scrolled to its end keeps a margin. Every rect is copied
+// out before anything paints, because painters run Clay passes of their own (the gradient
+// editor's rows) that reuse Clay's tables. Returns the content height.
+static float InspectorLayoutBlocks(const D2D1_RECT_F& view, float scrollY, float labelW,
+                                   const std::vector<InsBlock>& blocks,
+                                   std::vector<InsCardLayout>& out)
+{
+    const uint16_t pad     = (uint16_t)EditorSpacing::s12;
+    const uint16_t gap     = (uint16_t)EditorSemantic::gapTight;
+    const uint16_t slotGap = (uint16_t)EditorSpacing::s4;
+    const uint32_t K       = (uint32_t)kInsMaxSectionRows;
+    auto rowsShown = [](const InsBlock& B) {
+        return (B.plain || B.open) ? std::clamp(B.rowCount, 0, kInsMaxSectionRows) : 0;
     };
 
-    const float cxW = cx1 - cx0;
-    const float keyW = cxW * kInspectorLabelColRatio;
+    // The pass depends only on these inputs: the view, the scroll offset, the label track
+    // and each block's shape (frame, header kind, the rows shown). The same inputs as last
+    // time give the same rects, so they are kept and the pass is skipped.
+    struct BlockKey {
+        bool plain, open, hasSwitch, switchAndChevron;
+        int  rowCount;
+        InsCardRowSpec rows[kInsMaxSectionRows];
+    };
+    static std::vector<BlockKey> s_keyBlocks;   // reused storage
+    static D2D1_RECT_F s_keyView{};
+    static float s_keyScroll = 0.0f, s_keyLabelW = 0.0f, s_keyContentH = 0.0f;
+    static bool  s_keyValid = false;
+    static const std::vector<InsCardLayout>* s_keyOut = nullptr;   // the rects kept
+    auto sameRows = [&](const BlockKey& k, const InsBlock& B) {
+        const int n = rowsShown(B);
+        if (k.plain != B.plain || k.open != B.open || k.hasSwitch != B.hasSwitch ||
+            k.switchAndChevron != B.switchAndChevron || k.rowCount != n) return false;
+        for (int i = 0; i < n; ++i)
+            if (k.rows[i].kind != B.rows[i].kind || k.rows[i].h != B.rows[i].h ||
+                k.rows[i].valueW != B.rows[i].valueW) return false;
+        return true;
+    };
+    bool same = s_keyValid && &out == s_keyOut && out.size() == blocks.size() &&
+                s_keyBlocks.size() == blocks.size() && s_keyScroll == scrollY &&
+                s_keyLabelW == labelW && s_keyView.left == view.left &&
+                s_keyView.top == view.top && s_keyView.right == view.right &&
+                s_keyView.bottom == view.bottom;
+    for (size_t b = 0; same && b < blocks.size(); ++b) same = sameRows(s_keyBlocks[b], blocks[b]);
+    if (same) return s_keyContentH;
 
-    g_dynBrush->SetColor(alphaScale(theme.inspectorKey, fade));
-    g_rt->DrawTextW(keyLabel, (UINT32)wcslen(keyLabel),
-                    g_fmtInspectorLabel,
-                    D2D1_RECT_F{cx0, cy,
-                                cx0 + keyW, cy + kInspectorFieldH},
-                    g_dynBrush);
-
-    const float valLeft = cx0 + keyW;
-    const D2D1_RECT_F valRect = {valLeft, cy,
-                                  cx1, cy + kInspectorFieldH};
-
-    // Toggle box: 16×16 square (EditorSize::toggleBoxSize), vertically
-    // centered in the 24-tall row gives 4px breathing top + bottom.
-    // Filled accent when checked, outline-only when unchecked.
-    const float boxTop = cy + (kInspectorFieldH - EditorSize::toggleBoxSize) * 0.5f;
-    const D2D1_RECT_F boxRect = {valLeft, boxTop,
-                                  valLeft + EditorSize::toggleBoxSize,
-                                  boxTop + EditorSize::toggleBoxSize};
-    const D2D1_ROUNDED_RECT boxRR = {boxRect, EditorRadius::sm, EditorRadius::sm};
-    if (checked) {
-        g_dynBrush->SetColor(alphaScale(theme.inspectorAccent, fade));
-        g_rt->FillRoundedRectangle(boxRR, g_dynBrush);
-
-        // Vector checkmark glyph (Lucide check polyline scaled to 12×12, centered in the
-        // 16×16 box with 2px inset). Matches the DrawChevronDown precedent at
-        // editor_content_panel.cpp for editor-chrome vector glyphs. Lucide SVG pipeline
-        // rasterizes icons white at startup (PreprocessSvgForD2D Step 4); a Lucide bitmap
-        // drawn here would be invisible against the white-foreground accent fill. Vector
-        // polyline bypasses the SVG tinting question; promoting DrawIconGlyphGradient to a
-        // public tinted-icon primitive is a separate architectural slice.
-        //
-        // Source polyline (Lucide check.svg): P1=(20,6) P2=(9,17) P3=(4,12) in 24×24
-        // viewBox. Scale 0.5 → 12×12; +2px inset → 16×16 box.
-        const float kCheckInset = 2.0f;
-        const float left = boxRect.left + kCheckInset;
-        const float top  = boxRect.top  + kCheckInset;
-        const D2D1_POINT_2F p1 = { left + 10.0f, top + 3.0f  };  // (20,6) × 0.5
-        const D2D1_POINT_2F p2 = { left + 4.5f,  top + 8.5f  };  // (9,17) × 0.5
-        const D2D1_POINT_2F p3 = { left + 2.0f,  top + 6.0f  };  // (4,12) × 0.5
-        g_dynBrush->SetColor(alphaScale(theme.canvasBg, fade));
-        g_rt->DrawLine(p1, p2, g_dynBrush, 1.2f);
-        g_rt->DrawLine(p2, p3, g_dynBrush, 1.2f);
-    } else {
-        D2D1_COLOR_F border = theme.inspectorKey;
-        border.a *= 0.55f;
-        g_dynBrush->SetColor(alphaScale(border, fade));
-        g_rt->DrawRoundedRectangle(boxRR, g_dynBrush, 1.0f);
+    Editor_Clay_Begin(view);
+    CLAY({ .id = CLAY_ID("insView"),
+           .layout = { .sizing = { .width = CLAY_SIZING_GROW(), .height = CLAY_SIZING_GROW() } },
+           .clip = { .vertical = true, .childOffset = { 0.0f, -scrollY } } }) {
+        CLAY({ .id = CLAY_ID("insContent"),
+               .layout = { .sizing = { .width = CLAY_SIZING_GROW(), .height = CLAY_SIZING_FIT() },
+                           .padding = { .bottom = (uint16_t)EditorSemantic::gapStandard },
+                           .childGap = (uint16_t)EditorSemantic::gapStandard,
+                           .layoutDirection = CLAY_TOP_TO_BOTTOM } }) {
+            for (uint32_t b = 0; b < (uint32_t)blocks.size(); ++b) {
+                const InsBlock& B = blocks[b];
+                const int      n    = rowsShown(B);
+                const uint16_t padX = B.plain ? 0 : pad;
+                const uint16_t padY = B.plain ? 0 : (B.open ? pad : (uint16_t)EditorSpacing::s8);
+                CLAY({ .id = CLAY_IDI("insCard", b),
+                       .layout = { .sizing = { .width = CLAY_SIZING_GROW(),
+                                               .height = CLAY_SIZING_FIT() },
+                                   .padding = { .left = padX, .right = padX,
+                                                .top = padY, .bottom = padY },
+                                   .childGap = B.plain ? (uint16_t)0 : gap,
+                                   .layoutDirection = CLAY_TOP_TO_BOTTOM } }) {
+                    if (!B.plain) {
+                        const float headH = B.hasSwitch ? EditorSize::switchHeight
+                                                        : kInspectorHeaderH;
+                        CLAY({ .id = CLAY_IDI("insCardHead", b),
+                               .layout = { .sizing = { .width = CLAY_SIZING_GROW(),
+                                                       .height = CLAY_SIZING_FIXED(headH) },
+                                           .childGap = slotGap } }) {
+                            CLAY({ .id = CLAY_IDI("insCardTitle", b),
+                                   .layout = { .sizing = { .width = CLAY_SIZING_GROW(),
+                                                           .height = CLAY_SIZING_GROW() } } }) {}
+                            if (B.switchAndChevron) {
+                                CLAY({ .id = CLAY_IDI("insCardSwitch", b),
+                                       .layout = { .sizing = {
+                                           .width = CLAY_SIZING_FIXED(EditorSize::switchWidth),
+                                           .height = CLAY_SIZING_GROW() } } }) {}
+                            }
+                            const float slotW = B.hasSwitch && !B.switchAndChevron
+                                                    ? EditorSize::switchWidth
+                                                    : kInspectorChevronW;
+                            CLAY({ .id = CLAY_IDI("insCardSlot", b),
+                                   .layout = { .sizing = { .width = CLAY_SIZING_FIXED(slotW),
+                                                           .height = CLAY_SIZING_GROW() } } }) {}
+                        }
+                    }
+                    for (int i = 0; i < n; ++i) {
+                        const InsCardRow k   = B.rows[i].kind;
+                        const uint32_t   idx = b * K + (uint32_t)i;
+                        CLAY({ .id = CLAY_IDI("insCardRow", idx),
+                               .layout = { .sizing = { .width = CLAY_SIZING_GROW(),
+                                                       .height = CLAY_SIZING_FIXED(B.rows[i].h) } } }) {
+                            if (k == InsCardRow::Field) {
+                                CLAY({ .id = CLAY_IDI("insCardLabel", idx),
+                                       .layout = { .sizing = { .width = CLAY_SIZING_FIXED(labelW),
+                                                               .height = CLAY_SIZING_GROW() } } }) {}
+                                CLAY({ .id = CLAY_IDI("insCardValue", idx),
+                                       .layout = { .sizing = { .width = CLAY_SIZING_GROW(),
+                                                               .height = CLAY_SIZING_GROW() } } }) {}
+                            } else if (k == InsCardRow::Split) {
+                                CLAY({ .id = CLAY_IDI("insCardLabel", idx),
+                                       .layout = { .sizing = { .width = CLAY_SIZING_GROW(),
+                                                               .height = CLAY_SIZING_GROW() } } }) {}
+                                CLAY({ .id = CLAY_IDI("insCardValue", idx),
+                                       .layout = { .sizing = {
+                                           .width = CLAY_SIZING_FIXED(B.rows[i].valueW),
+                                           .height = CLAY_SIZING_GROW() } } }) {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+    Editor_Clay_End();
 
-    // State label adjacent to the box ("on" / "off") — gives the row a readable value at a
-    // glance without forcing the user to parse the box fill state.
-    const wchar_t* stateLabel = checked ? L"on" : L"off";
-    D2D1_COLOR_F valCol = checked ? theme.inspectorValue : theme.inspectorKey;
-    g_dynBrush->SetColor(alphaScale(valCol, fade));
-    g_rt->DrawTextW(stateLabel, (UINT32)wcslen(stateLabel),
-                    g_fmtInspectorValue,
-                    D2D1_RECT_F{valLeft + EditorSize::toggleBoxSize
-                                       + EditorSemantic::gapTight,
-                                cy, cx1, cy + kInspectorFieldH},
-                    g_dynBrush);
+    out.assign(blocks.size(), InsCardLayout{});
+    for (uint32_t b = 0; b < (uint32_t)blocks.size(); ++b) {
+        const InsBlock& B = blocks[b];
+        InsCardLayout&  L = out[b];
+        L.card = Editor_Clay_RectByIdIndex("insCard", b);
+        if (!B.plain) {
+            L.header.row     = Editor_Clay_RectByIdIndex("insCardHead", b);
+            L.header.title   = Editor_Clay_RectByIdIndex("insCardTitle", b);
+            L.header.chevron = Editor_Clay_RectByIdIndex("insCardSlot", b);
+            L.sw = B.switchAndChevron ? Editor_Clay_RectByIdIndex("insCardSwitch", b)
+                 : B.hasSwitch        ? L.header.chevron : D2D1_RECT_F{};
+            // Click target: the whole closed pill, or the open card's band from its top edge
+            // to the header's bottom (so the padding above the title is clickable too). A
+            // switch inside the header band wins over the header: field hits are tested first.
+            L.hit = B.open ? D2D1_RECT_F{L.card.left, L.card.top, L.card.right,
+                                         L.header.row.bottom}
+                           : L.card;
+        }
+        const int n = rowsShown(B);
+        for (int i = 0; i < n; ++i) {
+            const uint32_t idx = b * K + (uint32_t)i;
+            L.rows[i].row = Editor_Clay_RectByIdIndex("insCardRow", idx);
+            if (B.rows[i].kind == InsCardRow::Field || B.rows[i].kind == InsCardRow::Split) {
+                L.rows[i].label = Editor_Clay_RectByIdIndex("insCardLabel", idx);
+                L.rows[i].value = Editor_Clay_RectByIdIndex("insCardValue", idx);
+            } else {
+                L.rows[i].label = L.rows[i].value = L.rows[i].row;
+            }
+        }
+        L.bottom = L.card.bottom;
+    }
+    const D2D1_RECT_F c = Editor_Clay_RectById("insContent");
 
-    s_fieldHits.push_back({
-        valRect, fieldId,
-        InspectorWidgetKind::EffectsEnabledToggle,
-        g_activeProfileIdx, currentZoneId,
-        std::wstring()
-    });
-    InspectorTraceFieldRect(fieldId, valRect,
-                            g_activeProfileIdx, currentZoneId);
-    cy += kInspectorRowH;
+    s_keyBlocks.resize(blocks.size());
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        const InsBlock& B = blocks[b];
+        BlockKey& k = s_keyBlocks[b];
+        k.plain = B.plain; k.open = B.open; k.hasSwitch = B.hasSwitch;
+        k.switchAndChevron = B.switchAndChevron;
+        k.rowCount = rowsShown(B);
+        for (int i = 0; i < k.rowCount; ++i) k.rows[i] = B.rows[i];
+    }
+    s_keyView = view; s_keyScroll = scrollY; s_keyLabelW = labelW;
+    s_keyContentH = c.bottom - c.top;
+    s_keyOut = &out;
+    s_keyValid = true;
+    return s_keyContentH;
 }
 
 // ============================================================================
@@ -5648,13 +7900,9 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
         return D2D1::ColorF(c.r, c.g, c.b, c.a * k);
     };
 
-    // Base panel: glass-cockpit translucent. No corner radius — the panel is
-    // a docked surface, not a pill. Slim left-edge accent hairline is the
-    // canvas-facing affordance. Painted BEFORE the scroll clip so the
+    // Base panel: the redesign's floating glass panel. Painted BEFORE the scroll clip so the
     // panel chrome is unaffected by scroll state.
-    const D2D1_COLOR_F panelFill = alphaScale(th.inspectorPanel, fade);
-    DrawEditorPanel(outer, panelFill, D2D1::ColorF(0, 0, 0, 0),
-                    /*radius=*/0.0f);
+    Editor_DrawGlass(outer, EditorRadius::panel, th.surfaceChrome, fade);
 
     // Interior content rectangle (with side + top padding).
     const float cx0 = outer.left + kInspectorContentPadX;
@@ -5669,111 +7917,58 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
     const float innerBottom = outer.bottom - kInspectorContentPadY;
     const float innerH      = std::max(0.0f, innerBottom - innerTop);
 
-    // F34a start-of-frame clamp: scrollY clamps against LAST frame's contentH. self-heals
-    // when the previous render shrank the content (e.g. a section collapsed) and scrollY is
-    // now past the bottom.
-    {
-        const float maxScroll = std::max(0.0f, s_inspectorContentH - innerH);
-        if (s_inspectorScrollY > maxScroll) s_inspectorScrollY = maxScroll;
-        if (s_inspectorScrollY < 0.0f)      s_inspectorScrollY = 0.0f;
-    }
-
-    // F34a content clip: drawing past innerBottom is silently discarded. Replaces the
-    // cyMax-based truncation that used to drop entire sections — content now renders
-    // unconditionally; clip hides what doesn't fit. ALIASED clip (default) matches the rest
-    // of the editor's pixel-grid posture.
+    // Content clip: the viewport the panel's Clay tree scrolls inside. Every painter draws
+    // inside it; the scrollbar draws after it is popped.
     const D2D1_RECT_F contentClip = {outer.left,  innerTop,
                                       outer.right, innerBottom};
     g_rt->PushAxisAlignedClip(contentClip,
                               D2D1_ANTIALIAS_MODE_ALIASED);
 
-    // F34a cursor offset by scrollY. cy advances normally inside the render lambdas;
-    // subtracting scrollY at the start moves the entire content frame upward when scrolled.
-    // Hit rects published against this offset cy automatically scroll with the content.
-    float cy = innerTop - s_inspectorScrollY;
-    // cyMax stays in scope for the existing truncation short-circuits, but it's now
-    // effectively unbounded — D2D clip handles cutoff at the real panel boundary. The check
-    // sites are kept as no-ops to keep F34a's diff narrow; F34b can clean them up.
-    const float cyMax = std::numeric_limits<float>::max();
 
-    // Reusable section primitives. Lambdas because they reference local
-    // theme/fade/format state; no surface beyond this function.
-    auto drawSeparator = [&]() {
-        if (cy + 1.0f >= cyMax) return;
-        g_dynBrush->SetColor(alphaScale(th.inspectorSeparator, fade));
-        g_rt->FillRectangle({cx0, cy, cx1, cy + 1.0f}, g_dynBrush);
-        cy += 1.0f + kInspectorSectionGapY;
-    };
-    auto drawValueLine = [&](const wchar_t* text, const D2D1_COLOR_F& col,
-                             IDWriteTextFormat* fmt) {
-        if (cy + kInspectorRowH >= cyMax) return;
-        g_dynBrush->SetColor(alphaScale(col, fade));
-        g_rt->DrawTextW(text, (UINT32)wcslen(text), fmt,
-                        D2D1_RECT_F{cx0, cy, cx1, cy + kInspectorFieldH},
-                        g_dynBrush);
-        cy += kInspectorRowH;
-    };
-    auto drawKeyVal = [&](const wchar_t* key, const wchar_t* val) {
-        if (cy + kInspectorRowH >= cyMax) return;
-        const float keyW = cxW * kInspectorLabelColRatio;
+    // Painters. Lambdas because they reference local theme / fade / format state; no
+    // surface beyond this function. Each paints at rects it is given.
+    // Read-only label + value.
+    auto drawKeyValAt = [&](const D2D1_RECT_F& labelRect, const D2D1_RECT_F& valRect,
+                            const wchar_t* key, const wchar_t* val) {
         g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
-        g_rt->DrawTextW(key, (UINT32)wcslen(key), g_fmtInspectorLabel,
-                        D2D1_RECT_F{cx0, cy, cx0 + keyW, cy + kInspectorFieldH},
-                        g_dynBrush);
+        g_rt->DrawTextW(key, (UINT32)wcslen(key), g_fmtInspectorLabel, labelRect, g_dynBrush);
         g_dynBrush->SetColor(alphaScale(th.inspectorValue, fade));
-        g_rt->DrawTextW(val, (UINT32)wcslen(val), g_fmtInspectorValue,
-                        D2D1_RECT_F{cx0 + keyW, cy, cx1, cy + kInspectorFieldH},
-                        g_dynBrush);
-        cy += kInspectorRowH;
+        g_rt->DrawTextW(val, (UINT32)wcslen(val), g_fmtInspectorValue, valRect, g_dynBrush);
     };
-
-    // Section-header primitive. Returns true iff the section's body should
-    // render this frame (false ⇒ collapsed; caller skips the body lambda).
-    // Always advances cy past the header row + 2 px of breathing room so
-    // separator placement stays consistent between collapsed and expanded
-    // states.
+    // Section-header painter (cards call it through drawCardHeader). Returns true iff the
+    // section's body should render this frame (false ⇒ collapsed).
     //
-    // showIndicator: render a small right-edge ● / ○ dot reflecting an
-    // enabled / disabled state. Used by Effects sections (A1 refinement) to
-    // surface the most important piece of state at a glance even when the
-    // section body is empty. Always paints regardless of collapse state.
-    auto drawSectionHeader = [&](const wchar_t* key,
-                                 const wchar_t* displayName,
-                                 bool collapsible,
-                                 bool defaultCollapsed,
-                                 bool showIndicator = false,
-                                 bool indicatorOn   = false) -> bool {
-        if (cy + kInspectorHeaderH >= cyMax) return false;
-
+    // showIndicator: render a small right-edge ● / ○ dot reflecting an enabled / disabled
+    // state. Always paints regardless of collapse state.
+    auto drawSectionHeaderAt = [&](const InsHeaderRects& hr,
+                                   const wchar_t* key,
+                                   const wchar_t* displayName,
+                                   bool collapsible,
+                                   bool defaultCollapsed,
+                                   bool showIndicator = false,
+                                   bool indicatorOn   = false,
+                                   const wchar_t* summary = nullptr) -> bool {
         const bool collapsed = collapsible &&
                                InspectorIsCollapsed(key, defaultCollapsed);
-        const float headerTop = cy;
+        // Title and chevron are kInspectorHeaderH tall, centered in the title rect (a card
+        // header is as tall as its switch). hr.row is the click target, which for a card
+        // can be larger than the header itself.
+        const float headerTop =
+            hr.title.top + ((hr.title.bottom - hr.title.top) - kInspectorHeaderH) * 0.5f;
 
-        // Right-edge strip layout relocate). Chevron now sits at the FAR RIGHT (was the far
-        // left); when an indicator dot is also shown for this section (Effects sections
-        // only — Background / Overlay / Shadow), the dot sits LEFT of the chevron with a
-        // small gap so both glyphs coexist without overlap. cx1 is already gutter-aware
-        // (kInspectorScrollGutterTotal reserved upstream), so positioning at cx1 respects
-        // the scrollbar — neither glyph paints under the scrollbar track.
+        // Chevron at the far right; when an indicator dot is also shown (Effects sections
+        // only — Background / Overlay / Shadow), the dot sits left of the chevron. The
+        // column's right edge is already gutter-aware (kInspectorScrollGutterTotal), so
+        // neither glyph paints under the scrollbar track.
         //
-        // Hit target is unchanged: the whole header row publishes one rect to s_headerHits
-        // (further down), so clicking ANYWHERE on the row toggles. The chevron is a visual
-        // affordance, not the hit target — moving it requires no hit-rect work.
-        constexpr float kIndicatorW = 14.0f;
-        const float chevronLeft = cx1 - kInspectorChevronW;   // [cx1-16, cx1]
-        const float dotRight    = collapsible
-                                    ? (chevronLeft - EditorSpacing::s4)
-                                    : cx1;
-        const float dotLeft     = dotRight - kIndicatorW;
-
-        // Header text right boundary: reserve space for whichever
-        // right-edge glyphs this header carries, plus a small breath
-        // gap so the text never optically touches the affordance.
-        float textRight = cx1;
-        if (showIndicator) textRight = dotLeft - EditorSpacing::s4;
-        else if (collapsible) textRight = chevronLeft - EditorSpacing::s4;
-
-        const float headerLeft = cx0;
+        // Hit target: the whole header row publishes one rect to s_headerHits (further
+        // down), so clicking ANYWHERE on the row toggles. The chevron is a visual
+        // affordance, not the hit target.
+        const float chevronLeft = hr.chevron.left;
+        const float dotLeft     = hr.indicator.left;
+        const float dotRight    = hr.indicator.right;
+        const float textRight   = hr.title.right;
+        const float headerLeft  = hr.title.left;
         g_dynBrush->SetColor(alphaScale(th.inspectorHeader, fade));
         // Design-system Header tier: SemiBold 11 + slight letterspacing
         // (uppercase comes from the call sites — the displayName literals
@@ -5800,8 +7995,26 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
                         DWRITE_TEXT_RANGE{0, (UINT32)wcslen(displayName)});
                     hl1->Release();
                 }
-                g_rt->DrawTextLayout({headerLeft, cy}, hl, g_dynBrush);
+                g_rt->DrawTextLayout({headerLeft, headerTop}, hl, g_dynBrush);
                 hl->Release();
+            }
+        }
+
+        // Summary of a closed card ("Scroll · 120 px/s"), right-aligned in the title rect.
+        if (summary && *summary && collapsed && g_dw && g_fmtInspectorLabel) {
+            IDWriteTextLayout* sl = nullptr;
+            if (SUCCEEDED(g_dw->CreateTextLayout(summary, (UINT32)wcslen(summary),
+                                                 g_fmtInspectorLabel,
+                                                 textRight - headerLeft, kInspectorHeaderH,
+                                                 &sl)) && sl)
+            {
+                sl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                sl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                if (g_typoTnum) sl->SetTypography(g_typoTnum,
+                                                  DWRITE_TEXT_RANGE{0, (UINT32)wcslen(summary)});
+                g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
+                g_rt->DrawTextLayout({headerLeft, headerTop}, sl, g_dynBrush);
+                sl->Release();
             }
         }
 
@@ -5812,8 +8025,8 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
                                           : th.inspectorKey;
             g_dynBrush->SetColor(alphaScale(dotCol, fade));
             g_rt->DrawTextW(dot, 1, g_fmtInspectorValue,
-                            D2D1_RECT_F{dotLeft, cy,
-                                        dotRight, cy + kInspectorHeaderH},
+                            D2D1_RECT_F{dotLeft, headerTop,
+                                        dotRight, headerTop + kInspectorHeaderH},
                             g_dynBrush);
         }
 
@@ -5833,7 +8046,7 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
                         kInspectorChevronW, kInspectorHeaderH, &cl)) && cl)
                 {
                     cl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                    g_rt->DrawTextLayout({chevronLeft, cy}, cl, g_dynBrush);
+                    g_rt->DrawTextLayout({chevronLeft, headerTop}, cl, g_dynBrush);
                     cl->Release();
                 }
             }
@@ -5842,8 +8055,7 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
         if (collapsible) {
             // Generous click target: the whole header row (chevron + label), not just the
             // chevron glyph.
-            const D2D1_RECT_F headerRect = {cx0, headerTop,
-                                             cx1, headerTop + kInspectorHeaderH};
+            const D2D1_RECT_F headerRect = hr.row;
             s_headerHits.push_back({headerRect, key, defaultCollapsed});
             // F33-3/4 harness adoption: emit a header-rect trace line so
             // scenario scripts can locate collapsible section headers by
@@ -5860,15 +8072,10 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
                     (int)headerRect.left, (int)headerRect.top,
                     (int)(headerRect.right - headerRect.left),
                     (int)(headerRect.bottom - headerRect.top));
-                Editor_InspectorTrace(tb);
+                Editor_InspectorTraceFrameLine(tb);
             }
         }
 
-        // Header-to-content gap (foundation slice refinement): EditorSemantic::gapTight (8)
-        // below the header before the first field/row so the header gets breathing room on
-        // both sides — above is kInspectorSectionGapY (s16) via drawSeparator, below is
-        // gapTight. Previously 2px, which stuck the header to its first field.
-        cy += kInspectorHeaderH + EditorSemantic::gapTight;
         return !collapsed;
     };
 
@@ -6083,6 +8290,7 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
         // in opposition. Caret x / index / hit-test / selection logic
         // unchanged.
         const float caretAbsX = interiorL + caretX - s_edit.scrollX;
+        Editor_KeepAnimating();   // the caret breathes
         const float caretT     =
             0.5f * (1.0f + cosf((float)g_animTime * EditorTiming::caretBreathRate));
         const float caretScale =
@@ -6102,7 +8310,7 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
     };
 
     // 5b-1 / 5b-2: render an editable text field row. Same focus
-    // vocabulary as drawEditableNumField (inset background + accent border
+    // vocabulary as drawEditableNumFieldAt (inset background + accent border
     // + buffer text + caret when focused), but the buffer is free-text —
     // no numeric parse at edit time. Commit-time validation lives in
     // InspectorCommitFocusedField. `displayValue` is what renders when
@@ -6112,23 +8320,16 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
     // currentZoneId is captured into the published hit's identity so
     // click-to-focus pins the right zone even when selection changes
     // between publish and click (defensive — selection clears on flush).
-    auto drawEditableTextField = [&](const wchar_t* keyLabel,
-                                     InspectorFieldId fieldId,
-                                     const std::wstring& displayValue,
-                                     const wchar_t* emptyPlaceholder,
-                                     const std::wstring& currentZoneId) {
-        if (cy + kInspectorRowH >= cyMax) return;
-        const float keyW = cxW * kInspectorLabelColRatio;
-
+    auto drawEditableTextFieldAt = [&](const D2D1_RECT_F& labelRect,
+                                       const D2D1_RECT_F& valRect,
+                                       const wchar_t* keyLabel,
+                                       InspectorFieldId fieldId,
+                                       const std::wstring& displayValue,
+                                       const wchar_t* emptyPlaceholder,
+                                       const std::wstring& currentZoneId) {
         g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
         g_rt->DrawTextW(keyLabel, (UINT32)wcslen(keyLabel),
-                        g_fmtInspectorLabel,
-                        D2D1_RECT_F{cx0, cy,
-                                    cx0 + keyW, cy + kInspectorFieldH},
-                        g_dynBrush);
-
-        const float valLeft = cx0 + keyW;
-        const D2D1_RECT_F valRect = {valLeft, cy, cx1, cy + kInspectorFieldH};
+                        g_fmtInspectorLabel, labelRect, g_dynBrush);
 
         const bool isFocused = s_edit.field == fieldId &&
                                s_edit.profileIdx == g_activeProfileIdx &&
@@ -6212,9 +8413,10 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
                 g_rt->DrawRectangle(valRect, g_dynBrush, 1.5f);
             }
         }
-        cy += kInspectorRowH;
     };
 
+    // The label track of every field row.
+    const float labelTrackW = cxW * kInspectorLabelColRatio;
     // 5a-4 (hoisted in 5b-4): editable Number widget. Renders the value as plain text when
     // not focused, or as an inset box with caret-at-end when focused. Disabled fields
     // render at reduced alpha; click rect is NOT published for disabled fields (clicking
@@ -6223,26 +8425,21 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
     // `currentZoneId` is the identity captured into the published hit; used by the click
     // handler's identity-pinning during focus. Geometry call sites pass `sd.zoneId`;
     // Render/Typography call sites pass the same.
-    auto drawEditableNumField = [&](const wchar_t* keyLabel,
-                                    InspectorFieldId fieldId,
-                                    bool enabled,
-                                    float currentValue,
-                                    const std::wstring& currentZoneId) {
-        if (cy + kInspectorRowH >= cyMax) return;
-        const float keyW = cxW * kInspectorLabelColRatio;
-
+    // Optional `valueSuffix` (e.g. L" px") is shown after the value when the field is not
+    // being edited; the edit buffer and the published seed stay the bare number.
+    auto drawEditableNumFieldAt = [&](const D2D1_RECT_F& labelRect,
+                                      const D2D1_RECT_F& valRect,
+                                      const wchar_t* keyLabel,
+                                      InspectorFieldId fieldId,
+                                      bool enabled,
+                                      float currentValue,
+                                      const std::wstring& currentZoneId,
+                                      const wchar_t* valueSuffix = nullptr) {
         D2D1_COLOR_F keyCol = th.inspectorKey;
         if (!enabled) keyCol.a *= 0.5f;
         g_dynBrush->SetColor(alphaScale(keyCol, fade));
         g_rt->DrawTextW(keyLabel, (UINT32)wcslen(keyLabel),
-                        g_fmtInspectorLabel,
-                        D2D1_RECT_F{cx0, cy,
-                                    cx0 + keyW, cy + kInspectorFieldH},
-                        g_dynBrush);
-
-        const float valLeft = cx0 + keyW;
-        const D2D1_RECT_F valRect = {valLeft, cy,
-                                      cx1, cy + kInspectorFieldH};
+                        g_fmtInspectorLabel, labelRect, g_dynBrush);
 
         const bool isFocused = enabled &&
                                s_edit.field == fieldId &&
@@ -6281,11 +8478,13 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
             // contain. DrawTextW would have used proportional figures
             // (Geist's default), which causes subtle right-edge jitter
             // on a column of mixed 1s/8s.
-            const UINT32 bufLen = (UINT32)wcslen(buf);
+            wchar_t shown[48];
+            _snwprintf_s(shown, _TRUNCATE, L"%ls%ls", buf, valueSuffix ? valueSuffix : L"");
+            const UINT32 bufLen = (UINT32)wcslen(shown);
             IDWriteTextLayout* numLayout = nullptr;
             if (g_dw && g_fmtInspectorValue && bufLen > 0 &&
                 SUCCEEDED(g_dw->CreateTextLayout(
-                    buf, bufLen, g_fmtInspectorValue,
+                    shown, bufLen, g_fmtInspectorValue,
                     valRect.right - valRect.left - kInsFieldTextPadX,
                     valRect.bottom - valRect.top, &numLayout))
                 && numLayout)
@@ -6318,18 +8517,13 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
             InspectorTraceFieldRect(fieldId, valRect,
                                     g_activeProfileIdx, currentZoneId);
         }
-        cy += kInspectorRowH;
     };
-
     // prefix-inside-field editable Number widget. Same focus / state / pulse / shine / tnum
-    // vocabulary as drawEditableNumField, but the label glyph (X/Y/W/H) renders INSIDE the
+    // vocabulary as drawEditableNumFieldAt, but the label glyph (X/Y/W/H) renders INSIDE the
     // lozenge as a fixed-width prefix instead of in the separate label column. The editable
     // value region starts AFTER the prefix slot.
     //
-    // Half-width: caller supplies the lozenge rect (lozRect) — the paired-row driver
-    // (drawPairedPrefixRow) does the halfW math so two prefix fields share one row. No `cy
-    // += kInspectorRowH` here: the paired-row driver advances cy ONCE per pair (both halves
-    // share the row pitch).
+    // The caller supplies the lozenge rect (lozRect).
     //
     // LOAD-BEARING — the COMBINED offset (kFieldPrefixSlotW + InspectorPrefixGap(fieldId))
     // appears in the four x-position paths inside this lambda:
@@ -6405,8 +8599,9 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
         // up via InspectorPrefixGap — numeric returns 4, text returns
         // 12; this lambda only ever runs for the numeric four, but
         // the helper keeps gap policy in one place.
-        const float kPrefixValueOffsetW =
-            kFieldPrefixSlotW + InspectorPrefixGap(fieldId);
+        // A field with no slot (SizeW / SizeH) gets 0 here and draws no glyph below.
+        const bool  hasPrefixSlot = InspectorPrefixSlotW(fieldId) > 0.0f;
+        const float kPrefixValueOffsetW = InspectorPrefixValueOffsetW(fieldId);
 
         // Step 1+2 (focused) or step 1 (unfocused).
         if (isFocused) {
@@ -6472,10 +8667,12 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
         };
         // per-context lookup with lazy upload-on-miss.
         ID2D1Bitmap* iconBmp = nullptr;
-        if (iconBasename) {
+        if (iconBasename && hasPrefixSlot) {
             iconBmp = Render_LookupAssetBitmap(iconBasename);
         }
-        if (iconBmp) {
+        if (!hasPrefixSlot) {
+            // No slot: nothing to draw in front of the value.
+        } else if (iconBmp) {
             // 16-px icon LEFT-aligned in the 20-px prefix slot —
             // mirrors how the ExtraBold-13 text glyph it replaces
             // sits (g_fmtInspectorPrefix is DWRITE_TEXT_ALIGNMENT_
@@ -6510,7 +8707,7 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
         }
 
         // Publish hit rect REGARDLESS of focus state (same rationale as
-        // drawEditableNumField: a re-click on the focused field needs a
+        // drawEditableNumFieldAt: a re-click on the focused field needs a
         // hit rect to find). Disabled fields publish nothing — clicking
         // an X/Y display-only field stays a no-op.
         // Stored buf is numStr (raw, no suffix) — the suffix is display
@@ -6526,232 +8723,6 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
             InspectorTraceFieldRect(fieldId, lozRect,
                                     g_activeProfileIdx, currentZoneId);
         }
-        // NOTE: no cy advance here — drawPairedPrefixRow advances cy ONCE
-        // after both halves render (they share the row pitch).
-    };
-
-    // ─── text-prefix editable field (ROLE / ID) ────────────
-    // Sibling of drawEditableNumFieldPrefix for the TEXT field path. Same five-facet offset
-    // story (value origin, focused draw, hit-test interiorL, maxwidth, clip render-bounds),
-    // same focus / pulse / shine vocabulary, same hit-rect publish discipline.
-    //
-    // DIFFERENCES from the numeric variant:
-    //   • Wider slot: kFieldPrefixSlotTextW (36) instead of 20, so "ROLE" fits and both
-    //     ROLE + ID share a slot wide enough for the longest label.
-    //   • TRAILING prefix alignment via per-call IDWriteTextLayout (g_fmtInspectorLabel is
-    //     LEADING + CENTER). Right-aligning the glyph within the slot makes ID (the shorter
-    //     sibling) hug its value text rather than floating at the slot's left edge with a
-    //     gap.
-    //   • Text semantics: empty value renders placeholder ("(inherits role)") in muted key
-    //     color with no shine; non-empty value renders normal value text with shine. No
-    //     g_typoTnum (tabular figures are for digits, not text).
-    //   • Caller supplies the FULL-WIDTH lozenge rect (lozRect = [cx0, cx1]) — text-prefix
-    //     fields are not paired, one per row. Advances cy by kInspectorRowH at the end (no
-    //     external paired-row driver).
-    //
-    // LOAD-BEARING — the COMBINED offset (kFieldPrefixSlotTextW +
-    // InspectorPrefixGap(fieldId)) appears in the four x-position paths inside this lambda:
-    //   path 1 unfocused draw origin   : lozRect.left + kInsFieldTextPadX + offsetW
-    //   path 2 focused draw            : drawFocusedFieldBox(..., offsetW)
-    //   path 4 maxwidth (unfocused)    : valW - kInsFieldTextPadX - offsetW
-    //   (path 3 = InspectorHitTestClickToCaretPrefix, routed via
-    //    InspectorPrefixValueOffsetW in HandleClick + HandleMouseMove —
-    //    SAME math, just looked up per-field from outside the lambda.)
-    //   path 5 = clip in drawFocusedFieldBox auto-follows path 2.
-    // The prefix RENDER slot still uses the bare kFieldPrefixSlotTextW so the
-    // TRAILING-aligned label hugs the slot's right edge, with the gap as unclickable dead
-    // space between it and the value text.
-    auto drawEditableTextFieldPrefix = [&](InspectorFieldId fieldId,
-                                            const std::wstring& displayValue,
-                                            const wchar_t* emptyPlaceholder,
-                                            const std::wstring& currentZoneId) {
-        if (cy + kInspectorRowH >= cyMax) return;
-        const D2D1_RECT_F lozRect = {cx0, cy, cx1, cy + kInspectorFieldH};
-
-        const bool isFocused = s_edit.field == fieldId &&
-                               s_edit.profileIdx == g_activeProfileIdx &&
-                               s_edit.zoneId == currentZoneId;
-
-        // hasShine — same semantic as drawEditableTextField: non-empty
-        // value → committed → shine. Empty → showing placeholder →
-        // inherited → no shine (PULSE still draws via fill modulation
-        // when focused, so focus stays visible on an inherited field).
-        const bool hasShine = !displayValue.empty();
-
-        // Combined offset for value text (all five facets): slotW + gap.
-        // Per-field gap via InspectorPrefixGap (text = 12, numeric = 4);
-        // this lambda only runs for RoleId/ZoneId so the helper always
-        // returns 12 here, but the indirection keeps gap policy in one
-        // place alongside slot width.
-        const float kPrefixValueOffsetW =
-            kFieldPrefixSlotTextW + InspectorPrefixGap(fieldId);
-
-        // Step 1+2 (focused) or step 1 (unfocused). drawFocusedFieldBox
-        // handles bg + value text + caret + selection + scroll + clip;
-        // unfocused branch handles bg + value text inline.
-        if (isFocused) {
-            drawFocusedFieldBox(lozRect, hasShine,
-                                /*prefixInsetL*/ kPrefixValueOffsetW);
-        } else {
-            drawFieldBackground(lozRect,
-                                hasShine
-                                  ? InspectorFieldVisualState::EnabledSet
-                                  : InspectorFieldVisualState::EnabledInherited,
-                                /*focused*/ false);
-
-            // Step 2 (unfocused): value text or placeholder. Both
-            // path 1 (origin) and path 4 (maxwidth) account for the
-            // prefix slot + gap. Drawn BEFORE the prefix so the prefix
-            // paints on top, mirroring the numeric variant's layering.
-            const bool isEmpty = displayValue.empty();
-            const wchar_t* shown = isEmpty
-                                     ? emptyPlaceholder
-                                     : displayValue.c_str();
-            D2D1_COLOR_F valCol = isEmpty ? th.inspectorKey
-                                           : th.inspectorValue;
-            g_dynBrush->SetColor(alphaScale(valCol, fade));
-            const UINT32 textLen = (UINT32)wcslen(shown);
-            const float  valW      = lozRect.right - lozRect.left;
-            const float  layoutMaxW = std::max(
-                0.0f, valW - kInsFieldTextPadX - kPrefixValueOffsetW);
-            IDWriteTextLayout* txtLayout = nullptr;
-            if (g_dw && g_fmtInspectorValue && textLen > 0 &&
-                SUCCEEDED(g_dw->CreateTextLayout(
-                    shown, textLen, g_fmtInspectorValue,
-                    layoutMaxW,
-                    lozRect.bottom - lozRect.top, &txtLayout))
-                && txtLayout)
-            {
-                // SetTypography(g_typoTnum) for tnum parity with the hit-test +
-                // focused-draw layouts. Dormant today (the IDENTITY visual revert routed
-                // RoleId/ZoneId through drawEditableTextField, not here), but the
-                // typography call belongs here for the day this lambda is re-enabled — no
-                // future re-enable diff has to re-discover the asymmetry.
-                if (g_typoTnum) {
-                    txtLayout->SetTypography(g_typoTnum,
-                        DWRITE_TEXT_RANGE{0, textLen});
-                }
-                g_rt->DrawTextLayout(
-                    {InspectorFieldValueOriginX(fieldId, lozRect),
-                     lozRect.top},
-                    txtLayout, g_dynBrush);
-                txtLayout->Release();
-            }
-        }
-
-        // Step 3 (both states): prefix label — pinned at slot start,
-        // drawn UNCLIPPED and ON TOP of the value. TRAILING alignment
-        // within the slot box so ROLE/ID right-align (ID hugs the
-        // slot's right edge rather than floating at the slot's left
-        // edge). Per-call IDWriteTextLayout because g_fmtInspectorPrefix
-        // is LEADING + CENTER — same idiom used for the right-edge
-        // chevron in drawSectionHeader. ExtraBold 13 via
-        // g_fmtInspectorPrefix; th.inspectorKey color (dim) — heavy
-        // weight + dim color reads as a quiet-but-present tag.
-        {
-            const wchar_t* prefixGlyph = InspectorPrefixGlyph(fieldId);
-            const D2D1_RECT_F prefixRect = {
-                lozRect.left + kInsFieldTextPadX, lozRect.top,
-                lozRect.left + kInsFieldTextPadX + kFieldPrefixSlotTextW,
-                lozRect.bottom
-            };
-            g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
-            if (g_dw && g_fmtInspectorPrefix) {
-                IDWriteTextLayout* pl = nullptr;
-                const UINT32 pLen = (UINT32)wcslen(prefixGlyph);
-                if (SUCCEEDED(g_dw->CreateTextLayout(
-                        prefixGlyph, pLen, g_fmtInspectorPrefix,
-                        kFieldPrefixSlotTextW,
-                        kInspectorFieldH, &pl)) && pl)
-                {
-                    pl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                    g_rt->DrawTextLayout(
-                        {prefixRect.left, prefixRect.top}, pl, g_dynBrush);
-                    pl->Release();
-                }
-            }
-        }
-
-        // Publish hit rect REGARDLESS of focus state (same rationale
-        // as drawEditableNumField / drawEditableTextField). Text-
-        // prefix fields are always enabled (no posEditable-like gate
-        // on identity edits in current scope).
-        s_fieldHits.push_back({
-            lozRect, fieldId,
-            InspectorWidgetKind::FocusableText,
-            g_activeProfileIdx, currentZoneId,
-            displayValue
-        });
-        InspectorTraceFieldRect(fieldId, lozRect,
-                                g_activeProfileIdx, currentZoneId);
-
-        // 5b-2 rejection-flash overlay (same as drawEditableTextField).
-        if (s_flash.field == fieldId &&
-            s_flash.profileIdx == g_activeProfileIdx &&
-            s_flash.zoneId == currentZoneId)
-        {
-            const double elapsed = g_animTime - s_flash.startT;
-            if (elapsed >= 0.0 && elapsed < kInspectorFlashDurationSec) {
-                const float t = (float)(elapsed / kInspectorFlashDurationSec);
-                D2D1_COLOR_F flashCol = s_flash.color;
-                flashCol.a *= (1.0f - t) * fade;
-                g_dynBrush->SetColor(flashCol);
-                g_rt->DrawRectangle(lozRect, g_dynBrush, 1.5f);
-            }
-        }
-        cy += kInspectorRowH;
-    };
-
-    // paired-row driver. Two prefix fields side-by-side on one row (X+Y, W+H). Owns halfW
-    // math and the inter-pair gap, then calls drawEditableNumFieldPrefix twice with the
-    // per-half lozenge rects.
-    //
-    // Row geometry:
-    //   content column width = cxW (= cx1 - cx0, ≈ 264 px at 300-px panel)
-    //   halfW                = (cxW - kInspectorPairGap) / 2   (≈ 128 px)
-    //   left  lozenge        = [cx0,                       cx0 + halfW]
-    //   right lozenge        = [cx0 + halfW + kInspectorPairGap, cx1]
-    //
-    // The right lozenge's right edge lands exactly at cx1 by construction — scrollbar
-    // gutter respected for free (cx1 already excludes kInspectorScrollGutterTotal).
-    //
-    // The 8-px dead zone between the two lozenges falls through to the dead-space-click
-    // handler in Editor_Inspector_HandleClick (commit-then-defocus). Acceptable: the gap is
-    // narrow, user intent at exactly-8-px is ambiguous, behavior matches the existing
-    // dead-space pattern. Trailing optional params (leftIcon / leftSuffix / rightIcon /
-    // rightSuffix) forward straight through to drawEditableNumFieldPrefix. Default nullptr
-    // → existing callers (X/Y, W/H pos/size pills) render text prefix + bare value,
-    // unchanged. GRID callers pass rows-2.svg / columns-2.svg basenames + optional unit
-    // suffixes (" px row" / " px col" on the gap pills).
-    auto drawPairedPrefixRow = [&](const wchar_t* leftGlyph,
-                                    InspectorFieldId leftField,
-                                    bool leftEnabled,
-                                    float leftValue,
-                                    const wchar_t* rightGlyph,
-                                    InspectorFieldId rightField,
-                                    bool rightEnabled,
-                                    float rightValue,
-                                    const std::wstring& currentZoneId,
-                                    const wchar_t* leftIcon    = nullptr,
-                                    const wchar_t* leftSuffix  = nullptr,
-                                    const wchar_t* rightIcon   = nullptr,
-                                    const wchar_t* rightSuffix = nullptr) {
-        if (cy + kInspectorRowH >= cyMax) return;
-        const float halfW       = (cxW - kInspectorPairGap) * 0.5f;
-        const D2D1_RECT_F leftLoz = {
-            cx0, cy, cx0 + halfW, cy + kInspectorFieldH
-        };
-        const D2D1_RECT_F rightLoz = {
-            cx0 + halfW + kInspectorPairGap, cy,
-            cx1,                              cy + kInspectorFieldH
-        };
-        drawEditableNumFieldPrefix(leftGlyph, leftField, leftEnabled,
-                                    leftValue, leftLoz, currentZoneId,
-                                    leftIcon, leftSuffix);
-        drawEditableNumFieldPrefix(rightGlyph, rightField, rightEnabled,
-                                    rightValue, rightLoz, currentZoneId,
-                                    rightIcon, rightSuffix);
-        cy += kInspectorRowH;
     };
 
     // 5b-6: render an editable nullable-number field (Typography). Tri-state visual:
@@ -6760,13 +8731,13 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
     //     0=inherit semantic"
     //   • unfocused + value > 0   → "<n> <unit>" rendered as normal value
     //   • focused                  → input box + caret-at-end (identical to
-    //     drawEditableNumField's focused state)
+    //     drawEditableNumFieldAt's focused state)
     // Type 0 explicitly to clear the override. Buffer commits raw value; the renderer's
     // "(inherited)" treatment kicks in automatically when value lands at 0. the optional
     // combo control: a nullable-num field with a preset-dropdown chevron at the right edge.
     // When `showPresetChevron` is true:
     //   • a chevron-down glyph renders at the right of the lozenge (same visual idiom as
-    //     drawEditableDropdown);
+    //     a menu row);
     //   • the lozenge BODY hit-rect (FocusableNullableNum, click-to-type) shrinks to
     //     exclude the chevron area;
     //   • a SECOND hit-rect publishes for the chevron region (kind Dropdown, same fieldId —
@@ -6775,21 +8746,20 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
     // ambiguity tiebreak. Callers that don't want presets omit the flag (default false) and
     // the row renders exactly as before — scroll_speed stays a pure click-to-type field;
     // font_size opts in (the TYPOGRAPHY use site).
-    auto drawEditableNullableNumField = [&](const wchar_t* keyLabel,
-                                            InspectorFieldId fieldId,
-                                            float currentValue,
-                                            const wchar_t* unitSuffix,
-                                            const std::wstring& currentZoneId,
-                                            bool showPresetChevron = false) {
-        if (cy + kInspectorRowH >= cyMax) return;
-        const float keyW = cxW * kInspectorLabelColRatio;
-
+    // `inheritedText` is what the field shows while it holds no value of its own (default
+    // "(inherited)").
+    auto drawEditableNullableNumFieldAt = [&](const D2D1_RECT_F& labelRect,
+                                              const D2D1_RECT_F& valRect,
+                                              const wchar_t* keyLabel,
+                                              InspectorFieldId fieldId,
+                                              float currentValue,
+                                              const wchar_t* unitSuffix,
+                                              const std::wstring& currentZoneId,
+                                              bool showPresetChevron = false,
+                                              const wchar_t* inheritedText = nullptr) {
         g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
         g_rt->DrawTextW(keyLabel, (UINT32)wcslen(keyLabel),
-                        g_fmtInspectorLabel,
-                        D2D1_RECT_F{cx0, cy,
-                                    cx0 + keyW, cy + kInspectorFieldH},
-                        g_dynBrush);
+                        g_fmtInspectorLabel, labelRect, g_dynBrush);
 
         // Chevron geometry. kChevronSlotW carves out the right portion of
         // the value cell when the preset chevron is enabled — the lozenge
@@ -6799,9 +8769,6 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
         constexpr float kChevronSlotW = 14.0f;
         constexpr float kChevronGlyphW = 12.0f;  // visible chevron text rect width
 
-        const float valLeft = cx0 + keyW;
-        const D2D1_RECT_F valRect = {valLeft, cy,
-                                      cx1, cy + kInspectorFieldH};
         // Body rect = valRect minus chevron slot (when enabled). Used for
         // text layout width AND the body hit-rect publish below.
         const D2D1_RECT_F bodyRect = showPresetChevron
@@ -6846,7 +8813,7 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
                                 /*focused*/ false);
             wchar_t buf[48];
             if (inherited) {
-                wcscpy_s(buf, L"(inherited)");
+                wcscpy_s(buf, inheritedText ? inheritedText : L"(inherited)");
             } else {
                 wchar_t num[32];
                 InspectorFormatNumber(currentValue, num, 32);
@@ -6855,7 +8822,7 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
             D2D1_COLOR_F valCol = inherited ? th.inspectorKey
                                              : th.inspectorValue;
             g_dynBrush->SetColor(alphaScale(valCol, fade));
-            // Layout + g_typoTnum (mirrors drawEditableNumField's path).
+            // Layout + g_typoTnum (mirrors drawEditableNumFieldAt's path).
             // tnum is a no-op for the "(inherited)" placeholder branch
             // (no digits) but a column of Typography numerics with
             // mixed values needs the tabular advance to stay aligned.
@@ -6882,13 +8849,13 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
             }
         }
 
-        // chevron glyph at the right edge. Same visual language as drawEditableDropdown's
+        // chevron glyph at the right edge. Same visual language as a menu row's
         // chevron. Drawn AFTER the value text so a clipped long value never overpaints the
         // chevron. The chevron renders unconditionally (independent of focus) — the
         // dropdown affordance shouldn't disappear when the user is typing in the body.
         if (showPresetChevron) {
-            DrawInspectorChevron({valRect.right - kChevronGlyphW, cy,
-                                  valRect.right, cy + kInspectorFieldH},
+            DrawInspectorChevron({valRect.right - kChevronGlyphW, valRect.top,
+                                  valRect.right, valRect.bottom},
                                  th, fade);
         }
 
@@ -6917,136 +8884,199 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
         }
         InspectorTraceFieldRect(fieldId, bodyRect,
                                 g_activeProfileIdx, currentZoneId);
-        cy += kInspectorRowH;
     };
-
-    // 5b-3: render a dropdown field row. Displays the current value
-    // with a small chevron-down at the right edge. Click anywhere on the
-    // value cell opens an Editor_Popup with the enum's options anchored
-    // BelowRect. No focus state — the popup IS the focus surface.
-    auto drawEditableDropdown = [&](const wchar_t* keyLabel,
-                                    InspectorFieldId fieldId,
-                                    const wchar_t* currentLabel,
-                                    const std::wstring& currentZoneId) {
-        if (cy + kInspectorRowH >= cyMax) return;
-        const float keyW = cxW * kInspectorLabelColRatio;
-
+    // ── Card painters (2c step 3). Each paints at rects from InspectorLayoutBlocks. ──
+    auto drawLabelAt = [&](const D2D1_RECT_F& r, const wchar_t* text) {
         g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
-        g_rt->DrawTextW(keyLabel, (UINT32)wcslen(keyLabel),
-                        g_fmtInspectorLabel,
-                        D2D1_RECT_F{cx0, cy,
-                                    cx0 + keyW, cy + kInspectorFieldH},
-                        g_dynBrush);
-
-        const float valLeft = cx0 + keyW;
-        const D2D1_RECT_F valRect = {valLeft, cy, cx1, cy + kInspectorFieldH};
-
-        // Value text (leaves room for the chevron at the right edge).
+        g_rt->DrawTextW(text, (UINT32)wcslen(text), g_fmtInspectorLabel, r, g_dynBrush);
+    };
+    // Read-only value: plain text, no field (a value the user can't change here).
+    auto drawValueAt = [&](const D2D1_RECT_F& r, const wchar_t* text) {
         g_dynBrush->SetColor(alphaScale(th.inspectorValue, fade));
-        g_rt->DrawTextW(currentLabel, (UINT32)wcslen(currentLabel),
-                        g_fmtInspectorValue,
-                        D2D1_RECT_F{valRect.left, cy,
-                                    valRect.right - 14.0f,
-                                    cy + kInspectorFieldH},
+        g_rt->DrawTextW(text, (UINT32)wcslen(text), g_fmtInspectorValue, r, g_dynBrush);
+    };
+    // A menu, and it looks like one: label, then the field well with the shown value and a
+    // chevron. muted = the zone has no value of its own (the shown value is the default).
+    // currentValue is what the click hands the menu (it marks the checked item).
+    auto drawMenuAt = [&](const D2D1_RECT_F& lr, const D2D1_RECT_F& vr, const wchar_t* label,
+                          InspectorFieldId fieldId, InspectorWidgetKind kind,
+                          const wchar_t* shown, bool muted, const std::wstring& currentValue,
+                          const std::wstring& zoneId) {
+        drawLabelAt(lr, label);
+        drawFieldBackground(vr, muted ? InspectorFieldVisualState::EnabledInherited
+                                      : InspectorFieldVisualState::EnabledSet,
+                            /*focused*/ false);
+        g_dynBrush->SetColor(alphaScale(muted ? th.inspectorKey : th.inspectorValue, fade));
+        g_rt->DrawTextW(shown, (UINT32)wcslen(shown), g_fmtInspectorValue,
+                        D2D1_RECT_F{vr.left + kInsFieldTextPadX, vr.top,
+                                    vr.right - kInspectorChevronW, vr.bottom},
                         g_dynBrush);
-
-        // Chevron-down indicator at the right edge.
-        DrawInspectorChevron({valRect.right - 12.0f, cy,
-                              valRect.right, cy + kInspectorFieldH},
+        DrawInspectorChevron({vr.right - kInspectorChevronW, vr.top, vr.right, vr.bottom},
                              th, fade);
-
-        s_fieldHits.push_back({
-            valRect, fieldId,
-            InspectorWidgetKind::Dropdown,
-            g_activeProfileIdx, currentZoneId,
-            std::wstring(currentLabel)
-        });
-        InspectorTraceFieldRect(fieldId, valRect,
-                                g_activeProfileIdx, currentZoneId);
-        cy += kInspectorRowH;
+        s_fieldHits.push_back({vr, fieldId, kind, g_activeProfileIdx, zoneId, currentValue});
+        InspectorTraceFieldRect(fieldId, vr, g_activeProfileIdx, zoneId);
+    };
+    // Text centered in a rect, for segment labels.
+    auto drawCenteredAt = [&](const D2D1_RECT_F& r, const wchar_t* text,
+                              const D2D1_COLOR_F& col) {
+        if (!g_dw || !g_fmtInspectorValue) return;
+        IDWriteTextLayout* tl = nullptr;
+        if (FAILED(g_dw->CreateTextLayout(text, (UINT32)wcslen(text), g_fmtInspectorValue,
+                                          r.right - r.left, r.bottom - r.top, &tl)) || !tl)
+            return;
+        tl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        g_dynBrush->SetColor(col);
+        g_rt->DrawTextLayout({r.left, r.top}, tl, g_dynBrush);
+        tl->Release();
     };
 
-    // 5b-4: render a row of small labeled checkbox toggles. Each cell
-    // gets its own published hit rect (with disambiguating InspectorFieldId
-    // per cell) so the click handler routes directly to the bit toggle.
-    // Disabled cells render at reduced alpha and do NOT publish hits —
-    // clicks pass through (no-op).
-    //
-    // Capacity 4 is the schema's max width (edges.left/right/top/bottom);
-    // fade_edges uses count=2 (only left/right have fade support today).
-    struct InspectorCheckboxCell {
-        const wchar_t*    label;
-        InspectorFieldId  field;
-        bool              checked;
-        bool              disabled;
+    // Choices. One-of choices (kind Segment) are a segmented control: a well holding one
+    // pill per choice, equal widths, inset kInsSegmentInset (s4); a click commits choice.cmd
+    // through the field's dropdown commit, and the whole well is traced as the field's rect.
+    // Choose-any choices (kind MultiSelectToggle, each its own on/off field) are separate
+    // small toggle pills, each as wide as its word plus s12 a side, gapTight (s8) apart from
+    // the left, in the tool row's toggle look. A disabled segment (Segment only) is drawn
+    // dimmed, as the content panel dims a segmented control it can't use now, takes no hover
+    // and publishes no hit, so a click on it does nothing.
+    struct InsSegmentChoice {
+        const wchar_t*      label;
+        InspectorFieldId    field;
+        int                 cmd;      // Segment: the dropdown commit's choice number
+        bool                chosen;
+        InspectorWidgetKind kind;
+        bool                disabled = false;
     };
-    auto drawEditableMultiSelectRow = [&](const wchar_t* keyLabel,
-                                          const InspectorCheckboxCell* cells,
-                                          int count,
-                                          const std::wstring& currentZoneId) {
-        if (cy + kInspectorRowH >= cyMax) return;
-        const float keyW = cxW * kInspectorLabelColRatio;
-
-        g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
-        g_rt->DrawTextW(keyLabel, (UINT32)wcslen(keyLabel),
-                        g_fmtInspectorLabel,
-                        D2D1_RECT_F{cx0, cy,
-                                    cx0 + keyW, cy + kInspectorFieldH},
-                        g_dynBrush);
-
-        // Cells laid out evenly in the value column. Each cell is a small
-        // rounded rect with the letter centered; published hit rect is
-        // the cell itself (generous click target).
-        constexpr float kCellW = 24.0f;
-        constexpr float kCellGap = 4.0f;
-        const float top = cy + 2.0f;
-        const float h = kInspectorFieldH - 4.0f;
-        const float xStart = cx0 + keyW;
-        for (int i = 0; i < count; ++i) {
-            const InspectorCheckboxCell& c = cells[i];
-            const float x = xStart + i * (kCellW + kCellGap);
-            const D2D1_RECT_F cell = {x, top, x + kCellW, top + h};
-            const D2D1_ROUNDED_RECT rr = {cell, 3.0f, 3.0f};
-
-            if (c.checked) {
-                D2D1_COLOR_F fill = th.inspectorAccent;
-                if (c.disabled) fill.a *= 0.3f;
-                g_dynBrush->SetColor(alphaScale(fill, fade));
-                g_rt->FillRoundedRectangle(rr, g_dynBrush);
-            } else {
-                D2D1_COLOR_F border = th.inspectorKey;
-                border.a *= c.disabled ? 0.35f : 0.55f;
-                g_dynBrush->SetColor(alphaScale(border, fade));
-                g_rt->DrawRoundedRectangle(rr, g_dynBrush, 1.0f);
+    constexpr float kInsSegmentDisabledAlpha = 0.45f;   // the content panel's kDisabledAlpha
+    auto drawSegmentsAt = [&](const D2D1_RECT_F& area, const InsSegmentChoice* ch, int n,
+                              const std::wstring& zoneId) {
+        if (n <= 0) return;
+        const bool oneOf = ch[0].kind == InspectorWidgetKind::Segment;
+        const float inset = oneOf ? kInsSegmentInset : 0.0f;
+        const float gap   = oneOf ? 0.0f : EditorSemantic::gapTight;
+        if (oneOf) Editor_DrawSegmentWell(area, fade, th);
+        const float x0 = area.left + inset;
+        const float w  = (area.right - area.left - 2.0f * inset - gap * (float)(n - 1)) / (float)n;
+        float pillX = x0;
+        for (int i = 0; i < n; ++i) {
+            float l = x0 + (w + gap) * (float)i;
+            float rw = w;
+            if (!oneOf) {
+                // Hug the label.
+                float textW = 0.0f;
+                IDWriteTextLayout* tl = nullptr;
+                if (g_dw && g_fmtInspectorValue &&
+                    SUCCEEDED(g_dw->CreateTextLayout(ch[i].label, (UINT32)wcslen(ch[i].label),
+                                                     g_fmtInspectorValue, area.right - area.left,
+                                                     area.bottom - area.top, &tl)) && tl)
+                {
+                    DWRITE_TEXT_METRICS m{};
+                    tl->GetMetrics(&m);
+                    textW = m.width;
+                    tl->Release();
+                }
+                l  = pillX;
+                rw = std::min(std::ceil(textW) + 2.0f * EditorSpacing::s12, area.right - l);
+                pillX = l + rw + gap;
             }
+            const D2D1_RECT_F r = {l, area.top + inset, l + rw, area.bottom - inset};
+            const bool hover = s_inspectorMouse.x >= r.left && s_inspectorMouse.x < r.right &&
+                               s_inspectorMouse.y >= r.top  && s_inspectorMouse.y < r.bottom;
+            const bool off = oneOf && ch[i].disabled;
+            const float hoverT = (hover && !off) ? 1.0f : 0.0f;
+            if (oneOf) {
+                const float segFade = off ? fade * kInsSegmentDisabledAlpha : fade;
+                Editor_DrawSegment(r, ch[i].chosen, hoverT, segFade, th);
+                drawCenteredAt(r, ch[i].label,
+                               Editor_SegmentLabelColor(ch[i].chosen, hoverT, segFade, th));
+            } else {
+                PillBackgroundSpec spec{r, 0.0f, PillVariant::Glass, false, false};
+                spec.glassToggle = true;
+                const PillBackgroundState st{hoverT, ch[i].chosen, false, fade};
+                Editor_PillButton_DrawBackground(spec, st, th);
+                drawCenteredAt(r, ch[i].label, Editor_PillButton_LabelColor(spec, st, th));
+            }
+            if (!off) {
+                InspectorFieldHit hit{r, ch[i].field, ch[i].kind, g_activeProfileIdx, zoneId,
+                                      std::wstring(ch[i].label)};
+                hit.gradAux = ch[i].cmd;
+                s_fieldHits.push_back(hit);
+            }
+            if (oneOf)
+                InspectorTraceSegmentRect(ch[i].field, ch[i].label, ch[i].chosen, r, zoneId, off);
+            else
+                InspectorTraceFieldRect(ch[i].field, r, g_activeProfileIdx, zoneId);
+        }
+        if (oneOf) InspectorTraceFieldRect(ch[0].field, area, g_activeProfileIdx, zoneId);
+    };
 
-            D2D1_COLOR_F labelCol = c.checked
-                                     ? th.inspectorValue
-                                     : th.inspectorKey;
-            if (c.disabled) labelCol.a *= 0.4f;
-            g_dynBrush->SetColor(alphaScale(labelCol, fade));
-            g_rt->DrawTextW(c.label, 1, g_fmtInspectorValue,
-                            cell, g_dynBrush);
-
-            if (!c.disabled) {
-                s_fieldHits.push_back({
-                    cell, c.field,
-                    InspectorWidgetKind::MultiSelectToggle,
-                    g_activeProfileIdx, currentZoneId,
-                    std::wstring()
-                });
-                InspectorTraceFieldRect(c.field, cell,
-                                        g_activeProfileIdx, currentZoneId);
+    // A slider's value on the line above it ("14 px", "95%"), right-aligned; click it to
+    // type a value. While editing it is the focused field box. The hit seeds the edit with
+    // the bare number (`seed`). A faint field well shows on hover, so it reads as editable.
+    auto drawSliderValueAt = [&](const D2D1_RECT_F& r, InspectorFieldId fieldId,
+                                 const wchar_t* text, const wchar_t* seed,
+                                 const std::wstring& zoneId) {
+        const bool focused = s_edit.field == fieldId &&
+                             s_edit.profileIdx == g_activeProfileIdx &&
+                             s_edit.zoneId == zoneId;
+        if (focused) {
+            drawFocusedFieldBox(r, /*hasShine*/ true);
+        } else {
+            const bool hover = s_inspectorMouse.x >= r.left && s_inspectorMouse.x < r.right &&
+                               s_inspectorMouse.y >= r.top  && s_inspectorMouse.y < r.bottom;
+            if (hover) drawFieldBackground(r, InspectorFieldVisualState::EnabledSet, false);
+            if (g_dw && g_fmtInspectorValue) {
+                IDWriteTextLayout* tl = nullptr;
+                const UINT32 len = (UINT32)wcslen(text);
+                if (SUCCEEDED(g_dw->CreateTextLayout(text, len, g_fmtInspectorValue,
+                                                     r.right - r.left - kInsFieldTextPadX,
+                                                     r.bottom - r.top, &tl)) && tl)
+                {
+                    tl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    if (g_typoTnum) tl->SetTypography(g_typoTnum, DWRITE_TEXT_RANGE{0, len});
+                    g_dynBrush->SetColor(alphaScale(th.inspectorValue, fade));
+                    g_rt->DrawTextLayout({r.left, r.top}, tl, g_dynBrush);
+                    tl->Release();
+                }
             }
         }
-        cy += kInspectorRowH;
+        s_fieldHits.push_back({r, fieldId, InspectorWidgetKind::FocusableNumber,
+                               g_activeProfileIdx, zoneId, std::wstring(seed)});
+        InspectorTraceSliderValueRect(fieldId, r, zoneId);
+    };
+    // The slider track, across the card on its own line. The hit is the whole row.
+    auto drawSliderAt = [&](const D2D1_RECT_F& row, InspectorFieldId fieldId, float value01,
+                            const std::wstring& zoneId) {
+        Editor_DrawSlider(row, value01, fade, th);
+        s_fieldHits.push_back({row, fieldId, InspectorWidgetKind::Slider,
+                               g_activeProfileIdx, zoneId, std::wstring()});
+        InspectorTraceFieldRect(fieldId, row, g_activeProfileIdx, zoneId);
     };
 
-    // drawEditableEffectsToggle lambda extracted to file-static DrawInspectorToggle just
-    // above RenderInspectorPanel. The 3 consumer call sites (BackgroundEnabled /
-    // OverlayEnabled / ShadowEnabled) now invoke the helper directly with cy + cyMax + cx0
-    // + cx1 passed as explicit parameters (the lambda captured these by reference). See
-    // helper definition for details.
+    // Card surface and header. A closed card is a pill; an open one has card corners. A
+    // collapsible card's header toggles it (whole pill when closed, the band above the
+    // body when open) and shows `summary` when closed.
+    auto drawCardFrame = [&](const InsCardLayout& L, bool open) {
+        Editor_DrawGlass(L.card, open ? EditorRadius::card : Editor_PillRadius(L.card),
+                         th.surfaceCard, fade);
+    };
+    auto drawCardHeader = [&](const InsCardLayout& L, const wchar_t* key,
+                              const wchar_t* title, bool collapsible,
+                              bool defaultCollapsed, const wchar_t* summary) {
+        InsHeaderRects hr = L.header;
+        hr.row       = L.hit;
+        hr.indicator = {};
+        if (!s_revealKey.empty() && s_revealKey == key) {
+            s_revealFound  = true;
+            s_revealTop    = L.card.top + s_inspectorScrollY - innerTop;
+            s_revealBottom = L.card.bottom + s_inspectorScrollY - innerTop;
+        }
+        drawSectionHeaderAt(hr, key, title, collapsible, defaultCollapsed,
+                            /*showIndicator=*/false, /*indicatorOn=*/false, summary);
+    };
+
 
     // Gradient typed-edit focus overlay (Part 1). When a gradient FocusableNumber field for
     // THIS region is focused, paint the edit box over its cell. The gradient already drew
@@ -7077,34 +9107,23 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
         if (have) drawFocusedFieldBox(cell, /*hasShine*/ true);
     };
 
-    // Caption-tier flowing wrapped text — reference / warning copy that
-    // wraps within the panel content width at the caption font's natural
-    // line height (g_fmtInspectorCaption's DWRITE_LINE_SPACING_METHOD_DEFAULT
-    // ≈ font-recommended baseline-to-baseline). NOT row-by-row at
-    // kInspectorRowH — that's the editable-row pitch (32px), which
-    // produces a paragraph-sized gap on what should be a continuous
-    // sentence wrap. Color parameter so the IDENTITY warning tone (muted
-    // key-color) and the STRUCTURE reference tone (value-color) share the
-    // same flow logic without duplicating it. Caller-supplied color so
-    // the helper stays one concept (caption flow) with two styling sites.
-    auto drawCaptionFlow = [&](const wchar_t* text,
-                               const D2D1_COLOR_F& color) {
-        if (!g_dw || !g_fmtInspectorCaption || !text || !*text) return;
+    // Caption-tier flowing wrapped text — reference / warning copy at the caption font's
+    // natural line height. A card builds the layout once, gives its height to Clay as the
+    // caption row's height, draws it at the row Clay returns (drawCaptionAt), and releases
+    // it in its painter. Returns nullptr on failure or empty text (no row).
+    auto makeCaptionLayout = [&](const wchar_t* text) -> IDWriteTextLayout* {
+        if (!g_dw || !g_fmtInspectorCaption || !text || !*text) return nullptr;
         const size_t n = wcslen(text);
-        // Wrap width = content column width = same right boundary that
-        // fields use (cx1 already reserves kInspectorScrollGutterTotal).
-        // Every flowing caption — Structure rationale, Identity role-
-        // collision warning, future caption-tier text — wraps at this
-        // exact boundary so caption text never overflows past field
-        // edges or into the scrollbar gutter.
-        const float  maxW = cx1 - cx0;
+        // Wrap width: a card's inner width (the column less the card's s12 padding each
+        // side), so a caption never runs into the card's edge.
+        const float  maxW = std::max(0.0f, cx1 - cx0 - 2.0f * EditorSpacing::s12);
         IDWriteTextLayout* layout = nullptr;
         if (FAILED(g_dw->CreateTextLayout(text, (UINT32)n,
                                            g_fmtInspectorCaption,
                                            maxW, 10000.0f, &layout))
             || !layout)
         {
-            return;
+            return nullptr;
         }
         // Explicit layout overrides — don't rely on format defaults:
         //   • Paragraph alignment NEAR — g_fmtInspectorCaption is created
@@ -7125,83 +9144,1280 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         layout->SetMaxWidth(maxW);
         layout->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
-        DWRITE_TEXT_METRICS m{};
-        layout->GetMetrics(&m);
-        if (cy + m.height < cyMax) {
-            g_dynBrush->SetColor(alphaScale(color, fade));
-            g_rt->DrawTextLayout({cx0, cy}, layout, g_dynBrush);
-            cy += m.height;
-        }
-        layout->Release();
+        return layout;
     };
-
-    // Inline caption — used between fields within a section (Geometry's
-    // "Position is solved by the parent layout..." explainer and the
-    // IDENTITY role-collision warning). Muted key-color at 0.7α.
-    //
-    // Tight to the field(s) ABOVE that it annotates, spaced from
-    // unrelated fields BELOW via a trailing EditorSemantic::gapTight —
-    // same logic as the header-to-content gap (separation from what it
-    // doesn't explain). The STRUCTURE section's rationale calls
-    // drawCaptionFlow directly and does NOT take this gap because it
-    // sits at the section tail with no subsequent field to crowd.
-    auto drawRationaleText = [&](const wchar_t* text) {
+    auto captionHeight = [](IDWriteTextLayout* layout) -> float {
+        DWRITE_TEXT_METRICS m{};
+        if (layout) layout->GetMetrics(&m);
+        return m.height;
+    };
+    auto drawCaptionAt = [&](IDWriteTextLayout* layout, const D2D1_RECT_F& rowRect,
+                             const D2D1_COLOR_F& color) {
+        if (!layout) return;
+        g_dynBrush->SetColor(alphaScale(color, fade));
+        g_rt->DrawTextLayout({rowRect.left, rowRect.top}, layout, g_dynBrush);
+    };
+    // Rationale captions (between fields): muted key color at 0.7 alpha.
+    auto rationaleColor = [&]() -> D2D1_COLOR_F {
         D2D1_COLOR_F col = th.inspectorKey;
         col.a *= 0.7f;
-        drawCaptionFlow(text, col);
-        cy += EditorSemantic::gapTight;
+        return col;
     };
 
-    // ── Section 1: title strip ─────────────────────────────────────────────
-    // INSPECTOR title + selection pip. Always rendered, not part of the
-    // collapsible section sequence — it's the panel's identity strip.
-    // Header tier (g_fmtInspectorHeader) so the title sits in the same
-    // type rhythm as the collapsible section headers below it. Same
-    // letterspacing treatment is desirable but the title-strip draw is
-    // simple enough that we skip the layout path here — the section
-    // headers already establish the visual rhythm; the title is a
-    // distinct one-off strip where the extra letterspacing wouldn't
-    // visibly compound. Switch to the layout path if the title later
-    // needs to align glyph-for-glyph with the section headers.
-    {
-        if (cy + kInspectorHeaderH < cyMax) {
-            g_dynBrush->SetColor(alphaScale(th.inspectorHeader, fade));
-            g_rt->DrawTextW(L"INSPECTOR", 9, g_fmtInspectorHeader,
-                            D2D1_RECT_F{cx0, cy, cx1,
-                                        cy + kInspectorHeaderH},
-                            g_dynBrush);
-            cy += kInspectorHeaderH + 2.0f;
-        }
-    }
+    // ── The panel's blocks (2c step 9). Each part of the panel adds a block (addCard /
+    //    addPlain) with its painter; InspectorLayoutBlocks then lays all of them out in one
+    //    Clay tree and the painters run, in order, at their rects. Painters capture what they
+    //    draw by value: the part's own locals are gone by the time they run. ──
+    std::vector<InsBlock> blocks;
+    blocks.reserve(24);
+    auto addCard = [&](bool open, bool hasSwitch, const InsCardRowSpec* rows, int n,
+                       bool switchAndChevron,
+                       std::function<void(const InsCardLayout&)> paint) {
+        InsBlock B;
+        B.open             = open;
+        B.hasSwitch        = hasSwitch;
+        B.switchAndChevron = switchAndChevron;
+        B.rowCount         = std::clamp(n, 0, kInsMaxSectionRows);
+        for (int i = 0; i < B.rowCount; ++i) B.rows[i] = rows[i];
+        B.paint = std::move(paint);
+        blocks.push_back(std::move(B));
+    };
+    auto addPlain = [&](const InsCardRowSpec* rows, int n,
+                        std::function<void(const InsCardLayout&)> paint) {
+        InsBlock B;
+        B.plain    = true;
+        B.rowCount = std::clamp(n, 0, kInsMaxSectionRows);
+        for (int i = 0; i < B.rowCount; ++i) B.rows[i] = rows[i];
+        B.paint = std::move(paint);
+        blocks.push_back(std::move(B));
+    };
+
+    // ── Title (2c step 7): the selection's name, with its kind beside it in label gray
+    //    ("Headlines  Zone"), as the mockups' panel heading. Nothing selected: "No zone
+    //    selected." with how to select under it. The TYPE badges moved to Developer view. ──
     const bool hasSel = (g_editorSelectIdx >= 0 &&
                          g_editorSelectIdx < (int)p.debugRects.size());
-    const wchar_t* selPip = hasSel ? L"●" : L"○";
-    const D2D1_COLOR_F& pipCol = hasSel ? th.inspectorAccent : th.inspectorKey;
-    g_dynBrush->SetColor(alphaScale(pipCol, fade));
-    g_rt->DrawTextW(selPip, 1, g_fmtInspectorValue,
-                    D2D1_RECT_F{cx1 - 14.0f,
-                                outer.top + kInspectorContentPadY,
-                                cx1,
-                                outer.top + kInspectorContentPadY +
-                                    kInspectorHeaderH},
-                    g_dynBrush);
-    cy += 4.0f;  // air below title before the first separator
-    drawSeparator();
-
-    // ── Empty state (no selection) ─────────────────────────────────────────
-    if (!hasSel) {
-        drawValueLine(L"No zone selected.", th.inspectorKey, g_fmtInspectorValue);
-        drawValueLine(L"Click a zone or use ] / [", th.inspectorKey,
-                      g_fmtInspectorValue);
-        // F34a defect-fix: the D2D clip pushed at the top of this function must be popped
-        // before EVERY exit, not just the function's natural bottom. Without this pop, the
-        // leaked clip swallows every subsequent draw call in Render() — toolbar / status
-        // strip / tool rail all render outside the leaked rect and become invisible. See
-        // F40 (RAII-style clip scope guard) for the class-level fix; this is the local
-        // patch for the F34a ship blocker.
-        g_rt->PopAxisAlignedClip();
-        return;
+    // Brand or clock selected instead of a zone (the two selections are exclusive).
+    const bool chromeSel = !hasSel && g_editorChromeSel != EditorChromeSel::None;
+    {
+        std::wstring name;
+        const wchar_t* kind = L"";
+        if (chromeSel) {
+            name = g_editorChromeSel == EditorChromeSel::Brand ? L"Brand" : L"Clock";
+        } else if (hasSel) {
+            const LayoutDebugRect& t = p.debugRects[(size_t)g_editorSelectIdx];
+            if (!t.isContainer) {
+                name = Editor_ZonePlainName(t.zoneId);
+                kind = L"Zone";
+            } else {
+                // Containers have no name of their own: the root is the strip, a nested one
+                // a container (a grid in the test fixtures). Its kind is its direction.
+                name = t.parentIdx < 0              ? std::wstring(L"Strip")
+                     : t.type == LayoutType::Grid   ? std::wstring(L"Grid")
+                                                    : std::wstring(L"Container");
+                kind = t.type == LayoutType::Grid ? L"" : Editor_DirectionName(t.type);
+            }
+        } else {
+            name = L"No zone selected.";
+        }
+        InspectorTraceTitle(name, kind);
+        // A plain block: the title line (s24), then, with nothing selected, s4 and the hint.
+        const bool empty = !hasSel && !chromeSel;
+        InsCardRowSpec rows[3];
+        int n = 0;
+        rows[n++] = {InsCardRow::Full, EditorSpacing::s24};
+        if (empty) {
+            rows[n++] = {InsCardRow::Full, EditorSpacing::s4};
+            rows[n++] = {InsCardRow::Full, kInspectorFieldH};
+        }
+        const bool named = hasSel || chromeSel;
+        addPlain(rows, n, [=, &th](const InsCardLayout& L) {
+            const D2D1_RECT_F& t = L.rows[0].row;
+            const float titleH = t.bottom - t.top;
+            IDWriteTextFormat* tf = InspectorTitleFormat();
+            float nameW = 0.0f;
+            IDWriteTextLayout* tl = nullptr;
+            if (g_dw && tf &&
+                SUCCEEDED(g_dw->CreateTextLayout(name.c_str(), (UINT32)name.size(), tf,
+                                                 cxW, titleH, &tl)) && tl)
+            {
+                tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                DWRITE_TEXT_METRICS m{};
+                tl->GetMetrics(&m);
+                nameW = std::min(m.width, cxW);
+                g_dynBrush->SetColor(alphaScale(named ? th.chromeText : th.inspectorKey, fade));
+                g_rt->DrawTextLayout({t.left, t.top}, tl, g_dynBrush);
+                tl->Release();
+            }
+            if (kind[0]) {
+                const float kx = t.left + nameW + EditorSemantic::gapTight;
+                if (kx < t.right) {
+                    g_dynBrush->SetColor(alphaScale(th.chromeTextLabel, fade));
+                    g_rt->DrawTextW(kind, (UINT32)wcslen(kind), g_fmtInspectorLabel,
+                                    D2D1_RECT_F{kx, t.top, t.right, t.bottom}, g_dynBrush);
+                }
+            }
+            if (empty) {
+                static const wchar_t kHint[] = L"Click a zone on the strip, or press ] or [";
+                g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
+                g_rt->DrawTextW(kHint, (UINT32)wcslen(kHint), g_fmtInspectorLabel,
+                                L.rows[2].row, g_dynBrush);
+            }
+        });
     }
+
+    // Test trace: the active profile's logo path, whenever it changes (also after undo).
+    if (Editor_InspectorTraceEnabled()) {
+        static bool         s_logoTraced = false;
+        static std::wstring s_lastLogo;
+        const std::wstring& lp = p.brandChrome.image.path;
+        if (!s_logoTraced || lp != s_lastLogo) {
+            s_logoTraced = true;
+            s_lastLogo   = lp;
+            const std::wstring line = L"[glazeline] logo-current path=\"" + lp + L"\"\n";
+            Editor_InspectorTrace(line.c_str());
+        }
+    }
+
+    // ── Effect cards (Overlay / Background), shared by zones and the brand ──
+    // Each card finds its entry in its own map by role, then id, as the renderer does
+    // (ResolveZoneEffect); the commits resolve the same way (InspectorEffectKeyFor), and
+    // the brand's under "brand" (InspectorEffectTargetMut). zoneId is the edit identity
+    // the card's hits carry: a zone's id, or kChromeKeyBrand.
+    auto findBgKey = [&](const ZoneConfig& z) -> const wchar_t* {
+        const auto& m = ActiveEffectsConfig().regionBackgrounds;
+        if (!z.role.empty() && m.find(z.role) != m.end()) return z.role.c_str();
+        if (!z.id.empty() && m.find(z.id) != m.end())   return z.id.c_str();
+        return nullptr;
+    };
+
+    // OVERLAY and BACKGROUND (cards, 2c step 6). OVERLAY sits above SHADOW and
+    // BACKGROUND below it, as in the mockups; Overlay and Shadow stay separate cards. A
+    // switch on the header turns each on or off (no "enabled" row); while it is off the
+    // body is hidden, and a zone with none in the file says how to add one. While on:
+    // the gradient editor (card style), and for OVERLAY an Opacity slider in percent
+    // (the file keeps opacity 0..1). OVERLAY's caption says what it is.
+    // Each card closes from its header (the switch stays on the header, and a closed
+    // card shows a one-line summary); the state is kept (InspectorToggleCollapsed).
+    // Background starts closed, Overlay and Shadow open.
+    auto gradientSummary = [](const ColorSpec& g, wchar_t* out, size_t n) {
+        if (!g.isGradient) { _snwprintf_s(out, n, _TRUNCATE, L"Solid"); return; }
+        float a = std::fmod(g.gradAngle, 360.0f);
+        if (a < 0.0f) a += 360.0f;
+        _snwprintf_s(out, n, _TRUNCATE, L"%d stops · %d°",
+                     (int)g.gradStops.size(), (int)std::lround(a));
+    };
+    auto effectCard = [&](InspectorEffectsRegion region, const wchar_t* key,
+                          const wchar_t* title, const wchar_t* caption,
+                          InspectorFieldId enabledField, const ColorSpec* grad,
+                          bool exists, bool on, const float* opacity,
+                          bool defaultCollapsed, const std::wstring& zoneId,
+                          const RegionBackground* edgeFade = nullptr) {
+        const bool open = !InspectorIsCollapsed(key, defaultCollapsed);
+        wchar_t summary[64] = L"Off";
+        if (on && grad) {
+            gradientSummary(*grad, summary, 64);
+            if (opacity) {
+                const size_t len = wcslen(summary);
+                _snwprintf_s(summary + len, 64 - len, _TRUNCATE, L" · %d%%",
+                             (int)std::lround(*opacity * 100.0f));
+            }
+        }
+        InspectorTraceCardText(key, summary, caption);
+        IDWriteTextLayout* cap = (open && caption) ? makeCaptionLayout(caption) : nullptr;
+        InsCardRowSpec rows[8];
+        int n = 0;
+        const int rCap  = cap ? n : -1;
+        if (cap) rows[n++] = {InsCardRow::Caption, captionHeight(cap)};
+        const int rNote = exists ? -1 : n;
+        if (!exists) rows[n++] = {InsCardRow::Caption, kInspectorHeaderH};
+        const bool body = on && grad;
+        const int rGrad = body ? n : -1;
+        if (body) rows[n++] = {InsCardRow::Full,
+                               Editor_GradientEditor_MeasureSpecHeight(*grad, true)};
+        const int rOpacity = (body && opacity) ? n : -1;
+        if (rOpacity >= 0) {
+            rows[n++] = {InsCardRow::Split, kInspectorFieldH, EditorSpacing::s64};
+            rows[n++] = {InsCardRow::Full, EditorSize::sliderKnob};
+        }
+        // The brand's / clock's Edge fade (background.fade): Off / Left / Right / Both, and its
+        // Width, typed or one of the quick values. A width set while Off turns the fade on at
+        // the edge toward the content (InspectorSetBgFade).
+        const BgFadeEdge fadeEdge  = edgeFade ? edgeFade->fadeEdge  : BgFadeEdge::Off;
+        const float      fadeWidth = edgeFade ? edgeFade->fadeWidth : 0.0f;
+        const int rEdge = (body && edgeFade) ? n : -1;
+        if (rEdge >= 0) rows[n++] = {InsCardRow::Field, kInsSegmentRowH};
+        const int rFadeW = rEdge >= 0 ? n : -1;
+        if (rFadeW >= 0) {
+            rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+            rows[n++] = {InsCardRow::Field, kInsSegmentRowH};
+        }
+        addCard(open, /*hasSwitch=*/true, rows, n, /*switchAndChevron=*/true,
+                [=, &th, &p](const InsCardLayout& L) mutable {
+        drawCardFrame(L, open);
+        drawCardHeader(L, key, title, /*collapsible=*/true, defaultCollapsed, summary);
+        const D2D1_RECT_F& sw = L.sw;
+        Editor_DrawSwitch(sw, on ? 1.0f : 0.0f, fade, th);
+        s_fieldHits.push_back({sw, enabledField, InspectorWidgetKind::EffectsEnabledToggle,
+                               g_activeProfileIdx, zoneId, std::wstring()});
+        InspectorTraceFieldRect(enabledField, sw, g_activeProfileIdx, zoneId);
+        if (open && rCap >= 0) drawCaptionAt(cap, L.rows[rCap].row, th.chromeTextLabel);
+        if (cap) cap->Release();
+        if (open && rNote >= 0) {
+            g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
+            static const wchar_t kOffNote[] = L"Off. Turn on to add one.";
+            g_rt->DrawTextW(kOffNote, (UINT32)wcslen(kOffNote), g_fmtInspectorLabel,
+                            L.rows[rNote].row, g_dynBrush);
+        }
+        if (open && rGrad >= 0) {
+            const int selIdx = InspectorResolveSelectedStopIdx(
+                region, g_activeProfileIdx, zoneId, *grad);
+            GradientEditorHitLayout geHits;
+            Editor_GradientEditor_RenderCard(L.rows[rGrad].row, *grad, fade, selIdx,
+                                             s_inspectorMouse, &geHits);
+            InspectorPublishGradientHits(geHits, region, zoneId, *grad);
+            overlayGradientFocus(region, zoneId, geHits);
+        }
+        if (open && rOpacity >= 0) {
+            wchar_t num[32], text[48];
+            const int pct = (int)std::lround(*opacity * 100.0f);
+            _snwprintf_s(text, _TRUNCATE, L"%d%%", pct);
+            _snwprintf_s(num, _TRUNCATE, L"%d", pct);
+            drawLabelAt(L.rows[rOpacity].label, L"Opacity");
+            drawSliderValueAt(L.rows[rOpacity].value, InspectorFieldId::OverlayOpacity,
+                              text, num, zoneId);
+            drawSliderAt(L.rows[rOpacity + 1].row, InspectorFieldId::OverlayOpacity,
+                         std::clamp(*opacity, 0.0f, 1.0f), zoneId);
+        }
+        if (open && rEdge >= 0) {
+            drawLabelAt(L.rows[rEdge].label, L"Edge fade");
+            const InsSegmentChoice edges[4] = {
+                {L"Off",   InspectorFieldId::BgFadeEdge, kBgFadeCmdOff,   fadeEdge == BgFadeEdge::Off,
+                 InspectorWidgetKind::Segment},
+                {L"Left",  InspectorFieldId::BgFadeEdge, kBgFadeCmdLeft,  fadeEdge == BgFadeEdge::Left,
+                 InspectorWidgetKind::Segment},
+                {L"Right", InspectorFieldId::BgFadeEdge, kBgFadeCmdRight, fadeEdge == BgFadeEdge::Right,
+                 InspectorWidgetKind::Segment},
+                {L"Both",  InspectorFieldId::BgFadeEdge, kBgFadeCmdBoth,  fadeEdge == BgFadeEdge::Both,
+                 InspectorWidgetKind::Segment},
+            };
+            drawSegmentsAt(L.rows[rEdge].value, edges, 4, zoneId);
+        }
+        if (open && rFadeW >= 0) {
+            drawEditableNumFieldAt(L.rows[rFadeW].label, L.rows[rFadeW].value, L"Width",
+                                   InspectorFieldId::BgFadeWidth, true, fadeWidth, zoneId, L" px");
+            InsSegmentChoice q[kBgFadeQuickCount];
+            for (int i = 0; i < kBgFadeQuickCount; ++i)
+                q[i] = {kBgFadeQuickLabel[i], InspectorFieldId::BgFadeWidthQuick, kBgFadeQuickPx[i],
+                        fadeEdge != BgFadeEdge::Off && fadeWidth == (float)kBgFadeQuickPx[i],
+                        InspectorWidgetKind::Segment};
+            drawSegmentsAt(L.rows[rFadeW + 1].value, q, kBgFadeQuickCount, zoneId);
+        }
+        });
+    };
+
+    // ── OVERLAY, SHADOW and FADE: every zone, the brand and the clock show these three
+    //    cards, in this order, built by the same three builders (owner, 2026-12-16). Each
+    //    has the on/off switch on its header; while off its body is hidden, and a zone with
+    //    none in the file says how to add one. The item says whose entries the cards edit:
+    //    a zone's (role first, then id, as the renderer binds them) or the brand's / clock's
+    //    (effects.regions.brand / .clock). A zone chooses the edge its shadow and fade run
+    //    from; a widget's run from the edge facing the content, so its cards say which edge
+    //    that is (it follows Side) instead of offering a choice. ──
+    struct InsEffectItem {
+        std::wstring      zoneId;       // the hits' edit identity: a zone's id, or "brand" / "clock"
+        const ZoneConfig* zone;         // the zone; nullptr for the brand and the clock
+        const wchar_t*    possessive;   // "this zone's", "the brand's", "the clock's"
+        const wchar_t*    name;         // "the brand", "the clock" (widgets)
+        const wchar_t*    overlayKey;   // the cards' collapse keys
+        const wchar_t*    shadowKey;
+        const wchar_t*    fadeKey;
+    };
+    // A zone's entry in one effects map, role first, then id (ResolveZoneEffect); a widget's
+    // under its key.
+    auto findEffect = [&](const auto& m, const InsEffectItem& it)
+        -> const typename std::decay_t<decltype(m)>::mapped_type* {
+        auto probe = [&](const std::wstring& k) -> const typename std::decay_t<decltype(m)>::mapped_type* {
+            if (k.empty()) return nullptr;
+            auto f = m.find(k);
+            return f != m.end() ? &f->second : nullptr;
+        };
+        if (!it.zone) return probe(it.zoneId);
+        if (auto* e = probe(it.zone->role)) return e;
+        return probe(it.zone->id);
+    };
+    // The widget's edge line: which edge, and that it follows Side.
+    auto widgetEdgeLine = [&](const InsEffectItem& it) -> std::wstring {
+        return InspectorWidgetFacesRight(p, it.zoneId)
+            ? L"Edge: right, toward the content (follows Side)."
+            : L"Edge: left, toward the content (follows Side).";
+    };
+    auto traceEdgeLine = [&](const wchar_t* key, const std::wstring& line) {
+        if (!Editor_InspectorTraceEnabled()) return;
+        const std::wstring tb = L"[inspector] card-edge key=" + std::wstring(key) +
+                                L" text=\"" + line + L"\"\n";
+        Editor_InspectorTraceFrameLine(tb.c_str());
+    };
+    // The "Off. Turn on to add one." row of a zone with no entry.
+    auto drawOffNoteAt = [&](const D2D1_RECT_F& r) {
+        g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
+        static const wchar_t kOffNote[] = L"Off. Turn on to add one.";
+        g_rt->DrawTextW(kOffNote, (UINT32)wcslen(kOffNote), g_fmtInspectorLabel, r, g_dynBrush);
+    };
+    // A width slider's two rows: label and value ("96 px", typed on click), then the track.
+    auto drawWidthSliderAt = [&](const InsCardLayout& L, int r, InspectorFieldId field,
+                                 float width, const std::wstring& zoneId) {
+        wchar_t num[32], text[48];
+        drawLabelAt(L.rows[r].label, L"Width");
+        InspectorFormatNumber(width, num, 32);
+        _snwprintf_s(text, _TRUNCATE, L"%ls px", num);
+        drawSliderValueAt(L.rows[r].value, field, text, num, zoneId);
+        drawSliderAt(L.rows[r + 1].row, field,
+                     std::clamp(width / InspectorSliderMax(field), 0.0f, 1.0f), zoneId);
+    };
+
+    // OVERLAY: a gradient over the item's own content (the gradient editor and Opacity).
+    auto addOverlayCard = [&](const InsEffectItem& it) {
+        const RegionOverlay* ov = findEffect(ActiveEffectsConfig().regionOverlays, it);
+        const std::wstring caption =
+            L"A gradient over " + std::wstring(it.possessive) + L" own content.";
+        effectCard(InspectorEffectsRegion::Overlay, it.overlayKey, L"OVERLAY", caption.c_str(),
+                   InspectorFieldId::OverlayEnabled, ov ? &ov->gradient : nullptr,
+                   ov != nullptr, ov && ov->enabled, ov ? &ov->opacity : nullptr,
+                   /*defaultCollapsed=*/false, it.zoneId);
+    };
+
+    // SHADOW: a dark fade cast from one edge onto what is beside it. A zone: Cast from (Left
+    // edge / Right edge; the file has no "both"), Width, Strength. The brand / clock show
+    // the shadow the strip draws (ResolveBrandShadow / ResolveClockShadow; the first change
+    // writes effects.regions.<key>.shadow), the edge line, Width, Strength. File keys: side,
+    // width, alpha (Strength shows alpha as a percent).
+    auto addShadowCard = [&](const InsEffectItem& it) {
+        const bool widget = (it.zone == nullptr);
+        bool exists = true, on = false, right = true;
+        float width = 0.0f, alpha = 0.0f;
+        if (widget) {
+            const LayoutCompile::WidgetShadow ws = InspectorWidgetShadow(p, it.zoneId);
+            on = ws.enabled; width = ws.width; alpha = ws.alpha;
+            right = InspectorWidgetFacesRight(p, it.zoneId);
+        } else if (const RegionShadow* sh = findEffect(ActiveEffectsConfig().regionShadows, it)) {
+            on = sh->enabled; width = sh->width; alpha = sh->alpha;
+            right = sh->side == ShadowSide::Right;
+        } else {
+            exists = false;
+        }
+        const bool open = !InspectorIsCollapsed(it.shadowKey, /*defaultCollapsed=*/false);
+        const wchar_t* edge = right ? L"right" : L"left";
+        wchar_t summary[64] = L"Off";
+        if (on) {
+            wchar_t w[32];
+            InspectorFormatNumber(width, w, 32);
+            _snwprintf_s(summary, _TRUNCATE, L"%ls · %ls px · %d%%",
+                         right ? L"Right edge" : L"Left edge", w,
+                         (int)std::lround(alpha * 100.0f));
+        }
+        const std::wstring caption = exists
+            ? L"A dark fade cast from " + std::wstring(it.possessive) + L" " + edge +
+              L" edge onto what is beside it."
+            : L"A dark fade cast from one edge of this zone onto what is beside it.";
+        InspectorTraceCardText(it.shadowKey, summary, caption.c_str());
+        const std::wstring edgeLine = widget ? widgetEdgeLine(it) : std::wstring();
+        if (widget && on) traceEdgeLine(it.shadowKey, edgeLine);
+        IDWriteTextLayout* cap  = open ? makeCaptionLayout(caption.c_str()) : nullptr;
+        IDWriteTextLayout* line = (open && on && widget) ? makeCaptionLayout(edgeLine.c_str())
+                                                         : nullptr;
+        InsCardRowSpec rows[8];
+        int n = 0;
+        int rSide = -1, rLine = -1, rWidth = -1, rStrength = -1, rNote = -1;
+        const int rCap = cap ? n : -1;
+        if (cap) rows[n++] = {InsCardRow::Caption, captionHeight(cap)};
+        if (on) {
+            if (!widget) { rSide = n; rows[n++] = {InsCardRow::Field, kInsSegmentRowH}; }
+            if (line)    { rLine = n; rows[n++] = {InsCardRow::Caption, captionHeight(line)}; }
+            rWidth    = n; rows[n++] = {InsCardRow::Split, kInspectorFieldH, EditorSpacing::s64};
+                           rows[n++] = {InsCardRow::Full, EditorSize::sliderKnob};
+            rStrength = n; rows[n++] = {InsCardRow::Split, kInspectorFieldH, EditorSpacing::s64};
+                           rows[n++] = {InsCardRow::Full, EditorSize::sliderKnob};
+        } else if (!exists) {
+            rNote = n; rows[n++] = {InsCardRow::Caption, kInspectorHeaderH};
+        }
+        const std::wstring zoneId = it.zoneId;
+        const wchar_t* key = it.shadowKey;
+        addCard(open, /*hasSwitch=*/true, rows, n, /*switchAndChevron=*/true,
+                [=, &th](const InsCardLayout& L) {
+            drawCardFrame(L, open);
+            drawCardHeader(L, key, L"SHADOW", /*collapsible=*/true, /*defaultCollapsed=*/false,
+                           summary);
+            Editor_DrawSwitch(L.sw, on ? 1.0f : 0.0f, fade, th);
+            s_fieldHits.push_back({L.sw, InspectorFieldId::ShadowEnabled,
+                                   InspectorWidgetKind::EffectsEnabledToggle,
+                                   g_activeProfileIdx, zoneId, std::wstring()});
+            InspectorTraceFieldRect(InspectorFieldId::ShadowEnabled, L.sw, g_activeProfileIdx,
+                                    zoneId);
+            if (open && rCap >= 0) drawCaptionAt(cap, L.rows[rCap].row, th.chromeTextLabel);
+            if (cap) cap->Release();
+            if (open && rNote >= 0) drawOffNoteAt(L.rows[rNote].row);
+            if (open && rSide >= 0) {
+                drawLabelAt(L.rows[rSide].label, L"Cast from");
+                // cmd numbers are the dropdown commit's: 1 = Right, 2 = Left.
+                const InsSegmentChoice side[2] = {
+                    {L"Left edge",  InspectorFieldId::ShadowSide, 2, !right,
+                     InspectorWidgetKind::Segment},
+                    {L"Right edge", InspectorFieldId::ShadowSide, 1, right,
+                     InspectorWidgetKind::Segment},
+                };
+                drawSegmentsAt(L.rows[rSide].value, side, 2, zoneId);
+            }
+            if (open && rLine >= 0) drawCaptionAt(line, L.rows[rLine].row, th.inspectorKey);
+            if (line) line->Release();
+            if (open && on) {
+                drawWidthSliderAt(L, rWidth, InspectorFieldId::ShadowWidth, width, zoneId);
+                wchar_t num[32], text[48];
+                drawLabelAt(L.rows[rStrength].label, L"Strength");
+                const int pct = (int)std::lround(alpha * 100.0f);
+                _snwprintf_s(text, _TRUNCATE, L"%d%%", pct);
+                _snwprintf_s(num, _TRUNCATE, L"%d", pct);
+                drawSliderValueAt(L.rows[rStrength].value, InspectorFieldId::ShadowAlpha,
+                                  text, num, zoneId);
+                drawSliderAt(L.rows[rStrength + 1].row, InspectorFieldId::ShadowAlpha, alpha,
+                             zoneId);
+            }
+        });
+    };
+
+    // FADE: the content thins out to nothing toward an edge; backgrounds stay. A zone fades
+    // its own text toward the edge it chooses (Left / Right / Both); the content beside the
+    // brand or clock thins out before it. Width on both. effects.regions.<key>.fade {enabled,
+    // side (zones), width}; the brand / clock show the fade the strip draws (ResolveBrandFade
+    // / ResolveClockFade: the clock's carries over clock_chrome.fade_width) and the first
+    // change writes the key.
+    auto addFadeCard = [&](const InsEffectItem& it) {
+        const bool widget = (it.zone == nullptr);
+        bool exists = true, on = false;
+        FadeSide side = FadeSide::Right;
+        float width = kDefaultFadeWidth;
+        if (widget) {
+            const LayoutCompile::WidgetFade wf = InspectorWidgetFade(p, it.zoneId);
+            on = wf.enabled; width = wf.width;
+            side = InspectorWidgetFacesRight(p, it.zoneId) ? FadeSide::Right : FadeSide::Left;
+        } else if (const RegionFade* rf = findEffect(ActiveEffectsConfig().regionFades, it)) {
+            on = rf->enabled && rf->width > 0.0f; width = rf->width; side = rf->side;
+        } else {
+            exists = false;
+        }
+        const bool open = !InspectorIsCollapsed(it.fadeKey, /*defaultCollapsed=*/false);
+        wchar_t summary[64] = L"Off";
+        if (on) {
+            wchar_t w[32];
+            InspectorFormatNumber(width, w, 32);
+            _snwprintf_s(summary, _TRUNCATE, L"%ls · %ls px",
+                         side == FadeSide::Both ? L"Both edges"
+                       : side == FadeSide::Left ? L"Left edge" : L"Right edge", w);
+        }
+        std::wstring caption;
+        if (widget) {
+            caption = L"The content beside " + std::wstring(it.name) +
+                      L" thins out to nothing before it reaches " + it.name + L".";
+        } else {
+            const wchar_t* toward = !exists                 ? L"an edge"
+                                  : side == FadeSide::Both  ? L"both edges"
+                                  : side == FadeSide::Left  ? L"its left edge"
+                                                            : L"its right edge";
+            caption = L"This zone's text thins out to nothing toward " + std::wstring(toward) +
+                      L". Its background stays.";
+        }
+        InspectorTraceCardText(it.fadeKey, summary, caption.c_str());
+        const std::wstring edgeLine = widget ? widgetEdgeLine(it) : std::wstring();
+        if (widget && on) traceEdgeLine(it.fadeKey, edgeLine);
+        IDWriteTextLayout* cap  = open ? makeCaptionLayout(caption.c_str()) : nullptr;
+        IDWriteTextLayout* line = (open && on && widget) ? makeCaptionLayout(edgeLine.c_str())
+                                                         : nullptr;
+        InsCardRowSpec rows[6];
+        int n = 0;
+        int rSide = -1, rLine = -1, rWidth = -1, rNote = -1;
+        const int rCap = cap ? n : -1;
+        if (cap) rows[n++] = {InsCardRow::Caption, captionHeight(cap)};
+        if (on) {
+            if (!widget) { rSide = n; rows[n++] = {InsCardRow::Field, kInsSegmentRowH}; }
+            if (line)    { rLine = n; rows[n++] = {InsCardRow::Caption, captionHeight(line)}; }
+            rWidth = n; rows[n++] = {InsCardRow::Split, kInspectorFieldH, EditorSpacing::s64};
+                        rows[n++] = {InsCardRow::Full, EditorSize::sliderKnob};
+        } else if (!exists) {
+            rNote = n; rows[n++] = {InsCardRow::Caption, kInspectorHeaderH};
+        }
+        const std::wstring zoneId = it.zoneId;
+        const wchar_t* key = it.fadeKey;
+        addCard(open, /*hasSwitch=*/true, rows, n, /*switchAndChevron=*/true,
+                [=, &th](const InsCardLayout& L) {
+            drawCardFrame(L, open);
+            drawCardHeader(L, key, L"FADE", /*collapsible=*/true, /*defaultCollapsed=*/false,
+                           summary);
+            Editor_DrawSwitch(L.sw, on ? 1.0f : 0.0f, fade, th);
+            s_fieldHits.push_back({L.sw, InspectorFieldId::FadeEnabled,
+                                   InspectorWidgetKind::EffectsEnabledToggle,
+                                   g_activeProfileIdx, zoneId, std::wstring()});
+            InspectorTraceFieldRect(InspectorFieldId::FadeEnabled, L.sw, g_activeProfileIdx,
+                                    zoneId);
+            if (open && rCap >= 0) drawCaptionAt(cap, L.rows[rCap].row, th.chromeTextLabel);
+            if (cap) cap->Release();
+            if (open && rNote >= 0) drawOffNoteAt(L.rows[rNote].row);
+            if (open && rSide >= 0) {
+                drawLabelAt(L.rows[rSide].label, L"Edge");
+                // cmd numbers are InspectorCommitFadeSide's: 1 = left, 2 = right, 3 = both.
+                const InsSegmentChoice sides[3] = {
+                    {L"Left",  InspectorFieldId::FadeSide, 1, side == FadeSide::Left,
+                     InspectorWidgetKind::Segment},
+                    {L"Right", InspectorFieldId::FadeSide, 2, side == FadeSide::Right,
+                     InspectorWidgetKind::Segment},
+                    {L"Both",  InspectorFieldId::FadeSide, 3, side == FadeSide::Both,
+                     InspectorWidgetKind::Segment},
+                };
+                drawSegmentsAt(L.rows[rSide].value, sides, 3, zoneId);
+            }
+            if (open && rLine >= 0) drawCaptionAt(line, L.rows[rLine].row, th.inspectorKey);
+            if (line) line->Release();
+            if (open && on)
+                drawWidthSliderAt(L, rWidth, InspectorFieldId::FadeCardWidth, width, zoneId);
+        });
+    };
+    auto addEffectCards = [&](const InsEffectItem& it) {
+        addOverlayCard(it);
+        addShadowCard(it);
+        addFadeCard(it);
+    };
+
+    // ── SIZE ── (format 2 step 5, picture 21): the same card on every item, a zone, a
+    // container, the strip, the brand and the clock. Rows:
+    //   • Width and Height, two matching rows: the label, Fixed / Fill (a segmented well),
+    //     then for Fixed the number (whole px; the kind changes only here), for Fill the size
+    //     it gets now, read only. The strip's Fill is the window size.
+    //     The brand's and clock's Width stays Fixed for now: its Fill segment is dimmed and
+    //     a line under the Width row says so, always.
+    //   • Share (a Fill item's part of the leftover, {"fill": n}): shown in Developer view, or
+    //     whenever it is not 1. Then inner (Developer view, when padded) and a grid child's
+    //     cell.
+    //   • The note for a typed value that was not kept (InspectorSizeNoteFor), then the help
+    //     line: what Fill means and the 24 px minimum.
+    //   • "N px free" when every item along a container is Fixed (decision 5): on the
+    //     container's card with "Make last item Fill" (the card's last row), on its items'
+    //     cards with "Fill uses it" (their Fill segment is the one click back).
+    // Tokens: rows and captions are the card's own (InspectorLayoutBlocks); inside a row the
+    // columns are gapTight (s8) apart, the segments pad s8 around their words, the button
+    // pads s16 each side.
+    struct SizeCardSpec {
+        std::wstring     key;                 // the hits' identity: zone id, widget key, or ""
+        const wchar_t*   which      = L"zone";   // trace: zone, container, strip, brand, clock
+        bool             kindShown  = true;   // Fixed / Fill segments
+        bool             widthFixedOnly = false;   // brand, clock: Width's Fill is dimmed
+        bool             fillW      = true;
+        bool             fillH      = true;
+        float            nowW       = 0.0f;   // the size it has now
+        float            nowH       = 0.0f;
+        InspectorFieldId numW       = InspectorFieldId::SizeW;
+        InspectorFieldId numH       = InspectorFieldId::SizeH;
+        bool             editable   = true;
+        bool             isStrip    = false;
+        bool             shareShown = false;
+        float            share      = 1.0f;
+        int              freePx     = 0;
+        bool             freeOwn    = false;  // the free room is this container's own
+        const wchar_t*   freeWhere  = L"the strip";
+        std::wstring     note;
+        bool             innerShown = false;
+        float            innerW = 0.0f, innerH = 0.0f;
+        int              gridCol = -1, gridRow = -1, colSpan = 1, rowSpan = 1;
+        std::wstring     margin;              // "left 16 px, top 8 px": its Space; "" = none
+    };
+    auto addSizeCard = [&](const SizeCardSpec& S) {
+        if (Editor_InspectorTraceEnabled()) {
+            static std::wstring s_last;
+            wchar_t tb[320];
+            _snwprintf_s(tb, _TRUNCATE,
+                L"[inspector] size-card which=%ls key=\"%ls\" w=%ls h=%ls now=%dx%d share=%g "
+                L"free=%d own=%d note=\"%ls\" space=\"%ls\"\n",
+                S.which, S.key.c_str(), S.fillW ? L"fill" : L"fixed", S.fillH ? L"fill" : L"fixed",
+                (int)std::lround(S.nowW), (int)std::lround(S.nowH), S.share, S.freePx,
+                (int)S.freeOwn, S.note.c_str(), S.margin.c_str());
+            if (s_last != tb) { s_last = tb; Editor_InspectorTrace(tb); }
+        }
+        wchar_t w[32], h[32], summary[64];
+        InspectorFormatNumber(S.nowW, w, 32);
+        InspectorFormatNumber(S.nowH, h, 32);
+        _snwprintf_s(summary, _TRUNCATE, L"%ls × %ls", S.fillW ? L"Fill" : w, S.fillH ? L"Fill" : h);
+        const bool open = !InspectorIsCollapsed(InspectorSectionKeys::kGeometry,
+                                                /*defaultCollapsed=*/false);
+        // Captions are laid out only for an open card (its painter releases them).
+        static const wchar_t kFixedText[] = L"Width stays Fixed for now.";
+        const bool fixedOnly = S.kindShown && S.widthFixedOnly;
+        IDWriteTextLayout* fixedCap = nullptr;
+        IDWriteTextLayout* freeCap  = nullptr;
+        IDWriteTextLayout* noteCap  = nullptr;
+        IDWriteTextLayout* cap      = nullptr;
+        std::wstring freeText, capText;
+        if (open) {
+            if (fixedOnly) fixedCap = makeCaptionLayout(kFixedText);
+            if (S.freePx > 0) {
+                wchar_t fb[128];
+                if (S.freeOwn)
+                    _snwprintf_s(fb, _TRUNCATE, L"%d px free: every item in it is Fixed.", S.freePx);
+                else
+                    _snwprintf_s(fb, _TRUNCATE, L"%d px free in %ls. Fill uses it.", S.freePx,
+                                 S.freeWhere);
+                freeText = fb;
+                freeCap = makeCaptionLayout(fb);
+            }
+            if (!S.note.empty()) noteCap = makeCaptionLayout(S.note.c_str());
+            if (S.kindShown) {
+                const bool anyFill  = S.fillW || S.fillH;
+                const bool anyFixed = !S.fillW || !S.fillH;
+                if (anyFill) capText = S.isStrip ? L"Fill uses the window size."
+                                                 : L"Fill takes what the Fixed items leave.";
+                if (anyFixed) {
+                    wchar_t mb[64];
+                    _snwprintf_s(mb, _TRUNCATE, L"At least %d px. Typing less sets %d.",
+                                 (int)LayoutCompile::kMinItemPx, (int)LayoutCompile::kMinItemPx);
+                    if (!capText.empty()) capText += L" ";
+                    capText += mb;
+                }
+                if (S.shareShown)
+                    capText += L" Share is its part of what is left, beside the other Fill items.";
+                cap = makeCaptionLayout(capText.c_str());
+            }
+        }
+        // Order: the field rows, the typed-value note, the help line, Space, then the
+        // free room and "Make last item Fill" last.
+        InsCardRowSpec rows[12];
+        int n = 0;
+        const int rW = n; rows[n++] = {InsCardRow::Field, kInsSegmentRowH};
+        const int rFixed = fixedCap ? n : -1;
+        if (fixedCap) rows[n++] = {InsCardRow::Caption, captionHeight(fixedCap)};
+        const int rH = n; rows[n++] = {InsCardRow::Field, kInsSegmentRowH};
+        const int rShare = S.shareShown ? n : -1;
+        if (S.shareShown) rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+        const int rInner = S.innerShown ? n : -1;
+        if (S.innerShown) rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+        const int rCell = S.gridCol >= 0 ? n : -1;
+        if (S.gridCol >= 0) rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+        const int rNote = noteCap ? n : -1;
+        if (noteCap) rows[n++] = {InsCardRow::Caption, captionHeight(noteCap)};
+        const int rCap = cap ? n : -1;
+        if (cap) rows[n++] = {InsCardRow::Caption, captionHeight(cap)};
+        // The Space row's sides ("left 24 px, top 8 px"), wrapped only after a comma to the
+        // room left of its Clear pill (the value track less the pill and gapTight); the row
+        // grows by a line for each wrap.
+        static const wchar_t kClearSpace[] = L"Clear";
+        IDWriteTextLayout* spaceText = nullptr;
+        float spaceClearW = 0.0f;
+        float spaceRowH = EditorSize::controlHeight;
+        if (open && !S.margin.empty() && g_dw && g_fmtInspectorValue && g_fmtPillCenter) {
+            IDWriteTextLayout* cl = nullptr;
+            if (SUCCEEDED(g_dw->CreateTextLayout(kClearSpace, (UINT32)wcslen(kClearSpace), g_fmtPillCenter,
+                                                 cxW, EditorSize::controlHeight, &cl)) && cl) {
+                DWRITE_TEXT_METRICS cm{};
+                cl->GetMetrics(&cm);
+                spaceClearW = std::ceil(cm.width) + 2.0f * EditorSpacing::s16;
+                cl->Release();
+            }
+            std::wstring t = S.margin;   // a space after a comma is the only place to wrap
+            for (size_t i = 0; i < t.size(); ++i)
+                if (t[i] == L' ' && (i == 0 || t[i - 1] != L',')) t[i] = L' ';
+            const float room = std::max(0.0f, cxW - 2.0f * EditorSpacing::s12 - labelTrackW -
+                                                  spaceClearW - EditorSemantic::gapTight);
+            if (SUCCEEDED(g_dw->CreateTextLayout(t.c_str(), (UINT32)t.size(), g_fmtInspectorValue,
+                                                 room, 10000.0f, &spaceText)) && spaceText) {
+                spaceText->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                spaceText->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                DWRITE_TEXT_METRICS sm{};
+                spaceText->GetMetrics(&sm);
+                spaceRowH = std::max(spaceRowH, std::ceil(sm.height));
+            }
+        }
+        const int rSpace = spaceText ? n : -1;
+        if (rSpace >= 0) rows[n++] = {InsCardRow::Field, spaceRowH};
+        const int rFree = freeCap ? n : -1;
+        if (freeCap) rows[n++] = {InsCardRow::Caption, captionHeight(freeCap)};
+        const int rFreeBtn = (freeCap && S.freeOwn) ? n : -1;
+        if (rFreeBtn >= 0) rows[n++] = {InsCardRow::Full, EditorSize::controlHeight};
+        addCard(open, /*hasSwitch=*/false, rows, n, false,
+                [=, &th](const InsCardLayout& L) mutable {
+            drawCardFrame(L, open);
+            drawCardHeader(L, InspectorSectionKeys::kGeometry, L"SIZE",
+                           /*collapsible=*/true, /*defaultCollapsed=*/false, summary);
+            if (!open) return;
+            // The two rows share three columns of their own, so they match: the label (as
+            // wide as "Height"), Fixed / Fill (two equal segments, "Fixed" plus s8 each side),
+            // then the number or the size now, which takes the rest; gapTight between the
+            // columns. The card's label track is too wide to leave room for both controls.
+            auto textW = [&](const wchar_t* t, IDWriteTextFormat* f) -> float {
+                float tw = 0.0f;
+                IDWriteTextLayout* tl = nullptr;
+                if (g_dw && f &&
+                    SUCCEEDED(g_dw->CreateTextLayout(t, (UINT32)wcslen(t), f, cxW,
+                                                     kInspectorFieldH, &tl)) && tl) {
+                    DWRITE_TEXT_METRICS m{};
+                    tl->GetMetrics(&m);
+                    tw = std::ceil(m.width);
+                    tl->Release();
+                }
+                return tw;
+            };
+            const float labelW = std::max(textW(L"Width", g_fmtInspectorLabel),
+                                          textW(L"Height", g_fmtInspectorLabel));
+            const float segW = std::max(textW(L"Fill", g_fmtInspectorValue),
+                                        textW(L"Fixed", g_fmtInspectorValue)) +
+                               2.0f * EditorSpacing::s8;
+            const float kindW = 2.0f * segW + 2.0f * kInsSegmentInset;
+            auto axisRow = [&](int r, const wchar_t* label, bool axisW, bool fill) {
+                const D2D1_RECT_F& row = L.rows[r].row;
+                const float kindL = row.left + labelW + EditorSemantic::gapTight;
+                const float numL  = S.kindShown ? kindL + kindW + EditorSemantic::gapTight : kindL;
+                const float fieldTop = row.top + (row.bottom - row.top - kInspectorFieldH) * 0.5f;
+                drawLabelAt({row.left, row.top, kindL, row.bottom}, label);
+                if (S.kindShown) {
+                    const InspectorFieldId fid = axisW ? InspectorFieldId::WidthKind
+                                                       : InspectorFieldId::HeightKind;
+                    const bool fillOff = axisW && fixedOnly && !fill;
+                    const InsSegmentChoice kind[2] = {
+                        {L"Fixed", fid, 2, !fill, InspectorWidgetKind::Segment},
+                        {L"Fill",  fid, 1, fill,  InspectorWidgetKind::Segment, fillOff},
+                    };
+                    drawSegmentsAt({kindL, row.top, kindL + kindW, row.bottom}, kind, 2, S.key);
+                }
+                const float now = axisW ? S.nowW : S.nowH;
+                if (!fill || !S.kindShown) {
+                    drawEditableNumFieldPrefix(L"", axisW ? S.numW : S.numH, S.editable, now,
+                                               {numL, fieldTop, row.right, fieldTop + kInspectorFieldH},
+                                               S.key, nullptr, L" px");
+                    return;
+                }
+                // Fill: the size it gets now, read only, at the row's end.
+                wchar_t nb[48], num[32];
+                InspectorFormatNumber(std::round(now), num, 32);
+                _snwprintf_s(nb, _TRUNCATE, L"now %ls px", num);
+                IDWriteTextLayout* tl = nullptr;
+                const UINT32 len = (UINT32)wcslen(nb);
+                if (g_dw && g_fmtInspectorValue &&
+                    SUCCEEDED(g_dw->CreateTextLayout(nb, len, g_fmtInspectorValue,
+                                                     std::max(0.0f, row.right - numL),
+                                                     row.bottom - row.top, &tl)) && tl) {
+                    tl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    if (g_typoTnum) tl->SetTypography(g_typoTnum, DWRITE_TEXT_RANGE{0, len});
+                    g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
+                    g_rt->DrawTextLayout({numL, row.top}, tl, g_dynBrush);
+                    tl->Release();
+                }
+            };
+            axisRow(rW, L"Width",  true,  S.fillW);
+            if (rFixed >= 0) {
+                drawCaptionAt(fixedCap, L.rows[rFixed].row, rationaleColor());
+                InspectorTraceSizeCaption(S.which, L"fixed", L.rows[rFixed].row, kFixedText);
+                fixedCap->Release();
+            }
+            axisRow(rH, L"Height", false, S.fillH);
+            if (rShare >= 0)
+                drawEditableNumFieldAt(L.rows[rShare].label, L.rows[rShare].value, L"Share",
+                                       InspectorFieldId::FillWeight, S.editable, S.share, S.key);
+            if (rInner >= 0) {
+                wchar_t iw[32], ih[32], buf[64];
+                InspectorFormatNumber(S.innerW, iw, 32);
+                InspectorFormatNumber(S.innerH, ih, 32);
+                _snwprintf_s(buf, _TRUNCATE, L"%ls × %ls", iw, ih);
+                drawLabelAt(L.rows[rInner].label, L"inner");
+                drawValueAt(L.rows[rInner].value, buf);
+            }
+            if (rCell >= 0) {
+                wchar_t buf[96];
+                if (S.colSpan > 1 || S.rowSpan > 1)
+                    _snwprintf_s(buf, _TRUNCATE, L"Column %d, row %d · %d × %d",
+                                 S.gridCol + 1, S.gridRow + 1, S.colSpan, S.rowSpan);
+                else
+                    _snwprintf_s(buf, _TRUNCATE, L"Column %d, row %d", S.gridCol + 1, S.gridRow + 1);
+                drawLabelAt(L.rows[rCell].label, L"Grid cell");
+                drawValueAt(L.rows[rCell].value, buf);
+            }
+            if (rNote >= 0) {
+                drawCaptionAt(noteCap, L.rows[rNote].row, th.inspectorValue);
+                InspectorTraceSizeCaption(S.which, L"note", L.rows[rNote].row, S.note.c_str());
+                noteCap->Release();
+            }
+            if (rCap >= 0) {
+                drawCaptionAt(cap, L.rows[rCap].row, rationaleColor());
+                InspectorTraceSizeCaption(S.which, L"help", L.rows[rCap].row, capText.c_str());
+                cap->Release();
+            }
+            if (rSpace >= 0) {
+                // Space (picture 21): the label, the side(s) and sizes, and Clear at the row's
+                // end (a pill, s16 each side of its word, as "Make last item Fill"). Label and
+                // pill sit on the first line; the sides are centered in the row.
+                const InsRowRects& sr = L.rows[rSpace];
+                const float lineB = sr.row.top + EditorSize::controlHeight;
+                drawLabelAt({sr.label.left, sr.label.top, sr.label.right, lineB}, L"Space");
+                const D2D1_RECT_F br = {sr.row.right - spaceClearW, sr.row.top, sr.row.right, lineB};
+                DWRITE_TEXT_METRICS sm{};
+                spaceText->GetMetrics(&sm);
+                g_dynBrush->SetColor(alphaScale(th.inspectorValue, fade));
+                g_rt->DrawTextLayout({sr.value.left, sr.row.top + 0.5f * (spaceRowH - sm.height)},
+                                     spaceText, g_dynBrush);
+                spaceText->Release();
+                PillBackgroundSpec spec = { br, Editor_PillRadius(br), PillVariant::Glass,
+                                            /*zeroAlphaIdle=*/false, /*paintActiveStroke=*/false };
+                const PillBackgroundState st = { 0.0f, false, false, fade };
+                Editor_PillButton_DrawBackground(spec, st, th);
+                g_dynBrush->SetColor(Editor_PillButton_LabelColor(spec, st, th));
+                g_rt->DrawTextW(kClearSpace, (UINT32)wcslen(kClearSpace), g_fmtPillCenter, br, g_dynBrush);
+                s_fieldHits.push_back({ br, InspectorFieldId::ClearMargin, InspectorWidgetKind::ChromeButton,
+                                        g_activeProfileIdx, S.key, std::wstring{} });
+                InspectorTraceButton(L"Clear space", br);
+            }
+            if (rFree >= 0) {
+                drawCaptionAt(freeCap, L.rows[rFree].row, th.inspectorValue);
+                InspectorTraceSizeCaption(S.which, L"free", L.rows[rFree].row, freeText.c_str());
+                freeCap->Release();
+            }
+            if (rFreeBtn >= 0) {
+                static const wchar_t kLabel[] = L"Make last item Fill";
+                const D2D1_RECT_F& pr = L.rows[rFreeBtn].row;
+                const D2D1_RECT_F r = {pr.left, pr.top,
+                                       pr.left + textW(kLabel, g_fmtPillCenter) + 2.0f * EditorSpacing::s16,
+                                       pr.top + EditorSize::controlHeight};
+                PillBackgroundSpec spec = { r, Editor_PillRadius(r), PillVariant::Glass,
+                                            /*zeroAlphaIdle=*/false, /*paintActiveStroke=*/false };
+                const PillBackgroundState st = { 0.0f, false, false, fade };
+                Editor_PillButton_DrawBackground(spec, st, th);
+                g_dynBrush->SetColor(Editor_PillButton_LabelColor(spec, st, th));
+                g_rt->DrawTextW(kLabel, (UINT32)wcslen(kLabel), g_fmtPillCenter, r, g_dynBrush);
+                s_fieldHits.push_back({ r, InspectorFieldId::MakeLastFill, InspectorWidgetKind::ChromeButton,
+                                        g_activeProfileIdx, std::wstring{}, std::wstring{} });
+                InspectorTraceButton(kLabel, r);
+            }
+        });
+    };
+
+    // ── Brand / clock panel ────────────────────────────────────────────────
+    // The brand, in the mockup's order: LOGO (its file, Replace logo… and Remove), TEXT (the
+    // layout's brand text, and the text color, which colors.json sets for every layout),
+    // SIZE (Width, Height), PLACE (Side, Gap), OVERLAY, SHADOW, FADE (addEffectCards, as a
+    // zone), BACKGROUND (effects.regions.brand.background, the zone gradient editor; off = the
+    // brand color from colors.json). The clock: FORMAT (12 / 24 hour, Seconds), SIZE, PLACE,
+    // TEXT (Size and Weight for this layout, Text color for every layout; the font is the
+    // layout's, named in one line), OVERLAY, SHADOW, FADE.
+    if (chromeSel) {
+        static const std::wstring kBrandKey = kChromeKeyBrand;
+        static const std::wstring kClockKey = kChromeKeyClock;
+        const EditorChromeSel which     = g_editorChromeSel;
+        const bool            isBrand   = (which == EditorChromeSel::Brand);
+        const std::wstring    chromeKey = isBrand ? kBrandKey : kClockKey;
+        const D2D1_RECT_F     cr        = Editor_ChromeRect(which);
+        const bool            resizable = Editor_ChromeResizable(which);
+
+        // Test trace: what the panel shows, whenever it changes (also after undo).
+        if (Editor_InspectorTraceEnabled()) {
+            static std::wstring s_lastState;
+            const LayoutCompile::WidgetShadow ws = InspectorWidgetShadow(p, chromeKey);
+            wchar_t tb[512];
+            if (isBrand) {
+                _snwprintf_s(tb, _TRUNCATE,
+                    L"[inspector] widget-state which=brand side=%ls side_set=%d gap=%g gap_set=%d "
+                    L"width=%d shadow=%d shadow_w=%g shadow_a=%g shadow_key=%d\n",
+                    p.brandChrome.side == WidgetSide::Right ? L"right" : L"left",
+                    (int)(p.brandChrome.side != WidgetSide::Left), EffectiveBrandGap(p), (int)p.hasBrandGap,
+                    (int)std::lround(cr.right - cr.left), (int)ws.enabled, ws.width, ws.alpha,
+                    (int)ws.fromKey);
+            } else {
+                const ClockChromeDetails& c = p.clockChrome;
+                _snwprintf_s(tb, _TRUNCATE,
+                    L"[inspector] widget-state which=clock side=%ls side_set=%d gap=%g gap_set=%d "
+                    L"width=%d hours=%d hours_set=%d seconds=%d seconds_set=%d size=%g weight=%d "
+                    L"color=%ls shadow=%d shadow_w=%g shadow_a=%g shadow_key=%d\n",
+                    c.side == WidgetSide::Left ? L"left" : L"right", (int)(c.side != WidgetSide::Right),
+                    EffectiveClockGap(p), (int)p.hasClockGap,
+                    (int)std::lround(cr.right - cr.left), c.hours, (int)c.hoursSet,
+                    (int)c.seconds, (int)c.secondsSet, p.typography.clock.size,
+                    (int)p.typography.clock.weight,
+                    EmitColorSpecValue(ClockTextColorFor(p.clockChrome)).c_str(),
+                    (int)ws.enabled, ws.width, ws.alpha, (int)ws.fromKey);
+            }
+            // Both widgets: the fade, at the end of the line.
+            const LayoutCompile::WidgetFade wf = InspectorWidgetFade(p, chromeKey);
+            const size_t len = wcslen(tb);
+            if (len > 0 && tb[len - 1] == L'\n') {
+                _snwprintf_s(tb + len - 1, _countof(tb) - (len - 1), _TRUNCATE,
+                             L" fade=%d fade_w=%g fade_key=%d\n",
+                             (int)wf.enabled, wf.width, (int)wf.fromKey);
+            }
+            if (s_lastState != tb) {
+                s_lastState = tb;
+                Editor_InspectorTrace(tb);
+            }
+        }
+
+        // Text color: a well holding the swatch and the hex (Geist Mono), padded like a
+        // field's text; the whole well opens the picker.
+        auto drawColorWellAt = [&](const InsRowRects& row, const wchar_t* label,
+                                   InspectorFieldId field, const ColorSpec& color,
+                                   const std::wstring& key) {
+            drawLabelAt(row.label, label);
+            const D2D1_RECT_F vr = row.value;
+            drawFieldBackground(vr, InspectorFieldVisualState::EnabledSet, false);
+            const float sz  = EditorSize::swatchSize;
+            const float rad = EditorRadius::swatch;
+            const float sx  = vr.left + kInsFieldTextPadX;
+            const float sy  = 0.5f * (vr.top + vr.bottom) - 0.5f * sz;
+            const D2D1_RECT_F sw = {sx, sy, sx + sz, sy + sz};
+            D2D1_COLOR_F sc = color.isGradient && !color.gradStops.empty()
+                            ? color.gradStops.front().color : color.solid;
+            sc.a *= fade;
+            g_dynBrush->SetColor(sc);
+            g_rt->FillRoundedRectangle({sw, rad, rad}, g_dynBrush);
+            constexpr float kSwatchRimA = 0.18f;   // the gradient card's swatch rim
+            const float h = 0.5f * EditorStroke::hairline;
+            g_dynBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, kSwatchRimA * fade));
+            g_rt->DrawRoundedRectangle(
+                {{sw.left + h, sw.top + h, sw.right - h, sw.bottom - h}, rad - h, rad - h},
+                g_dynBrush, EditorStroke::hairline);
+            const std::wstring hex = EmitColorSpecValue(color);
+            if (g_fmtHexMono) {
+                g_dynBrush->SetColor(alphaScale(th.inspectorValue, fade));
+                g_rt->DrawTextW(hex.c_str(), (UINT32)hex.size(), g_fmtHexMono,
+                                D2D1_RECT_F{sw.right + EditorSemantic::gapTight, vr.top,
+                                            vr.right - kInsFieldTextPadX, vr.bottom},
+                                g_dynBrush);
+            }
+            s_fieldHits.push_back({ vr, field, InspectorWidgetKind::ChromeButton,
+                                    g_activeProfileIdx, key, hex });
+            InspectorTraceFieldRect(field, vr, g_activeProfileIdx, key);
+        };
+
+        // SIZE (addSizeCard): Width and Height of the widget's strip item. Width is the
+        // number (it stays Fixed for now: Fill is dimmed, with a line that says so); Height is
+        // Fill (the strip's) or Fixed. Not shown
+        // when the widget has no item (nothing to size).
+        auto addWidgetSizeCard = [&]() {
+            const LayoutChild* item = FindStripWidget(p, isBrand ? StripWidget::Brand
+                                                                 : StripWidget::Clock);
+            if (!item) return;
+            SizeCardSpec S;
+            S.key       = chromeKey;
+            S.which     = isBrand ? L"brand" : L"clock";
+            S.kindShown = resizable;
+            S.widthFixedOnly = true;
+            S.editable  = resizable;
+            S.fillW     = item->w.IsFill();
+            S.fillH     = item->h.IsFill();
+            S.nowW      = std::round(cr.right - cr.left);
+            S.nowH      = std::round(cr.bottom - cr.top);
+            S.numW      = InspectorFieldId::ChromeWidth;
+            S.numH      = InspectorFieldId::ChromeHeight;
+            S.note      = InspectorSizeNoteFor(S.nowW, S.nowH, S.fillW, S.fillH);
+            S.margin    = Editor_Side_MarginText(item->margin);
+            addSizeCard(S);
+        };
+
+        // PLACE: Side (which end of the strip: brand_chrome.side / clock_chrome.side) and Gap
+        // (brand.margin_right / clock.margin_left; the default shows when the key is absent).
+        // Width moved to the SIZE card (format 2 step 5).
+        auto addPlaceCard = [&]() {
+            addWidgetSizeCard();
+            const WidgetSide side = isBrand ? p.brandChrome.side : p.clockChrome.side;
+            const float gap = isBrand ? EffectiveBrandGap(p) : EffectiveClockGap(p);
+            IDWriteTextLayout* note = makeCaptionLayout(
+                L"Side is the end of the strip it sits on. Gap is the space between it and the content.");
+            InsCardRowSpec rows[3];
+            int n = 0;
+            const int rSide = n; rows[n++] = {InsCardRow::Field, kInsSegmentRowH};
+            const int rGap  = n; rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+            const int rNote = note ? n : -1;
+            if (note) rows[n++] = {InsCardRow::Caption, captionHeight(note)};
+            addCard(/*open=*/true, /*hasSwitch=*/false, rows, n, false,
+                    [=, &th](const InsCardLayout& L) {
+                drawCardFrame(L, /*open=*/true);
+                drawCardHeader(L, L"chrome.place", L"PLACE", /*collapsible=*/false,
+                               /*defaultCollapsed=*/false, nullptr);
+                drawLabelAt(L.rows[rSide].label, L"Side");
+                const InsSegmentChoice ends[2] = {
+                    {L"Left end",  InspectorFieldId::WidgetSide, 1,
+                     side == WidgetSide::Left,  InspectorWidgetKind::Segment},
+                    {L"Right end", InspectorFieldId::WidgetSide, 2,
+                     side == WidgetSide::Right, InspectorWidgetKind::Segment},
+                };
+                drawSegmentsAt(L.rows[rSide].value, ends, 2, chromeKey);
+                drawEditableNumFieldAt(L.rows[rGap].label, L.rows[rGap].value, L"Gap",
+                                       InspectorFieldId::WidgetGap, true, gap, chromeKey,
+                                       L" px");
+                if (note) {
+                    drawCaptionAt(note, L.rows[rNote].row, rationaleColor());
+                    note->Release();
+                }
+            });
+        };
+
+        // OVERLAY, SHADOW and FADE, the same cards a zone shows (addEffectCards).
+        const InsEffectItem widgetItem = {
+            chromeKey, nullptr,
+            isBrand ? L"the brand's" : L"the clock's",
+            isBrand ? L"the brand"   : L"the clock",
+            isBrand ? L"chrome.brand.overlay" : L"chrome.clock.overlay",
+            isBrand ? L"chrome.brand.shadow"  : L"chrome.clock.shadow",
+            isBrand ? L"chrome.brand.fade"    : L"chrome.clock.fade",
+        };
+
+        if (!isBrand) {
+            // FORMAT: 12-hour / 24-hour (clock_chrome.hours) and Seconds (clock_chrome.seconds).
+            {
+                const wchar_t* key = L"chrome.clock.format";
+                const int  hours   = p.clockChrome.hours;
+                const bool seconds = p.clockChrome.seconds;
+                const bool open    = !InspectorIsCollapsed(key, /*defaultCollapsed=*/false);
+                wchar_t summary[48];
+                _snwprintf_s(summary, _TRUNCATE, L"%ls · %ls",
+                             hours == 24 ? L"24-hour" : L"12-hour",
+                             seconds ? L"seconds" : L"no seconds");
+                InsCardRowSpec rows[2];
+                int n = 0;
+                if (open) {
+                    rows[n++] = {InsCardRow::Field, kInsSegmentRowH};    // 12 / 24
+                    rows[n++] = {InsCardRow::Field, kInspectorFieldH};   // Seconds
+                }
+                addCard(open, /*hasSwitch=*/false, rows, n, false,
+                        [=, &th](const InsCardLayout& L) {
+                    drawCardFrame(L, open);
+                    drawCardHeader(L, key, L"FORMAT", /*collapsible=*/true,
+                                   /*defaultCollapsed=*/false, summary);
+                    if (!open) return;
+                    drawLabelAt(L.rows[0].label, L"Hours");
+                    const InsSegmentChoice fmt[2] = {
+                        {L"12-hour", InspectorFieldId::ClockHours, 12, hours != 24,
+                         InspectorWidgetKind::Segment},
+                        {L"24-hour", InspectorFieldId::ClockHours, 24, hours == 24,
+                         InspectorWidgetKind::Segment},
+                    };
+                    drawSegmentsAt(L.rows[0].value, fmt, 2, kClockKey);
+                    // Seconds: a switch at the start of the control track; a click sets the
+                    // other state (cmd 2 = on, 1 = off).
+                    drawLabelAt(L.rows[1].label, L"Seconds");
+                    const D2D1_RECT_F vr = L.rows[1].value;
+                    const float sy = 0.5f * (vr.top + vr.bottom) - 0.5f * EditorSize::switchHeight;
+                    const D2D1_RECT_F sw = {vr.left, sy, vr.left + EditorSize::switchWidth,
+                                            sy + EditorSize::switchHeight};
+                    Editor_DrawSwitch(sw, seconds ? 1.0f : 0.0f, fade, th);
+                    InspectorFieldHit hit{sw, InspectorFieldId::ClockSeconds,
+                                          InspectorWidgetKind::Segment, g_activeProfileIdx,
+                                          kClockKey, std::wstring(seconds ? L"on" : L"off")};
+                    hit.gradAux = seconds ? 1 : 2;
+                    s_fieldHits.push_back(hit);
+                    InspectorTraceFieldRect(InspectorFieldId::ClockSeconds, sw,
+                                            g_activeProfileIdx, kClockKey);
+                });
+            }
+
+            addPlaceCard();
+
+            // TEXT: Size and Weight (typography.roles.clock) and Text color (the clock item's
+            // color; colors.json clock.color when unset), all this layout's. No font picker:
+            // the font is the layout's typography.family, which the brand and badges share;
+            // the line says where it is set (the layout file; the editor has no control for it).
+            {
+                const FontRole role = p.typography.clock;
+                const ColorSpec textColor = ClockTextColorFor(p.clockChrome);
+                const std::wstring fontLine =
+                    L"Font: " + p.typography.family +
+                    L", shared with the brand and badges. To change it, edit \"family\" under"
+                    L" \"typography\" in the layout file.";
+                InspectorTraceCardText(L"chrome.clock.text", L"", fontLine.c_str());
+                const wchar_t* noteText = L"Size, weight and text color are for this layout.";
+                InspectorTraceCardText(L"chrome.clock.text", L"", noteText);
+                IDWriteTextLayout* font = makeCaptionLayout(fontLine.c_str());
+                IDWriteTextLayout* note = makeCaptionLayout(noteText);
+                InsCardRowSpec rows[6];
+                int n = 0;
+                rows[n++] = {InsCardRow::Field, kInspectorFieldH};   // Size
+                rows[n++] = {InsCardRow::Field, kInspectorFieldH};   // Weight
+                rows[n++] = {InsCardRow::Field, kInspectorFieldH};   // Text color
+                const int rApply = n;
+                rows[n++] = {InsCardRow::Full, EditorSize::controlHeight};   // Apply to all layouts
+                const int rFont = font ? n : -1;
+                if (font) rows[n++] = {InsCardRow::Caption, captionHeight(font)};
+                const int rNote = note ? n : -1;
+                if (note) rows[n++] = {InsCardRow::Caption, captionHeight(note)};
+                addCard(/*open=*/true, /*hasSwitch=*/false, rows, n, false,
+                        [=, &th](const InsCardLayout& L) {
+                    drawCardFrame(L, /*open=*/true);
+                    drawCardHeader(L, L"chrome.clock.text", L"TEXT", /*collapsible=*/false,
+                                   /*defaultCollapsed=*/false, nullptr);
+                    drawEditableNumFieldAt(L.rows[0].label, L.rows[0].value, L"Size",
+                                           InspectorFieldId::ClockTextSize, true, role.size,
+                                           kClockKey, L" px");
+                    const wchar_t* weight = ClockWeightLabel(role.weight);
+                    drawMenuAt(L.rows[1].label, L.rows[1].value, L"Weight",
+                               InspectorFieldId::ClockTextWeight, InspectorWidgetKind::Dropdown,
+                               weight, /*muted=*/false, std::wstring(weight), kClockKey);
+                    drawColorWellAt(L.rows[2], L"Text color", InspectorFieldId::ClockTextColor,
+                                    textColor, kClockKey);
+                    InspectorDrawApplyAllPill(L.rows[rApply].row, /*brand=*/false, th, fade);
+                    if (font) {
+                        drawCaptionAt(font, L.rows[rFont].row, rationaleColor());
+                        font->Release();
+                    }
+                    if (note) {
+                        drawCaptionAt(note, L.rows[rNote].row, rationaleColor());
+                        note->Release();
+                    }
+                });
+            }
+
+            addEffectCards(widgetItem);
+
+            // BACKGROUND: this layout's clock background (effects.regions.clock.background),
+            // the brand's card: the zone gradient editor and Edge fade. Its text color is in
+            // the TEXT card above.
+            {
+                const auto& m = ActiveEffectsConfig().regionBackgrounds;
+                auto it = m.find(kClockKey);
+                const RegionBackground* bg = (it != m.end()) ? &it->second : nullptr;
+                effectCard(InspectorEffectsRegion::Background, L"chrome.clock.background",
+                           L"BACKGROUND", L"For this layout only. When off, the strip shows behind the clock."
+                                          L" Edge fade blends it into the strip; the time stays whole."
+                                          L" The Overlay card draws over this color.",
+                           InspectorFieldId::BackgroundEnabled, bg ? &bg->gradient : nullptr,
+                           bg != nullptr, bg && bg->enabled, nullptr,
+                           /*defaultCollapsed=*/false, kClockKey, bg);
+            }
+        }
+
+        if (isBrand) {
+            const std::wstring logoPath = p.brandChrome.image.path;
+            IDWriteTextLayout* note = makeCaptionLayout(L"PNG or SVG, or drop a file on the brand.");
+            InsCardRowSpec rows[3];
+            int n = 0;
+            rows[n++] = {InsCardRow::Field, kInspectorFieldH};          // File
+            rows[n++] = {InsCardRow::Full,  EditorSize::controlHeight}; // the two pills
+            const int rNote = note ? n : -1;
+            if (note) rows[n++] = {InsCardRow::Caption, captionHeight(note)};
+            addCard(/*open=*/true, /*hasSwitch=*/false, rows, n, false,
+                    [=, &th](const InsCardLayout& L) {
+                drawCardFrame(L, /*open=*/true);
+                drawCardHeader(L, L"chrome.logo", L"LOGO", /*collapsible=*/false,
+                               /*defaultCollapsed=*/false, nullptr);
+                const size_t slash = logoPath.find_last_of(L"/\\");
+                const wchar_t* fileName =
+                    logoPath.empty() ? L"No logo"
+                                     : logoPath.c_str() + (slash == std::wstring::npos ? 0 : slash + 1);
+                drawKeyValAt(L.rows[0].label, L.rows[0].value, L"File", fileName);
+
+                // Two pills on one row, each as wide as its word plus padding.
+                const D2D1_RECT_F& pr = L.rows[1].row;
+                const float pillH = EditorSize::controlHeight;
+                const float padX  = EditorSpacing::s16;
+                auto pillWidth = [&](const wchar_t* label) -> float {
+                    float textW = 0.0f;
+                    IDWriteTextLayout* tl = nullptr;
+                    if (g_dw && g_fmtPillCenter &&
+                        SUCCEEDED(g_dw->CreateTextLayout(label, (UINT32)wcslen(label),
+                                                         g_fmtPillCenter, cxW, pillH, &tl)) && tl)
+                    {
+                        DWRITE_TEXT_METRICS m{};
+                        tl->GetMetrics(&m);
+                        textW = m.width;
+                        tl->Release();
+                    }
+                    return std::ceil(textW) + 2.0f * padX;
+                };
+                struct LogoPill {
+                    const wchar_t*   label;
+                    const wchar_t*   traceLabel;   // plain ASCII for the test trace
+                    InspectorFieldId field;
+                    bool             primary;
+                    bool             enabled;
+                };
+                const LogoPill pills[] = {
+                    { L"Replace logo…", L"Replace logo...", InspectorFieldId::LogoReplace, true,  true },
+                    { L"Remove",        L"Remove",     InspectorFieldId::LogoRemove,  false, !logoPath.empty() },
+                };
+                float pillX = pr.left;
+                for (const LogoPill& lpill : pills) {
+                    const D2D1_RECT_F r = {pillX, pr.top, pillX + pillWidth(lpill.label), pr.top + pillH};
+                    PillBackgroundSpec spec = { r, Editor_PillRadius(r), PillVariant::Glass,
+                                                /*zeroAlphaIdle=*/false, /*paintActiveStroke=*/false };
+                    spec.glassPrimary = lpill.primary;
+                    const PillBackgroundState st = { 0.0f, false, !lpill.enabled, fade };
+                    Editor_PillButton_DrawBackground(spec, st, th);
+                    g_dynBrush->SetColor(Editor_PillButton_LabelColor(spec, st, th));
+                    g_rt->DrawTextW(lpill.label, (UINT32)wcslen(lpill.label), g_fmtPillCenter, r,
+                                    g_dynBrush);
+                    if (lpill.enabled) {
+                        s_fieldHits.push_back({ r, lpill.field, InspectorWidgetKind::ChromeButton,
+                                                g_activeProfileIdx, kBrandKey, std::wstring{} });
+                    }
+                    InspectorTraceButton(lpill.traceLabel, r);
+                    pillX = r.right + EditorSemantic::gapTight;
+                }
+                if (note) {
+                    drawCaptionAt(note, L.rows[rNote].row, rationaleColor());
+                    note->Release();
+                }
+            });
+
+            // TEXT: Text (brand_chrome.text; shown when there is no logo), Text color (a
+            // swatch and its hex; opens the color picker; the brand item's color, this
+            // layout's; colors.json brand.color when unset).
+            {
+                const std::wstring brandText = p.brandChrome.text;
+                const bool hasLogo = !p.brandChrome.image.path.empty();
+                const ColorSpec textColor = BrandTextColorFor(p.brandChrome);
+                const wchar_t* noteText =
+                    hasLogo ? L"The text shows when there is no logo. Text color is for this layout."
+                            : L"Text color is for this layout.";
+                InspectorTraceCardText(L"chrome.text", L"", noteText);
+                IDWriteTextLayout* note = makeCaptionLayout(noteText);
+                InsCardRowSpec rows[4];
+                int n = 0;
+                rows[n++] = {InsCardRow::Field, kInspectorFieldH};   // Text
+                rows[n++] = {InsCardRow::Field, kInspectorFieldH};   // Text color
+                const int rApply = n;
+                rows[n++] = {InsCardRow::Full, EditorSize::controlHeight};   // Apply to all layouts
+                const int rNote = note ? n : -1;
+                if (note) rows[n++] = {InsCardRow::Caption, captionHeight(note)};
+                addCard(/*open=*/true, /*hasSwitch=*/false, rows, n, false,
+                        [=, &th](const InsCardLayout& L) {
+                    drawCardFrame(L, /*open=*/true);
+                    drawCardHeader(L, L"chrome.text", L"TEXT", /*collapsible=*/false,
+                                   /*defaultCollapsed=*/false, nullptr);
+                    drawEditableTextFieldAt(L.rows[0].label, L.rows[0].value, L"Text",
+                                            InspectorFieldId::BrandText, brandText,
+                                            kDefaultBrandText, kBrandKey);
+                    drawColorWellAt(L.rows[1], L"Text color", InspectorFieldId::BrandTextColor,
+                                    textColor, kBrandKey);
+                    InspectorDrawApplyAllPill(L.rows[rApply].row, /*brand=*/true, th, fade);
+                    if (note) {
+                        drawCaptionAt(note, L.rows[rNote].row, rationaleColor());
+                        note->Release();
+                    }
+                });
+            }
+
+            addPlaceCard();
+            addEffectCards(widgetItem);
+
+            // BACKGROUND: this layout's brand background, the zone gradient editor.
+            {
+                const auto& m = ActiveEffectsConfig().regionBackgrounds;
+                auto it = m.find(kBrandKey);
+                const RegionBackground* bg = (it != m.end()) ? &it->second : nullptr;
+                effectCard(InspectorEffectsRegion::Background, L"chrome.brand.background",
+                           L"BACKGROUND", L"For this layout only. When off, the brand uses the color shared by all layouts."
+                                          L" Edge fade blends it into the strip; the text stays whole.",
+                           InspectorFieldId::BackgroundEnabled, bg ? &bg->gradient : nullptr,
+                           bg != nullptr, bg && bg->enabled, nullptr,
+                           /*defaultCollapsed=*/false, kBrandKey, bg);
+            }
+        }
+    }
+
+    // ── The selected zone or container's cards (nothing more with nothing selected: the
+    //    title says "No zone selected." and how to select). ──
+    if (hasSel) {
 
     const auto& sd = p.debugRects[(size_t)g_editorSelectIdx];
     const ZoneConfig* const zc = InspectorFindZoneConfig(p, sd);
@@ -7220,12 +10436,8 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
     // Grid cell dims previously shown here for grid containers are dropped: the GEOMETRY
     // section's per-leaf "col X, row Y" and the status-bar breadcrumb cover the nesting
     // context. Depth is dropped — the breadcrumb shows the path explicitly.
-    drawSectionHeader(InspectorSectionKeys::kType, L"TYPE",
-                      /*collapsible=*/false, /*defaultCollapsed=*/false);
-    {
-        // Measure a badge's caption + frame width via DirectWrite. Returns
-        // 0 on failure; caller treats that as "skip this badge" so a font
-        // glitch can't bleed visual debris.
+    // Developer view only (2c step 7): the panel title says the kind in plain words.
+    if (g_developerView) {
         auto measureBadgeW = [&](InspectorBadgeKind kind) -> float {
             if (!g_dw || !g_fmtInspectorCaption) return 0.0f;
             const auto& bs = kBadgeStyles[(int)kind];
@@ -7273,1117 +10485,1015 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH)
             }
         };
 
-        // Compute + flow. Per-badge measured width drives layout — wrap when
-        // the next badge would exceed cx1 (gutter-aware). Advances cy by
-        // the total rendered height (rows × badgeH + interior row gaps).
+        // Flow: badges left to right at their measured widths, wrapping at the card's inner
+        // width; the row is as tall as the lines it takes.
         InspectorBadgeKind kinds[kMaxBadgesPerNode];
-        const int kindCount = InspectorComputeNodeBadges(
-            g_editorSelectIdx, p.debugRects, kinds);
-        if (kindCount > 0) {
-            float bx = cx0;
-            float by = cy;
-            bool  firstOnRow = true;
+        const int kindCount = InspectorComputeNodeBadges(g_editorSelectIdx, p.debugRects, kinds);
+        float widths[kMaxBadgesPerNode] = {};
+        for (int i = 0; i < kindCount; ++i) widths[i] = measureBadgeW(kinds[i]);
+        const float flowW = std::max(0.0f, cxW - 2.0f * EditorSpacing::s12);   // card padding
+        auto flow = [=](float x0, float y0, auto&& place) -> float {
+            float bx = x0, by = y0;
+            bool firstOnRow = true;
             for (int i = 0; i < kindCount; ++i) {
-                const float bw = measureBadgeW(kinds[i]);
+                const float bw = widths[i];
                 if (bw <= 0.0f) continue;
                 const float advance = firstOnRow ? bw : (kBadgeGap + bw);
-                if (!firstOnRow && bx + advance > cx1) {
-                    // Wrap to next row.
+                if (!firstOnRow && bx + advance > x0 + flowW) {
                     by += kBadgeHeight + kBadgeRowGap;
-                    bx  = cx0;
+                    bx  = x0;
                     firstOnRow = true;
                 }
                 const float drawX = firstOnRow ? bx : (bx + kBadgeGap);
-                drawBadge(drawX, by, bw, kinds[i]);
+                place(drawX, by, bw, kinds[i]);
                 bx = drawX + bw;
                 firstOnRow = false;
             }
-            cy = by + kBadgeHeight;
-        }
-    }
-    // Normalize bottom rhythm to match every other section's
-    // content-to-separator spacing. Pattern across the inspector
-    // (IDENTITY / GEOMETRY / TYPOGRAPHY / BEHAVIOR / RENDER /
-    // ANIMATION / all three EFFECTS): the last field-row advance
-    // includes kInspectorRowH's trailing kInspectorFieldGap (=8 px)
-    // past the field's bottom edge, then `cy += 4.0f;` literal, then
-    // drawSeparator — totalling 12 px below the field bottom.
-    //
-    // The badge row has no row-pitch trailing (cy = by + kBadgeHeight
-    // ends flush at the badge bottom), so we add kInspectorFieldGap
-    // explicitly to put cy in the same position a field row would
-    // leave it, then the matching `cy += 4.0f` lands the separator
-    // at the identical 12-px gap. Result: TYPE's content-to-
-    // separator spacing is visually indistinguishable from every
-    // other section.
-    cy += kInspectorFieldGap;
-    cy += 4.0f;
-    drawSeparator();
+            return by + kBadgeHeight - y0;
+        };
+        const float flowH = kindCount > 0 ? flow(0.0f, 0.0f, [](float, float, float,
+                                                               InspectorBadgeKind) {})
+                                          : 0.0f;
+        const InsCardRowSpec rows[1] = {{InsCardRow::Full, flowH}};
+        addCard(/*open=*/true, /*hasSwitch=*/false, rows, kindCount > 0 ? 1 : 0, false,
+                [=, &th](const InsCardLayout& L) {
+            drawCardFrame(L, /*open=*/true);
+            drawCardHeader(L, InspectorSectionKeys::kType, L"KIND", /*collapsible=*/false,
+                           /*defaultCollapsed=*/false, nullptr);
+            if (kindCount > 0)
+                flow(L.rows[0].row.left, L.rows[0].row.top,
+                     [&](float x, float y, float w, InspectorBadgeKind k) { drawBadge(x, y, w, k); });
+        });
+    }   // g_developerView
 
     // ── IDENTITY ── (leaf-only, OPEN by default; EDITABLE in 5b-2)
     // role + id text fields. Renaming role triggers the inline warning
     // below the field at edit time; commit-time collision check (scoped to
     // the active profile) rejects any rename that would produce a duplicate
     // effective key in p.zones.
+    //
+    // 2c step 7: a NAME card. "Name" is the role (what content matches against), with the
+    // caption "Content with this name shows here." under it. "ID" (placeholder "Same as
+    // name") shows only in Developer view. Not collapsible. Section key unchanged.
     if (zc) {
-        if (drawSectionHeader(InspectorSectionKeys::kIdentity, L"IDENTITY",
-                              /*collapsible=*/true,
-                              /*defaultCollapsed=*/false))
-        {
-            // revert: role/id back to the normal separate-column form (label in the left
-            // key column, value in the full-width lozenge) — matches the BEHAVIOR section's
-            // alignment / layout_mode / sync_group rows so IDENTITY reads as part of the
-            // same vocabulary. The text-prefix variant (drawEditableTextFieldPrefix + the
-            // kFieldPrefixSlotTextW slot + RoleId/ZoneId entries in InspectorPrefixGlyph /
-            // InspectorPrefixSlotW / InspectorPrefixGap) is left intact but dormant — no
-            // live call site uses it after this revert. Keeping the machinery in place so
-            // it can be re-enabled by flipping these two call sites back without
-            // re-implementing the text-prefix path; the dormant gate
-            // tests/text_prefix_field_editing.ps1 documents and could re-verify the dormant
-            // code if revived.
-            drawEditableTextField(L"role", InspectorFieldId::RoleId,
-                                  zc->role, L"(empty)", sd.zoneId);
-
-            // Inline rename warning — renders only when the role field is focused, so users
-            // learn the cascade only at the moment they're authoring it. Same load-bearing
-            // copy principle as A3 (WHAT happens + WHERE to look).
-            const bool roleFocused =
-                s_edit.field == InspectorFieldId::RoleId &&
-                s_edit.profileIdx == g_activeProfileIdx &&
-                s_edit.zoneId == sd.zoneId;
-            if (roleFocused) {
-                drawRationaleText(
-                    L"Role binds content, effects, and animation "
-                    L"overrides. Renaming will leave those bindings "
-                    L"on the old name — recompile warnings will list "
-                    L"any that no longer resolve.");
-            }
-
-            drawEditableTextField(L"id", InspectorFieldId::ZoneId,
-                                  zc->id, L"(inherits role)", sd.zoneId);
-            cy += 4.0f;
-        }
-        drawSeparator();
+        IDWriteTextLayout* caption = makeCaptionLayout(L"Content with this name shows here.");
+        InsCardRowSpec rows[3];
+        int n = 0;
+        const int rName = n; rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+        const int rNote = caption ? n : -1;
+        if (caption) rows[n++] = {InsCardRow::Caption, captionHeight(caption)};
+        const int rId = g_developerView ? n : -1;
+        if (g_developerView) rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+        addCard(/*open=*/true, /*hasSwitch=*/false, rows, n, false,
+                [=, &th, &p, &sd](const InsCardLayout& L) mutable {
+        drawCardFrame(L, /*open=*/true);
+        drawCardHeader(L, InspectorSectionKeys::kIdentity, L"NAME",
+                       /*collapsible=*/false, /*defaultCollapsed=*/false, nullptr);
+        drawEditableTextFieldAt(L.rows[rName].label, L.rows[rName].value, L"Name",
+                                InspectorFieldId::RoleId, zc->role, L"No name", sd.zoneId);
+        if (rNote >= 0) drawCaptionAt(caption, L.rows[rNote].row, rationaleColor());
+        if (rId >= 0)
+            drawEditableTextFieldAt(L.rows[rId].label, L.rows[rId].value, L"ID",
+                                    InspectorFieldId::ZoneId, zc->id, L"Same as name",
+                                    sd.zoneId);
+        if (caption) caption->Release();
+        });
     }
 
-    // ── GEOMETRY ── (collapsible, OPEN by default; EDITABLE per A7)
-    //
-    // A7 affordance matrix (mirrors Editor_CommitDrag's resize-predicate):
-    //   • Manual-coord parent (p.layout.type == None) → all 4 fields free
-    //   • Row parent → main-axis width pushes siblings via size; cross-axis height sets
-    //     LayoutChild.height (clips within cross extent). BOTH axes editable.
-    //   • Column parent → mirror of Row (height main, width cross).
-    //   • Grid cell parent → both axes editable, shrink-only constraint enforced at commit
-    //     (5a-5).
-    //   • Containers → size + position read-only (containers aren't the authoring surface).
-    //
-    // Position is only authorable on manual-coord profiles. On declarative profiles the
-    // parent layout solves position; user can't override.
-    //
-    // Note (P22 strengthening, surfaced during 5a-4): the plan-entry A7 claim that
-    // cross-axis edit is DISABLED for Row/Column was wrong — grepping Editor_CommitDrag
-    // (editor_input.cpp) shows both axes mutate LayoutChild storage on drag-resize. The
-    // load-bearing invariant "typed edit and drag-resize cannot diverge" trumps the plan's
-    // letter; cross-axis is editable per resize parity. Section label is "CONTAINER" when
-    // the selection is a container (root or nested) and "GEOMETRY" otherwise — keeps the
-    // same persistent collapse-state key (InspectorSectionKeys::kGeometry) so the header's
-    // open/closed memory survives selection swaps.
-    const wchar_t* geomSectionLabel = sd.isContainer ? L"CONTAINER" : L"GEOMETRY";
-    if (drawSectionHeader(InspectorSectionKeys::kGeometry, geomSectionLabel,
-                          /*collapsible=*/true, /*defaultCollapsed=*/false))
+    // ── ARRANGE ── (card; containers and the strip, format 2 step 4; open by default):
+    // Direction Across / Stacked, then Gap and Padding, each a typed number with six quick
+    // values under it (kArrangeQuickPx). A flip changes only the direction; every item keeps
+    // its own Width and Height (Editor_SetContainerDirection). Grids keep their GRID card.
+    if (sd.isContainer && sd.type != LayoutType::Grid) {
+        const ProfileLayout* apl = sd.editChild ? sd.editChild->nested.get() : sd.editParent;
+        if (apl) {
+            static constexpr int kArrangeQuickPx[] = {0, 4, 8, 12, 16, 24};
+            static constexpr const wchar_t* kArrangeQuickLabel[] = {L"0", L"4", L"8", L"12", L"16", L"24"};
+            constexpr int kQuickCount = (int)(sizeof(kArrangeQuickPx) / sizeof(kArrangeQuickPx[0]));
+            const int  gap     = Editor_Structure_MainGap(*apl);
+            int        pad     = 0;
+            const bool padSame = Editor_Structure_UniformPadding(*apl, &pad);
+            const bool across  = apl->type != LayoutType::Column;
+            wchar_t summary[64];
+            _snwprintf_s(summary, _TRUNCATE, L"%ls · gap %d", across ? L"Across" : L"Stacked", gap);
+            const bool open = !InspectorIsCollapsed(InspectorSectionKeys::kArrange,
+                                                    /*defaultCollapsed=*/false);
+            InsCardRowSpec rows[5];
+            int n = 0;
+            const int rDir  = n; rows[n++] = {InsCardRow::Field, kInsSegmentRowH};
+            const int rGap  = n; rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+            const int rGapQ = n; rows[n++] = {InsCardRow::Field, kInsSegmentRowH};
+            const int rPad  = n; rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+            const int rPadQ = n; rows[n++] = {InsCardRow::Field, kInsSegmentRowH};
+            addCard(open, /*hasSwitch=*/false, rows, n, false,
+                    [=, &th](const InsCardLayout& L) mutable {
+                drawCardFrame(L, open);
+                drawCardHeader(L, InspectorSectionKeys::kArrange, L"ARRANGE",
+                               /*collapsible=*/true, /*defaultCollapsed=*/false, summary);
+                if (!open) return;
+                const std::wstring none;
+                drawLabelAt(L.rows[rDir].label, L"Direction");
+                const InsSegmentChoice dir[2] = {
+                    {L"Across",  InspectorFieldId::ContainerDirection, 1, across,  InspectorWidgetKind::Segment},
+                    {L"Stacked", InspectorFieldId::ContainerDirection, 2, !across, InspectorWidgetKind::Segment},
+                };
+                drawSegmentsAt(L.rows[rDir].value, dir, 2, none);
+                auto quick = [&](int r, InspectorFieldId f, int value, bool known) {
+                    InsSegmentChoice q[kQuickCount];
+                    for (int i = 0; i < kQuickCount; ++i)
+                        q[i] = {kArrangeQuickLabel[i], f, kArrangeQuickPx[i],
+                                known && value == kArrangeQuickPx[i], InspectorWidgetKind::Segment};
+                    drawSegmentsAt(L.rows[r].value, q, kQuickCount, none);
+                };
+                drawEditableNumFieldAt(L.rows[rGap].label, L.rows[rGap].value, L"Gap",
+                                       InspectorFieldId::ContainerGap, true, (float)gap, none, L" px");
+                quick(rGapQ, InspectorFieldId::ContainerGapQuick, gap, true);
+                drawEditableNumFieldAt(L.rows[rPad].label, L.rows[rPad].value, L"Padding",
+                                       InspectorFieldId::ContainerPadding, true, (float)pad, none,
+                                       L" px");
+                quick(rPadQ, InspectorFieldId::ContainerPadQuick, pad, padSame);
+            });
+        }
+    }
+
+    // ── SIZE ── (addSizeCard; key kGeometry so the open / closed state carries over).
+    // Zones, containers and the strip. A manual-coord zone (no layout entry) shows its numbers
+    // alone, read only. Position is solved by the layout and never authored.
     {
-        // authored-resolution side-cache was reverted — geometry now reads from the LIVE
-        // p.debugRects (sd) so the inspector reflects the actual current canvas size. When
-        // the user resizes / maximizes the editor window, size.w/size.h track the new
-        // dimensions instead of staying pinned to the 1920-anchored broadcast readout.
-        const auto& sdGeo = sd;
-
-        // B: position is now read-only for every shape — the absolute layout type retired
-        // alongside its x/y typed-edit. The inspector displays compiled x/y (solver output)
-        // but never commits an authored position.
-        const bool posEditable  = false;
-        // Size editability cases:
-        //   • Leaf or nested container (editChild != nullptr): standard
-        //     LayoutChild commit path (lc->size / width / height per
-        //     parent type).
-        //   • Root container (isContainer && !editChild): canvas-level
-        //     commit — size.w writes pp.containerWidth, size.h writes
-        //     pp.containerHeight. Both are drafty per-profile artboard
-        //     dimensions with identical lifecycles; Ctrl+S persists them
-        //     to the per-profile JSON file via SerializeProfileToFile.
         const bool isRootContainer = sd.isContainer && !sd.editChild;
-        const bool sizeEditable    = sd.editChild != nullptr || isRootContainer;
-
-        // Geometry uses paired prefix rows. X+Y share one row, W+H share the next —
-        // half-width lozenges with the label glyph rendered INSIDE the lozenge as a
-        // fixed-width prefix slot. Replaces the four full-width drawEditableNumField rows
-        // with two drawPairedPrefixRow calls. Section height:
-        //   before — 4 rows × 32 = 128 px
-        //   after  — 2 rows × 32 =  64 px (−64 px Geometry shrink)
-        // The behavior surface for the four field ids is unchanged: same posEditable /
-        // sizeEditable gates, same hit-rect publish for the editable fields, same focus →
-        // commit lifecycle. The differences are visual (prefix slot, paired layout,
-        // narrower value region) and the click-hit-test variant
-        // (InspectorHitTestClickToCaretPrefix accounts for the prefix offset).
-
-        // Position pair (X + Y) — posEditable=false today, so both render
-        // as Disabled prefix fields with no hit-rect publish (clicking is
-        // a no-op). The inline rationale below explains why.
-        drawPairedPrefixRow(L"X", InspectorFieldId::PositionX,
-                            posEditable, sd.outerX,
-                            L"Y", InspectorFieldId::PositionY,
-                            posEditable, sd.outerY,
-                            sd.zoneId);
-        if (!sd.isContainer) {
-            // Position is always solved by the parent layout post-32.4; adjust via parent's
-            // gap, padding, or sibling sizes.
-            drawRationaleText(L"Position is solved by the parent layout — "
-                              L"adjust via parent's gap, padding, or "
-                              L"sibling sizes.");
+        const LayoutType pt = sd.editParent ? sd.editParent->type : LayoutType::Unset;
+        SizeCardSpec S;
+        S.key       = sd.zoneId;
+        S.which     = isRootContainer ? L"strip" : sd.isContainer ? L"container" : L"zone";
+        S.isStrip   = isRootContainer;
+        S.nowW      = sd.outerW;
+        S.nowH      = sd.outerH;
+        S.editable  = sd.editChild != nullptr || isRootContainer;
+        if (isRootContainer) {
+            S.kindShown = true;
+            S.fillW     = p.containerWidth  <= 0.0f;
+            S.fillH     = p.containerHeight <= 0.0f;
+        } else {
+            S.kindShown = sd.editChild &&
+                (pt == LayoutType::Row || pt == LayoutType::Column || pt == LayoutType::Grid);
+            S.fillW = S.kindShown && InspectorAxisIsFill(*sd.editChild, pt, true);
+            S.fillH = S.kindShown && InspectorAxisIsFill(*sd.editChild, pt, false);
+            if (S.kindShown && IsLinearLayout(pt) && MainIsFill(*sd.editChild, pt)) {
+                S.share      = MainSize(*sd.editChild, pt).value;
+                S.shareShown = g_developerView || S.share != 1.0f;
+            }
         }
-
-        // Size pair (W + H) — editable when sizeEditable holds (leaf /
-        // nested container / root container). Standard prefix-field
-        // editing: click value → focus, type → buffer, Enter → commit.
-        drawPairedPrefixRow(L"W", InspectorFieldId::SizeW,
-                            sizeEditable, sdGeo.outerW,
-                            L"H", InspectorFieldId::SizeH,
-                            sizeEditable, sdGeo.outerH,
-                            sd.zoneId);
-
-        // Inner-dim row (read-only — derived from padding, not edited here).
-        const bool padded =
-            sdGeo.outerX != sdGeo.innerX || sdGeo.outerY != sdGeo.innerY ||
-            sdGeo.outerW != sdGeo.innerW || sdGeo.outerH != sdGeo.innerH;
-        if (padded) {
-            wchar_t buf[64];
-            wchar_t w[32], h[32];
-            InspectorFormatNumber(sdGeo.innerW, w, 32);
-            InspectorFormatNumber(sdGeo.innerH, h, 32);
-            _snwprintf_s(buf, _TRUNCATE, L"%ls × %ls", w, h);
-            drawKeyVal(L"inner", buf);
+        // Free room: the container's own, else (an item) its container's.
+        if (sd.isContainer) {
+            S.freePx  = Editor_Size_FreePx(p, g_editorSelectIdx);
+            S.freeOwn = S.freePx > 0;
         }
-
-        // Grid cell row + shrink-only rationale (existing, retained).
-        if (sd.gridCol >= 0) {
-            wchar_t buf[96];
-            if (sd.colSpan > 1 || sd.rowSpan > 1)
-                swprintf_s(buf, L"col %d, row %d · %d × %d",
-                           sd.gridCol, sd.gridRow, sd.colSpan, sd.rowSpan);
-            else
-                swprintf_s(buf, L"col %d, row %d", sd.gridCol, sd.gridRow);
-            drawKeyVal(L"cell", buf);
-            // Caption-flow: single sentence wrapping at the content-column boundary at the
-            // caption's natural line height. Pre-fix this was two manually-split
-            // drawValueLine calls at the 32px row pitch, producing a paragraph-sized gap
-            // mid-sentence on the wrapped line — the same class of bug the STRUCTURE +
-            // IDENTITY captions resolved via drawCaptionFlow. The Sibling-site audit
-            // follow-up) confirmed this was the last caption site not going through the
-            // helper.
-            drawRationaleText(L"Grid cell — resize shrinks leaf within "
-                              L"cell only (no neighbor push).");
+        if (!S.freeOwn && sd.parentIdx >= 0) {
+            S.freePx    = Editor_Size_FreePx(p, sd.parentIdx);
+            S.freeWhere = sd.parentIdx == 0 ? L"the strip" : L"its container";
         }
-        cy += 4.0f;
+        S.note = InspectorSizeNoteFor(S.nowW, S.nowH, S.kindShown && S.fillW,
+                                      S.kindShown && S.fillH);
+        const bool padded = sd.outerX != sd.innerX || sd.outerY != sd.innerY ||
+                            sd.outerW != sd.innerW || sd.outerH != sd.innerH;
+        S.innerShown = g_developerView && padded;
+        S.innerW     = sd.innerW;
+        S.innerH     = sd.innerH;
+        S.gridCol    = sd.gridCol;
+        S.gridRow    = sd.gridRow;
+        S.colSpan    = sd.colSpan;
+        S.rowSpan    = sd.rowSpan;
+        if (sd.editChild) S.margin = Editor_Side_MarginText(sd.editChild->margin);
+        addSizeCard(S);
     }
-    drawSeparator();
 
     // ── GRID ── (container-only, gated on sd.type == LayoutType::Grid)
     //
-    // Grid container configurator.
-    //   • Big "R×C" header (Bold 28 Geist) + "rowGap px / colGap px" caption underneath.
-    //     Both live — reflect the model on every edit. "20px / 4px").
-    //   • 2×2 pill grid via drawPairedPrefixRow ×2: Rows + Cols, then RowGap + ColGap.
-    //     CLICK-TO-TYPE only this slice; drag-scrub and matrix drag-pick layer on without
-    //     touching the click-to-type path.
-    //   • 12×10 dot matrix display-only preview.
-    //
-    // Section is collapsible; OPEN by default (the primary config surface for grid
-    // containers — collapsed feels wrong for the selected-grid-container affordance).
+    // Grid container configurator: a card (2c step 8). The 12×10 dot matrix previews on
+    // hover and picks rows × columns on click. Collapsible; OPEN by default.
     if (sd.isContainer && sd.type == LayoutType::Grid) {
-        if (drawSectionHeader(InspectorSectionKeys::kGrid, L"GRID",
-                              /*collapsible=*/true,
-                              /*defaultCollapsed=*/false))
-        {
-            ProfileLayout* gridPL = sd.editChild
-                                      ? sd.editChild->nested.get()
-                                      : sd.editParent;
-            if (gridPL && gridPL->type == LayoutType::Grid) {
-                const int gRows = gridPL->rows;
-                const int gCols = gridPL->columns;
-                const int gRG   = gridPL->rowGap;
-                const int gCG   = gridPL->columnGap;
+        constexpr float kGridHintSlotH       = 18.0f;
+        constexpr int   kMatrixMaxCols = 12;
+        constexpr int   kMatrixMaxRows = 10;
+        constexpr float kDotSize       = 14.0f;
+        constexpr float kDotGap        = 3.0f;
+        constexpr float kDotRadius     = 3.0f;
+        const float matrixW = kMatrixMaxCols * kDotSize + (kMatrixMaxCols - 1) * kDotGap;
+        const float matrixH = kMatrixMaxRows * kDotSize + (kMatrixMaxRows - 1) * kDotGap;
 
-                // ── Header block ──
-                // Big "R×C" (Bold 28 Geist) on its own row; caption
-                // "RgPx / CgPx" below it. Header line height calibrated
-                // to give the 28pt glyphs breathing room.
-                constexpr float kGridHeaderBigH      = 36.0f;
-                constexpr float kGridHeaderCaptionH  = 20.0f;
-                if (cy + kGridHeaderBigH + kGridHeaderCaptionH < cyMax) {
-                    wchar_t hbuf[64];
-                    swprintf_s(hbuf, L"%d×%d", gRows, gCols);
-                    if (g_dw && g_fmtGridSectionHeader) {
-                        IDWriteTextLayout* hl = nullptr;
-                        const UINT32 hlen = (UINT32)wcslen(hbuf);
-                        if (SUCCEEDED(g_dw->CreateTextLayout(
-                                hbuf, hlen, g_fmtGridSectionHeader,
-                                cxW, kGridHeaderBigH, &hl)) && hl)
-                        {
-                            if (g_typoTnum) {
-                                hl->SetTypography(g_typoTnum,
-                                                  DWRITE_TEXT_RANGE{0, hlen});
-                            }
-                            g_dynBrush->SetColor(alphaScale(th.inspectorValue, fade));
-                            g_rt->DrawTextLayout({cx0, cy}, hl, g_dynBrush);
-                            hl->Release();
-                        }
+        ProfileLayout* gridPL = sd.editChild ? sd.editChild->nested.get() : sd.editParent;
+        const bool haveGrid = gridPL && gridPL->type == LayoutType::Grid;
+        const int gRows = haveGrid ? gridPL->rows      : 0;
+        const int gCols = haveGrid ? gridPL->columns   : 0;
+        const int gRG   = haveGrid ? gridPL->rowGap    : 0;
+        const int gCG   = haveGrid ? gridPL->columnGap : 0;
+
+        // Draws one line of text at `at`, tabular figures, `w` wide and `h` tall.
+        auto drawGridText = [&](const wchar_t* text, IDWriteTextFormat* fmt, D2D1_POINT_2F at,
+                                float w, float h, const D2D1_COLOR_F& col, bool noWrap) {
+            if (!g_dw || !fmt) return;
+            IDWriteTextLayout* tl = nullptr;
+            const UINT32 len = (UINT32)wcslen(text);
+            if (FAILED(g_dw->CreateTextLayout(text, len, fmt, w, h, &tl)) || !tl) return;
+            if (g_typoTnum && !noWrap) tl->SetTypography(g_typoTnum, DWRITE_TEXT_RANGE{0, len});
+            if (noWrap) {
+                tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                tl->SetMaxWidth(w);
+                tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+            g_dynBrush->SetColor(alphaScale(col, fade));
+            g_rt->DrawTextLayout(at, tl, g_dynBrush);
+            tl->Release();
+        };
+        // The refuse hint ("Max 12 columns"), in container coral, only for this grid.
+        // The two below run from the card's painter, after this block has ended: they hold
+        // copies, never references to its locals.
+        auto drawGridHint = [=, &th, &sd](const D2D1_RECT_F& r) {
+            const bool hintMatches = s_refuseHint.active &&
+                                     s_refuseHint.profileIdx == g_activeProfileIdx &&
+                                     s_refuseHint.zoneId == sd.zoneId &&
+                                     !s_refuseHint.text.empty();
+            if (!hintMatches) return;
+            drawGridText(s_refuseHint.text.c_str(), g_fmtInspectorCaption, {r.left, r.top},
+                         r.right - r.left, kGridHintSlotH,
+                         kBadgeStyles[(int)InspectorBadgeKind::Container].border, true);
+        };
+        // The dot matrix at (matrixX, matrixY); publishes s_matrixHit and its trace.
+        auto drawGridMatrix = [=, &th](float matrixX, float matrixY) {
+            s_matrixHit.present     = true;
+            s_matrixHit.rect        = {matrixX, matrixY, matrixX + matrixW, matrixY + matrixH};
+            s_matrixHit.originX     = matrixX;
+            s_matrixHit.originY     = matrixY;
+            s_matrixHit.dotPitchX   = kDotSize + kDotGap;
+            s_matrixHit.dotPitchY   = kDotSize + kDotGap;
+            s_matrixHit.maxCols     = kMatrixMaxCols;
+            s_matrixHit.maxRows     = kMatrixMaxRows;
+            s_matrixHit.profileIdx  = g_activeProfileIdx;
+            s_matrixHit.rectIdx     = g_editorSelectIdx;
+            if (Editor_InspectorTraceEnabled()) {
+                wchar_t tb[256];
+                swprintf_s(tb,
+                    L"[inspector] matrix-rect profile=%d x=%d y=%d w=%d h=%d "
+                    L"pitchX=%d pitchY=%d maxCols=%d maxRows=%d\n",
+                    g_activeProfileIdx, (int)matrixX, (int)matrixY,
+                    (int)matrixW, (int)matrixH,
+                    (int)(kDotSize + kDotGap), (int)(kDotSize + kDotGap),
+                    kMatrixMaxCols, kMatrixMaxRows);
+                Editor_InspectorTraceFrameLine(tb);
+            }
+            // Visual states (matrix-only — pills above use the
+            // standard recessed field-lozenge; not touched here):
+            //   • Every dot: base fill + REVERSED field gradient
+            //                (light-top, dark-bottom). The field
+            //                lozenge reads recessed (dark-top,
+            //                light-bottom — "you type into it");
+            //                the matrix dots are buttons, so the
+            //                gradient is flipped to read raised /
+            //                embossed ("you click them"). All
+            //                dots get the raised treatment — the
+            //                full 12×10 grid is the clickable
+            //                surface, not just the lit subset.
+            //   • unlit dot:    base fill + faint inspectorKey
+            //                   stroke (dim border).
+            //   • idle-lit dot: base fill + brighter inspectorValue
+            //                   stroke — "this cell exists in
+            //                   the current grid."
+            //   • hover-preview cell: inspectorAccent FILL +
+            //                   accent stroke. Lit region =
+            //                   corner-to-cursor (1,1)→(hoverCols,
+            //                   hoverRows). PULSES gently (alpha
+            //                   breathing on the accent fill)
+            //                   while hovered — same g_animTime-
+            //                   driven cosine modulation the
+            //                   field focus pulse uses; main
+            //                   loop already renders every frame
+            //                   so no extra invalidation needed.
+            //                   Idle cells do NOT pulse.
+            // Hover OVERRIDES idle while active.
+            const D2D1_COLOR_F idleLitStroke = alphaScale(th.inspectorValue, fade);
+            D2D1_COLOR_F unlitStroke = th.inspectorKey;
+            unlitStroke.a *= 0.45f * fade;
+            D2D1_COLOR_F idleFill = kInsFieldBaseFill;
+            idleFill.a *= fade;
+            // Hover stroke muted (~0.55 of accent) so the lit
+            // region reads as a soft glow rather than a hard
+            // bright outline.
+            D2D1_COLOR_F hoverStroke = th.inspectorAccent;
+            hoverStroke.a *= 0.55f * fade;
+
+            const bool hoverActive = s_matrixHover.active &&
+                                     s_matrixHover.profileIdx == g_activeProfileIdx &&
+                                     s_matrixHover.rectIdx    == g_editorSelectIdx;
+            const int hoverCols = hoverActive ? s_matrixHover.hoverCols : 0;
+            const int hoverRows = hoverActive ? s_matrixHover.hoverRows : 0;
+
+            // Reversed gradient brush — created ONCE per matrix
+            // render and repositioned per dot via SetStartPoint /
+            // SetEndPoint. Flipped vs the field
+            // lozenge: top = kInsFieldGradBotEnabled (light),
+            // bottom = kInsFieldGradTopEnabled (dark) →
+            // raised/embossed read.
+            ID2D1LinearGradientBrush* dotGrad = MakeAlphaRampBrush(
+                { matrixX, matrixY },
+                { matrixX, matrixY + kDotSize },
+                alphaScale(kInsFieldGradBotEnabled, fade),
+                alphaScale(kInsFieldGradTopEnabled, fade));
+
+            // Hover-pulse t — same cosine breathing curve as the
+            // field focus pulse (kFocusPulseRate / kFocusPulseAmp
+            // are the canonical knobs). Computed once per frame;
+            // applied to every hover-region cell so the breath
+            // is coherent across the region (not per-cell phase
+            // drift). Alpha-modulation rather than RGB scaling
+            // since the accent color is near-white — RGB scaling
+            // saturates clamped, alpha modulation actually shows.
+            if (hoverActive) Editor_KeepAnimating();   // the hover breath moves
+            const float hoverPulseT = hoverActive
+                ? 0.5f * (1.0f - cosf((float)g_animTime * kFocusPulseRate))
+                : 0.0f;
+            // Hover accent baseline ~0.40 alpha (significantly
+            // muted vs full-bright accent — the matrix sits in
+            // a dark panel and saturated white reads as
+            // screaming). Pulse modulates ~0.20 below baseline:
+            // alpha sweeps [0.20, 0.40] across the breath cycle
+            // — clearly visible motion without bright peaks.
+            constexpr float kMatrixHoverFillBase = 0.40f;
+            constexpr float kMatrixHoverPulseAmp = 0.20f;
+            const float hoverFillAlpha =
+                (kMatrixHoverFillBase - kMatrixHoverPulseAmp * hoverPulseT) * fade;
+            D2D1_COLOR_F hoverFill = th.inspectorAccent;
+            hoverFill.a = hoverFillAlpha;
+
+            for (int r = 0; r < kMatrixMaxRows; ++r) {
+                for (int c = 0; c < kMatrixMaxCols; ++c) {
+                    const bool inHover = hoverActive &&
+                                         (r < hoverRows) && (c < hoverCols);
+                    const bool inIdle  = !hoverActive &&
+                                         (r < gRows) && (c < gCols);
+                    const float dx = matrixX + c * (kDotSize + kDotGap);
+                    const float dy = matrixY + r * (kDotSize + kDotGap);
+                    const D2D1_ROUNDED_RECT rr = {
+                        {dx, dy, dx + kDotSize, dy + kDotSize},
+                        kDotRadius, kDotRadius
+                    };
+
+                    // Layer 1: base solid fill. Accent on hover
+                    // cells (pulse-modulated alpha), dark idle
+                    // fill on everything else.
+                    if (inHover) {
+                        g_dynBrush->SetColor(hoverFill);
+                    } else {
+                        g_dynBrush->SetColor(idleFill);
                     }
-                    cy += kGridHeaderBigH;
+                    g_rt->FillRoundedRectangle(rr, g_dynBrush);
 
-                    // Caption: "<rowGap>px row / <colGap>px col" — both
-                    // axes always emitted, with axis labels disambiguating
-                    // which gap is which (the pills below carry only
-                    // axis icons, so the verbal axis tag lives here).
-                    wchar_t cbuf[64];
-                    swprintf_s(cbuf, L"%dpx row / %dpx col", gRG, gCG);
-                    g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
-                    if (g_dw && g_fmtInspectorCaption) {
-                        IDWriteTextLayout* cl = nullptr;
-                        const UINT32 clen = (UINT32)wcslen(cbuf);
-                        if (SUCCEEDED(g_dw->CreateTextLayout(
-                                cbuf, clen, g_fmtInspectorCaption,
-                                cxW, kGridHeaderCaptionH, &cl)) && cl)
-                        {
-                            if (g_typoTnum) {
-                                cl->SetTypography(g_typoTnum,
-                                                  DWRITE_TEXT_RANGE{0, clen});
-                            }
-                            g_rt->DrawTextLayout({cx0, cy}, cl, g_dynBrush);
-                            cl->Release();
-                        }
-                    }
-                    cy += kGridHeaderCaptionH;
-                    cy += EditorSpacing::s12;
-                }
-
-                // ── 2×2 pill grid ──
-                // Reuses drawPairedPrefixRow + drawEditableNumFieldPrefix
-                // unchanged — the 4 new InspectorFieldId values route
-                // through the existing FocusableNumber field-hit machinery
-                // and the new GridParams commit branch above.
-                // Prefix glyphs: single-char to fit the existing 20-px
-                // numeric prefix slot. Uppercase R/C = counts (rows /
-                // columns); lowercase r/c = the gap on the matching
-                // axis (row-gap / column-gap). ASCII-only — Geist-
-                // ExtraBold lacks reliable coverage for the bidirectional-
-                // arrow glyphs (↕ falls back to a different codepoint
-                // entirely). The R/r and C/c visual hierarchy reads
-                // cleanly as count → gap on each axis. Future visual
-                // polish can swap to hand-drawn icons in a dedicated
-                // asset path.
-                // Top row (R/C counts): rows-2 / columns-2 icons —
-                // axis glyphs.
-                // Bottom row (r/c gaps): between-horizontal-start /
-                // between-vertical-start icons — gap-specific glyphs
-                // that read as "spacing between two stacked / side-by-
-                // side blocks." Distinct from the count icons so the
-                // count vs gap purpose is visually evident at a glance
-                // (in addition to the "<rowGap>px row / <colGap>px col"
-                // caption above). R/r/C/c text glyphs stay as the
-                // cache-miss fallback.
-                drawPairedPrefixRow(L"R", InspectorFieldId::GridRows,
-                                    /*enabled*/true, (float)gRows,
-                                    L"C", InspectorFieldId::GridCols,
-                                    /*enabled*/true, (float)gCols,
-                                    sd.zoneId,
-                                    /*leftIcon*/ L"rows-2.svg",
-                                    /*leftSuffix*/ nullptr,
-                                    /*rightIcon*/ L"columns-2.svg",
-                                    /*rightSuffix*/ nullptr);
-                drawPairedPrefixRow(L"r", InspectorFieldId::GridRowGap,
-                                    /*enabled*/true, (float)gRG,
-                                    L"c", InspectorFieldId::GridColGap,
-                                    /*enabled*/true, (float)gCG,
-                                    sd.zoneId,
-                                    /*leftIcon*/ L"between-horizontal-start.svg",
-                                    /*leftSuffix*/ nullptr,
-                                    /*rightIcon*/ L"between-vertical-start.svg",
-                                    /*rightSuffix*/ nullptr);
-
-                // ── GRID polish — refuse-legibility hint slot ── RESERVED slot (always
-                // allocates kGridHintSlotH height, empty when no refuse is in flight) — the
-                // matrix never shifts when the hint appears or clears, which keeps the dot
-                // grid as a stable spatial anchor for the eye.
-                //
-                // Renders single-line at caption-tier line height. All four refuse messages
-                // ("Max 12 columns", "Max 10 rows", "Gap too large for this container",
-                // "Can't shrink below N children") fit comfortably on one line at the
-                // inspector content width — no wrap needed. drawCaptionFlow could wrap if a
-                // future message grew long, but the single-line path keeps the slot a known
-                // fixed height (predictable matrix position, no jump from a wrap).
-                //
-                // Pin: only renders if profileIdx + zoneId match THIS grid's identity
-                // (sd.zoneId — empty for container grids, matches the typed-commit +
-                // matrix-click pinning). Cross-selection visit doesn't show another grid's
-                // leftover hint.
-                constexpr float kGridHintSlotH    = 18.0f;
-                constexpr float kGridHintGapAbove = EditorSpacing::s4;
-                constexpr float kGridHintGapBelow = EditorSemantic::gapTight;
-                cy += kGridHintGapAbove;
-                if (cy + kGridHintSlotH < cyMax) {
-                    const bool hintMatches =
-                        s_refuseHint.active &&
-                        s_refuseHint.profileIdx == g_activeProfileIdx &&
-                        s_refuseHint.zoneId == sd.zoneId &&
-                        !s_refuseHint.text.empty();
-                    if (hintMatches && g_dw && g_fmtInspectorCaption) {
-                        // Container-badge coral — same constant the badge
-                        // and the flash use. Single source of truth.
-                        const D2D1_COLOR_F coral =
-                            kBadgeStyles[(int)InspectorBadgeKind::Container].border;
-                        IDWriteTextLayout* hl = nullptr;
-                        const UINT32 hlen = (UINT32)s_refuseHint.text.size();
-                        if (SUCCEEDED(g_dw->CreateTextLayout(
-                                s_refuseHint.text.c_str(), hlen,
-                                g_fmtInspectorCaption,
-                                cxW, kGridHintSlotH, &hl)) && hl)
-                        {
-                            // NEAR so glyphs sit at the slot's top (the
-                            // 10000-tall caption-flow workaround isn't
-                            // needed here — slot height is exact).
-                            hl->SetParagraphAlignment(
-                                DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                            hl->SetMaxWidth(cxW);
-                            // No wrap — single line. If a future message
-                            // grew past cxW it would clip; today's
-                            // messages all fit comfortably.
-                            hl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                            g_dynBrush->SetColor(alphaScale(coral, fade));
-                            g_rt->DrawTextLayout({cx0, cy}, hl, g_dynBrush);
-                            hl->Release();
-                        }
-                    }
-                    cy += kGridHintSlotH;
-                }
-                cy += kGridHintGapBelow;
-
-                // ── Matrix (display-only) ── 12×10 dot grid. Each dot is a small rounded
-                // square (kDotSize square, kDotRadius corner). Centered within the content
-                // column so the matrix sits visually balanced against the header above it.
-                constexpr int   kMatrixMaxCols = 12;
-                constexpr int   kMatrixMaxRows = 10;
-                constexpr float kDotSize       = 14.0f;
-                constexpr float kDotGap        = 3.0f;
-                constexpr float kDotRadius     = 3.0f;
-                const float matrixW =
-                    kMatrixMaxCols * kDotSize + (kMatrixMaxCols - 1) * kDotGap;
-                const float matrixH =
-                    kMatrixMaxRows * kDotSize + (kMatrixMaxRows - 1) * kDotGap;
-
-                if (cy + matrixH + EditorSpacing::s4 < cyMax) {
-                    const float matrixX = cx0 + std::max(0.0f, (cxW - matrixW) * 0.5f);
-                    const float matrixY = cy;
-
-                    // Publish matrix-hit so HandleClick can route an LBDOWN inside the dot
-                    // grid to the matrix-pick path. Origin + pitch captured here so the
-                    // hit-test math stays in one place (avoids per-call recomputation in
-                    // the input handlers).
-                    s_matrixHit.present     = true;
-                    s_matrixHit.rect        = {matrixX, matrixY,
-                                               matrixX + matrixW,
-                                               matrixY + matrixH};
-                    s_matrixHit.originX     = matrixX;
-                    s_matrixHit.originY     = matrixY;
-                    s_matrixHit.dotPitchX   = kDotSize + kDotGap;
-                    s_matrixHit.dotPitchY   = kDotSize + kDotGap;
-                    s_matrixHit.maxCols     = kMatrixMaxCols;
-                    s_matrixHit.maxRows     = kMatrixMaxRows;
-                    s_matrixHit.profileIdx  = g_activeProfileIdx;
-                    s_matrixHit.rectIdx     = g_editorSelectIdx;
-                    // Trace the matrix's client-space bounds so the
-                    // smoke harness can target dots without re-deriving
-                    // the inspector layout math.
-                    if (Editor_InspectorTraceEnabled()) {
-                        wchar_t tb[256];
-                        swprintf_s(tb,
-                            L"[inspector] matrix-rect profile=%d x=%d y=%d w=%d h=%d "
-                            L"pitchX=%d pitchY=%d maxCols=%d maxRows=%d\n",
-                            g_activeProfileIdx,
-                            (int)matrixX, (int)matrixY,
-                            (int)matrixW, (int)matrixH,
-                            (int)(kDotSize + kDotGap),
-                            (int)(kDotSize + kDotGap),
-                            kMatrixMaxCols, kMatrixMaxRows);
-                        Editor_InspectorTrace(tb);
+                    // Layer 2: reversed vertical gradient (raised
+                    // look). Same brush, reanchored to the
+                    // current dot's top/bottom.
+                    if (dotGrad) {
+                        dotGrad->SetStartPoint({ dx, dy });
+                        dotGrad->SetEndPoint  ({ dx, dy + kDotSize });
+                        g_rt->FillRoundedRectangle(rr, dotGrad);
                     }
 
-                    // Visual states (matrix-only — pills above use the
-                    // standard recessed field-lozenge; not touched here):
-                    //   • Every dot: base fill + REVERSED field gradient
-                    //                (light-top, dark-bottom). The field
-                    //                lozenge reads recessed (dark-top,
-                    //                light-bottom — "you type into it");
-                    //                the matrix dots are buttons, so the
-                    //                gradient is flipped to read raised /
-                    //                embossed ("you click them"). All
-                    //                dots get the raised treatment — the
-                    //                full 12×10 grid is the clickable
-                    //                surface, not just the lit subset.
-                    //   • unlit dot:    base fill + faint inspectorKey
-                    //                   stroke (dim border).
-                    //   • idle-lit dot: base fill + brighter inspectorValue
-                    //                   stroke — "this cell exists in
-                    //                   the current grid."
-                    //   • hover-preview cell: inspectorAccent FILL +
-                    //                   accent stroke. Lit region =
-                    //                   corner-to-cursor (1,1)→(hoverCols,
-                    //                   hoverRows). PULSES gently (alpha
-                    //                   breathing on the accent fill)
-                    //                   while hovered — same g_animTime-
-                    //                   driven cosine modulation the
-                    //                   field focus pulse uses; main
-                    //                   loop already renders every frame
-                    //                   so no extra invalidation needed.
-                    //                   Idle cells do NOT pulse.
-                    // Hover OVERRIDES idle while active.
-                    const D2D1_COLOR_F idleLitStroke = alphaScale(th.inspectorValue, fade);
-                    D2D1_COLOR_F unlitStroke = th.inspectorKey;
-                    unlitStroke.a *= 0.45f * fade;
-                    D2D1_COLOR_F idleFill = kInsFieldBaseFill;
-                    idleFill.a *= fade;
-                    // Hover stroke muted (~0.55 of accent) so the lit
-                    // region reads as a soft glow rather than a hard
-                    // bright outline.
-                    D2D1_COLOR_F hoverStroke = th.inspectorAccent;
-                    hoverStroke.a *= 0.55f * fade;
-
-                    const bool hoverActive = s_matrixHover.active &&
-                                             s_matrixHover.profileIdx == g_activeProfileIdx &&
-                                             s_matrixHover.rectIdx    == g_editorSelectIdx;
-                    const int hoverCols = hoverActive ? s_matrixHover.hoverCols : 0;
-                    const int hoverRows = hoverActive ? s_matrixHover.hoverRows : 0;
-
-                    // Reversed gradient brush — created ONCE per matrix
-                    // render and repositioned per dot via SetStartPoint /
-                    // SetEndPoint (same pattern as g_clockFade /
-                    // g_brandShadow in main.cpp). Flipped vs the field
-                    // lozenge: top = kInsFieldGradBotEnabled (light),
-                    // bottom = kInsFieldGradTopEnabled (dark) →
-                    // raised/embossed read.
-                    ID2D1LinearGradientBrush* dotGrad = MakeAlphaRampBrush(
-                        { matrixX, matrixY },
-                        { matrixX, matrixY + kDotSize },
-                        alphaScale(kInsFieldGradBotEnabled, fade),
-                        alphaScale(kInsFieldGradTopEnabled, fade));
-
-                    // Hover-pulse t — same cosine breathing curve as the
-                    // field focus pulse (kFocusPulseRate / kFocusPulseAmp
-                    // are the canonical knobs). Computed once per frame;
-                    // applied to every hover-region cell so the breath
-                    // is coherent across the region (not per-cell phase
-                    // drift). Alpha-modulation rather than RGB scaling
-                    // since the accent color is near-white — RGB scaling
-                    // saturates clamped, alpha modulation actually shows.
-                    const float hoverPulseT = hoverActive
-                        ? 0.5f * (1.0f - cosf((float)g_animTime * kFocusPulseRate))
-                        : 0.0f;
-                    // Hover accent baseline ~0.40 alpha (significantly
-                    // muted vs full-bright accent — the matrix sits in
-                    // a dark panel and saturated white reads as
-                    // screaming). Pulse modulates ~0.20 below baseline:
-                    // alpha sweeps [0.20, 0.40] across the breath cycle
-                    // — clearly visible motion without bright peaks.
-                    constexpr float kMatrixHoverFillBase = 0.40f;
-                    constexpr float kMatrixHoverPulseAmp = 0.20f;
-                    const float hoverFillAlpha =
-                        (kMatrixHoverFillBase - kMatrixHoverPulseAmp * hoverPulseT) * fade;
-                    D2D1_COLOR_F hoverFill = th.inspectorAccent;
-                    hoverFill.a = hoverFillAlpha;
-
-                    for (int r = 0; r < kMatrixMaxRows; ++r) {
-                        for (int c = 0; c < kMatrixMaxCols; ++c) {
-                            const bool inHover = hoverActive &&
-                                                 (r < hoverRows) && (c < hoverCols);
-                            const bool inIdle  = !hoverActive &&
-                                                 (r < gRows) && (c < gCols);
-                            const float dx = matrixX + c * (kDotSize + kDotGap);
-                            const float dy = matrixY + r * (kDotSize + kDotGap);
-                            const D2D1_ROUNDED_RECT rr = {
-                                {dx, dy, dx + kDotSize, dy + kDotSize},
-                                kDotRadius, kDotRadius
-                            };
-
-                            // Layer 1: base solid fill. Accent on hover
-                            // cells (pulse-modulated alpha), dark idle
-                            // fill on everything else.
-                            if (inHover) {
-                                g_dynBrush->SetColor(hoverFill);
-                            } else {
-                                g_dynBrush->SetColor(idleFill);
-                            }
-                            g_rt->FillRoundedRectangle(rr, g_dynBrush);
-
-                            // Layer 2: reversed vertical gradient (raised
-                            // look). Same brush, reanchored to the
-                            // current dot's top/bottom.
-                            if (dotGrad) {
-                                dotGrad->SetStartPoint({ dx, dy });
-                                dotGrad->SetEndPoint  ({ dx, dy + kDotSize });
-                                g_rt->FillRoundedRectangle(rr, dotGrad);
-                            }
-
-                            // Layer 3: stroke (idle/hover/unlit).
-                            if (inHover) {
-                                g_dynBrush->SetColor(hoverStroke);
-                                g_rt->DrawRoundedRectangle(rr, g_dynBrush, 1.0f);
-                            } else {
-                                g_dynBrush->SetColor(inIdle ? idleLitStroke : unlitStroke);
-                                g_rt->DrawRoundedRectangle(rr, g_dynBrush,
-                                                           inIdle ? 1.0f : 0.75f);
-                            }
-                        }
+                    // Layer 3: stroke (idle/hover/unlit).
+                    if (inHover) {
+                        g_dynBrush->SetColor(hoverStroke);
+                        g_rt->DrawRoundedRectangle(rr, g_dynBrush, 1.0f);
+                    } else {
+                        g_dynBrush->SetColor(inIdle ? idleLitStroke : unlitStroke);
+                        g_rt->DrawRoundedRectangle(rr, g_dynBrush,
+                                                   inIdle ? 1.0f : 0.75f);
                     }
-                    if (dotGrad) dotGrad->Release();
-
-                    // refuse-flash overlay on the matrix bounds. Fires when a click landed
-                    // on an orphaning rows×cols and the commit branch triggered
-                    // InspectorTriggerFieldFlash with field=GridMatrix.
-                    //
-                    // GRID polish — TRIPLE-PULSE flash. Total window =
-                    // kInspectorMatrixFlashDurationSec (~900 ms). Per-pulse alpha is the
-                    // same linear fade-out as the single field flash, but repeated 3 times
-                    // back-to-back. fmod(elapsed, pulseLen) wraps elapsed into each pulse's
-                    // local 0→pulseLen interval; alpha drops 1.0 → 0.0 within each pulse,
-                    // then snaps back to 1.0 at the pulse boundary. The snap is the
-                    // load-bearing visual cue — it's what makes the eye count
-                    // "blink-blink-blink" instead of seeing one long fade.
-                    if (s_flash.field == InspectorFieldId::GridMatrix &&
-                        s_flash.profileIdx == g_activeProfileIdx)
-                    {
-                        const double elapsed = g_animTime - s_flash.startT;
-                        if (elapsed >= 0.0 &&
-                            elapsed < kInspectorMatrixFlashDurationSec)
-                        {
-                            const double pulseLen = kInspectorFlashDurationSec;
-                            const double tInPulse =
-                                std::fmod(elapsed, pulseLen) / pulseLen;
-                            const float  pulseAlpha = (float)(1.0 - tInPulse);
-                            D2D1_COLOR_F flashCol = s_flash.color;
-                            flashCol.a *= pulseAlpha * fade;
-                            g_dynBrush->SetColor(flashCol);
-                            const D2D1_ROUNDED_RECT outline = {
-                                {matrixX - 2.0f, matrixY - 2.0f,
-                                 matrixX + matrixW + 2.0f,
-                                 matrixY + matrixH + 2.0f},
-                                kDotRadius + 1.0f, kDotRadius + 1.0f
-                            };
-                            g_rt->DrawRoundedRectangle(outline, g_dynBrush, 1.5f);
-                        }
-                    }
-
-                    // Trailing space below the matrix matches the
-                    // kInspectorFieldGap (8) that drawPairedPrefixRow
-                    // leaves below the last pill in CONTAINER's W/H
-                    // row — keeps section footers visually consistent
-                    // (matrix-bottom → separator = pill-bottom →
-                    // separator = 12 px, after the outer cy += 4
-                    // below).
-                    cy += matrixH + EditorSemantic::gapTight;
                 }
             }
-            cy += EditorSpacing::s4;
-        }
-        drawSeparator();
-    }
+            if (dotGrad) dotGrad->Release();
 
-    // ── TYPOGRAPHY ── (leaf-only, COLLAPSED by default; EDITABLE in 5b-6)
-    // Nullable-override widgets (font_size, scroll_speed): zero value renders "(inherited)"
-    // in muted key color; non-zero renders the override. Type 0 explicitly to clear the
-    // override. Schema verifier at render_layout.cpp confirmed both fields share the
-    // 0=inherit semantic (no reset-glyph asymmetry).
-    //
-    // Font: font_family picker (above font_size) — picker row over system-installed
-    // families with "(inherit)" reset.
-    if (zc) {
-        if (drawSectionHeader(InspectorSectionKeys::kTypography,
-                              L"TYPOGRAPHY",
-                              /*collapsible=*/true,
-                              /*defaultCollapsed=*/true))
-        {
-            // font_family — picker row. Same chevron-down rhythm as the
-            // SyncGroup picker; "(inherit)" in muted key color when empty,
-            // family name in value color otherwise.
+            // refuse-flash overlay on the matrix bounds. Fires when a click landed
+            // on an orphaning rows×cols and the commit branch triggered
+            // InspectorTriggerFieldFlash with field=GridMatrix.
             //
-            // Polish #6: when a non-empty family is absent from BOTH the
-            // bundled collection (g_fontColl — carries Geist) and the
-            // system collection (g_sysColl — installed OS fonts), render
-            // dimmed + asterisk to flag a font that won't render as-
-            // authored. Checking both collections (not just g_sysColl)
-            // mirrors the renderer's actual resolution path in
-            // render_layout.cpp — so explicit `fontFamily: "Geist"`
-            // (bundled, no system entry) doesn't get a false positive.
-            if (cy + kInspectorRowH < cyMax) {
-                const float keyW = cxW * kInspectorLabelColRatio;
-                g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
-                g_rt->DrawTextW(L"font_family", 11, g_fmtInspectorValue,
-                                D2D1_RECT_F{cx0, cy,
-                                            cx0 + keyW,
-                                            cy + kInspectorFieldH},
-                                g_dynBrush);
-                const float valLeft = cx0 + keyW;
-                const D2D1_RECT_F valRect = {valLeft, cy, cx1,
-                                             cy + kInspectorFieldH};
-                bool familyMissing = false;
-                if (!zc->fontFamily.empty()) {
-                    UINT32 dummyIdx = 0;
-                    BOOL existsBundled = FALSE;
-                    BOOL existsSystem  = FALSE;
-                    if (g_fontColl) {
-                        (void)g_fontColl->FindFamilyName(zc->fontFamily.c_str(),
-                                                         &dummyIdx, &existsBundled);
-                    }
-                    if (!existsBundled && g_sysColl) {
-                        (void)g_sysColl->FindFamilyName(zc->fontFamily.c_str(),
-                                                        &dummyIdx, &existsSystem);
-                    }
-                    familyMissing = !(existsBundled || existsSystem);
-                }
-                std::wstring shownStr;
-                if (zc->fontFamily.empty()) {
-                    shownStr = L"(inherit)";
-                } else if (familyMissing) {
-                    shownStr = zc->fontFamily + L"*";   // no space — "Roboto*", not "Roboto *"
-                } else {
-                    shownStr = zc->fontFamily;
-                }
-                D2D1_COLOR_F valCol = (zc->fontFamily.empty() || familyMissing)
-                                       ? th.inspectorKey      // muted: empty (inherit) OR missing
-                                       : th.inspectorValue;   // bright: resolves locally
-                g_dynBrush->SetColor(alphaScale(valCol, fade));
-                g_rt->DrawTextW(shownStr.c_str(), (UINT32)shownStr.size(),
-                                g_fmtInspectorValue,
-                                D2D1_RECT_F{valRect.left, cy,
-                                            valRect.right - 14.0f,
-                                            cy + kInspectorFieldH},
-                                g_dynBrush);
-                DrawInspectorChevron({valRect.right - 12.0f, cy,
-                                      valRect.right,
-                                      cy + kInspectorFieldH},
-                                     th, fade);
-                s_fieldHits.push_back({
-                    valRect, InspectorFieldId::FontFamily,
-                    InspectorWidgetKind::FontFamilyPicker,
-                    g_activeProfileIdx, sd.zoneId,
-                    zc->fontFamily
-                });
-                InspectorTraceFieldRect(InspectorFieldId::FontFamily,
-                                        valRect,
-                                        g_activeProfileIdx, sd.zoneId);
-                // Polish #6: publish the missing flag + value-column rect
-                // so Editor_Inspector_HandleMouseMove can drive the
-                // tooltip dwell, and so the deferred tooltip draw at
-                // the END of RenderInspectorPanel knows where/whether
-                // to paint. Hover region is the full value rect
-                // (matches the click hit-rect) — symmetric, and the
-                // dwell delay prevents accidental tooltips during a
-                // quick pass en route to opening the picker.
-                //
-                // The tooltip is NOT drawn here — rendering inline
-                // would let the rows below (font_size, scroll_speed,
-                // and subsequent BEHAVIOR / RENDER / ANIMATION /
-                // BACKGROUND sections) paint over the tooltip panel.
-                // Deferred draw runs after the entire body finishes.
-                s_lastFontRow.missing = familyMissing;
-                s_lastFontRow.rect    = valRect;
-                cy += kInspectorRowH;
-            }
-            // weight + italic dropdowns. Below the family picker so the rows read
-            // top-to-bottom in increasing specificity: family → weight → italic → size →
-            // scroll. Both are drawEditableDropdown (existing inspector vocab) — click
-            // opens an Editor_ShowPopup with the fixed preset list (six items for weight,
-            // three for italic). Display labels come from FontWeightDisplay /
-            // FontItalicDisplay; popup builder and commit dispatch live alongside the
-            // alignment / render-mode / shadow-side branches below.
-            drawEditableDropdown(L"font_weight",
-                                 InspectorFieldId::FontWeight,
-                                 FontWeightDisplay(zc->fontWeight),
-                                 sd.zoneId);
-            drawEditableDropdown(L"font_style",
-                                 InspectorFieldId::FontItalic,
-                                 FontItalicDisplay(zc->fontItalic),
-                                 sd.zoneId);
-            drawEditableNullableNumField(L"font_size",
-                                         InspectorFieldId::FontSize,
-                                         zc->fontSize, L" px",
-                                         sd.zoneId,
-                                         /*showPresetChevron=*/true);
-            drawEditableNullableNumField(L"scroll_speed",
-                                         InspectorFieldId::ScrollSpeed,
-                                         zc->scrollSpeed, L" px/s",
-                                         sd.zoneId);
-            cy += 4.0f;
-        }
-        drawSeparator();
-    }
-
-    // ── BEHAVIOR ── (leaf-only, OPEN by default) alignment editable via dropdown (5b-3);
-    // layout_mode read-only (F20 deferral — see plan); sync_group still read-only until
-    // 5b-5.
-    if (zc) {
-        if (drawSectionHeader(InspectorSectionKeys::kBehavior, L"BEHAVIOR",
-                              /*collapsible=*/true,
-                              /*defaultCollapsed=*/false))
-        {
-            drawEditableDropdown(L"alignment",
-                                 InspectorFieldId::AlignmentDropdown,
-                                 InspectorAlignStr(zc->hAlign),
-                                 sd.zoneId);
-            drawKeyVal(L"layout_mode", InspectorLayoutModeStr(zc->mode));
-
-            // 5b-5: sync_group picker. When the field is focused (after
-            // the popup's "(new...)" path entered Text edit), render as
-            // a Text input via the shared drawEditableTextField widget.
-            // Otherwise render as a picker (dropdown-style with chevron)
-            // that opens the existing-groups + "(new...)" popup.
-            const bool syncFocused =
-                s_edit.field == InspectorFieldId::SyncGroup &&
-                s_edit.profileIdx == g_activeProfileIdx &&
-                s_edit.zoneId == sd.zoneId;
-            if (syncFocused) {
-                drawEditableTextField(L"sync_group",
-                                      InspectorFieldId::SyncGroup,
-                                      zc->syncGroup, L"(type a name)",
-                                      sd.zoneId);
-            } else {
-                // Picker row — same chevron-down rhythm as Dropdown, but
-                // publishes a SyncGroupPicker hit so the click handler
-                // opens the existing-keys popup instead of the enum
-                // dropdown.
-                if (cy + kInspectorRowH < cyMax) {
-                    const float keyW = cxW * kInspectorLabelColRatio;
-                    g_dynBrush->SetColor(alphaScale(th.inspectorKey, fade));
-                    g_rt->DrawTextW(L"sync_group", 10, g_fmtInspectorValue,
-                                    D2D1_RECT_F{cx0, cy,
-                                                cx0 + keyW,
-                                                cy + kInspectorFieldH},
-                                    g_dynBrush);
-                    const float valLeft = cx0 + keyW;
-                    const D2D1_RECT_F valRect = {valLeft, cy, cx1,
-                                                 cy + kInspectorFieldH};
-                    const wchar_t* shown = zc->syncGroup.empty()
-                                            ? L"(independent)"
-                                            : zc->syncGroup.c_str();
-                    D2D1_COLOR_F valCol = zc->syncGroup.empty()
-                                           ? th.inspectorKey
-                                           : th.inspectorValue;
-                    g_dynBrush->SetColor(alphaScale(valCol, fade));
-                    g_rt->DrawTextW(shown, (UINT32)wcslen(shown),
-                                    g_fmtInspectorValue,
-                                    D2D1_RECT_F{valRect.left, cy,
-                                                valRect.right - 14.0f,
-                                                cy + kInspectorFieldH},
-                                    g_dynBrush);
-                    DrawInspectorChevron({valRect.right - 12.0f, cy,
-                                          valRect.right,
-                                          cy + kInspectorFieldH},
-                                         th, fade);
-                    s_fieldHits.push_back({
-                        valRect, InspectorFieldId::SyncGroup,
-                        InspectorWidgetKind::SyncGroupPicker,
-                        g_activeProfileIdx, sd.zoneId,
-                        zc->syncGroup
-                    });
-                    InspectorTraceFieldRect(InspectorFieldId::SyncGroup,
-                                            valRect,
-                                            g_activeProfileIdx, sd.zoneId);
-                    cy += kInspectorRowH;
+            // GRID polish — TRIPLE-PULSE flash. Total window =
+            // kInspectorMatrixFlashDurationSec (~900 ms). Per-pulse alpha is the
+            // same linear fade-out as the single field flash, but repeated 3 times
+            // back-to-back. fmod(elapsed, pulseLen) wraps elapsed into each pulse's
+            // local 0→pulseLen interval; alpha drops 1.0 → 0.0 within each pulse,
+            // then snaps back to 1.0 at the pulse boundary. The snap is the
+            // load-bearing visual cue — it's what makes the eye count
+            // "blink-blink-blink" instead of seeing one long fade.
+            if (s_flash.field == InspectorFieldId::GridMatrix &&
+                s_flash.profileIdx == g_activeProfileIdx)
+            {
+                const double elapsed = g_animTime - s_flash.startT;
+                if (elapsed >= 0.0 &&
+                    elapsed < kInspectorMatrixFlashDurationSec)
+                {
+                    const double pulseLen = kInspectorFlashDurationSec;
+                    const double tInPulse =
+                        std::fmod(elapsed, pulseLen) / pulseLen;
+                    const float  pulseAlpha = (float)(1.0 - tInPulse);
+                    D2D1_COLOR_F flashCol = s_flash.color;
+                    flashCol.a *= pulseAlpha * fade;
+                    g_dynBrush->SetColor(flashCol);
+                    const D2D1_ROUNDED_RECT outline = {
+                        {matrixX - 2.0f, matrixY - 2.0f,
+                         matrixX + matrixW + 2.0f,
+                         matrixY + matrixH + 2.0f},
+                        kDotRadius + 1.0f, kDotRadius + 1.0f
+                    };
+                    g_rt->DrawRoundedRectangle(outline, g_dynBrush, 1.5f);
                 }
             }
-            cy += 4.0f;
+
+        };
+
+        // A card (2c step 8): Rows, Columns, Row gap, Column gap as form rows (the icon pills
+        // keep their prefix slot, so typing, the caret and scrubbing are unchanged), the gaps
+        // in words, the refuse-hint slot (always reserved, so the matrix never moves) and the
+        // matrix, centered. Closed, the header reads "2 × 2 · 6 px gaps".
+        const bool open = !InspectorIsCollapsed(InspectorSectionKeys::kGrid, false);
+        wchar_t summary[64], gapsText[96];
+        if (gRG == gCG) _snwprintf_s(summary, _TRUNCATE, L"%d × %d · %d px gaps", gRows, gCols, gRG);
+        else _snwprintf_s(summary, _TRUNCATE, L"%d × %d · %d / %d px gaps", gRows, gCols, gRG, gCG);
+        _snwprintf_s(gapsText, _TRUNCATE, L"%d px between rows · %d px between columns", gRG, gCG);
+        IDWriteTextLayout* gapsCap = (open && haveGrid) ? makeCaptionLayout(gapsText) : nullptr;
+        enum { rRows, rCols, rRowGap, rColGap, rGaps, rHint, rMatrix, rCount };
+        InsCardRowSpec rows[rCount] = {
+            {InsCardRow::Field,   kInspectorFieldH},
+            {InsCardRow::Field,   kInspectorFieldH},
+            {InsCardRow::Field,   kInspectorFieldH},
+            {InsCardRow::Field,   kInspectorFieldH},
+            {InsCardRow::Caption, gapsCap ? captionHeight(gapsCap) : 0.0f},
+            {InsCardRow::Full,    kGridHintSlotH},
+            {InsCardRow::Full,    matrixH},
+        };
+        addCard(open, /*hasSwitch=*/false, rows, haveGrid ? rCount : 0, false,
+                [=, &th, &p, &sd](const InsCardLayout& L) mutable {
+        drawCardFrame(L, open);
+        drawCardHeader(L, InspectorSectionKeys::kGrid, L"GRID", /*collapsible=*/true,
+                       /*defaultCollapsed=*/false, haveGrid ? summary : nullptr);
+        if (open && haveGrid) {
+            auto numRow = [&](int r, const wchar_t* label, const wchar_t* glyph,
+                              InspectorFieldId f, int v, const wchar_t* icon) {
+                drawLabelAt(L.rows[r].label, label);
+                drawEditableNumFieldPrefix(glyph, f, true, (float)v, L.rows[r].value,
+                                           sd.zoneId, icon, nullptr);
+            };
+            numRow(rRows,   L"Rows",       L"R", InspectorFieldId::GridRows,   gRows,
+                   L"rows-2.svg");
+            numRow(rCols,   L"Columns",    L"C", InspectorFieldId::GridCols,   gCols,
+                   L"columns-2.svg");
+            numRow(rRowGap, L"Row gap",    L"r", InspectorFieldId::GridRowGap, gRG,
+                   L"between-horizontal-start.svg");
+            numRow(rColGap, L"Column gap", L"c", InspectorFieldId::GridColGap, gCG,
+                   L"between-vertical-start.svg");
+            if (gapsCap) drawCaptionAt(gapsCap, L.rows[rGaps].row, rationaleColor());
+            drawGridHint(L.rows[rHint].row);
+            const D2D1_RECT_F& m = L.rows[rMatrix].row;
+            drawGridMatrix(m.left + std::max(0.0f, (m.right - m.left - matrixW) * 0.5f), m.top);
         }
-        drawSeparator();
+        if (gapsCap) gapsCap->Release();
+        });
     }
 
-    // ── RENDER ── (leaf-only, COLLAPSED by default)
-    // mode editable via dropdown (5b-3); edges / fade_edges via
-    // MultiSelect (5b-4); fade_width via Number (5b-4).
-    if (zc) {
-        if (drawSectionHeader(InspectorSectionKeys::kRender, L"RENDER",
-                              /*collapsible=*/true,
-                              /*defaultCollapsed=*/true))
-        {
-            drawEditableDropdown(L"mode",
-                                 InspectorFieldId::RenderModeDropdown,
-                                 InspectorRenderModeStr(zc->renderMode),
-                                 sd.zoneId);
-
-            // 5b-4: edges + fade_edges multi-select.
-            //   fade_edges checkboxes for top/bottom are perpetually
-            //   disabled (no fadeTop/fadeBottom in the Edges schema —
-            //   only left/right have fade support today). Render-time
-            //   subset constraint: fade_edges[i] is disabled when
-            //   edges[i] is false (the corresponding bit can't fade
-            //   without a base edge to fade FROM).
-            const InspectorCheckboxCell edgeCells[4] = {
-                {L"L", InspectorFieldId::EdgesLeft,   zc->edges.left,   false},
-                {L"R", InspectorFieldId::EdgesRight,  zc->edges.right,  false},
-                {L"T", InspectorFieldId::EdgesTop,    zc->edges.top,    false},
-                {L"B", InspectorFieldId::EdgesBottom, zc->edges.bottom, false},
-            };
-            drawEditableMultiSelectRow(L"edges", edgeCells, 4, sd.zoneId);
-
-            const InspectorCheckboxCell fadeCells[2] = {
-                {L"L", InspectorFieldId::FadeEdgesLeft,
-                 zc->edges.fadeLeft, !zc->edges.left},
-                {L"R", InspectorFieldId::FadeEdgesRight,
-                 zc->edges.fadeRight, !zc->edges.right},
-            };
-            drawEditableMultiSelectRow(L"fade_edges", fadeCells, 2,
-                                       sd.zoneId);
-
-            drawEditableNumField(L"fade_width", InspectorFieldId::FadeWidth,
-                                 /*enabled=*/true, zc->edges.fadeWidth,
-                                 sd.zoneId);
-            cy += 4.0f;
-        }
-        drawSeparator();
+    // ── STRIP ── (card; the strip only, after GRID for the grid fixtures): Clear strip, which
+    // empties the strip in one undo step and keeps its size (Editor_ClearStrip). Dimmed, with
+    // a note, when there is nothing to clear. The strip's Width and Height are on its SIZE
+    // card, as every item's are.
+    if (sd.isContainer && !sd.editChild) {
+        const bool canClear = !Editor_Structure_StripIsEmpty(p);
+        IDWriteTextLayout* note = canClear ? nullptr : makeCaptionLayout(L"Nothing to clear yet.");
+        InsCardRowSpec rows[2];
+        int n = 0;
+        rows[n++] = {InsCardRow::Full, EditorSize::controlHeight};
+        const int rNote = note ? n : -1;
+        if (note) rows[n++] = {InsCardRow::Caption, captionHeight(note)};
+        addCard(/*open=*/true, /*hasSwitch=*/false, rows, n, false,
+                [=, &th](const InsCardLayout& L) {
+            drawCardFrame(L, /*open=*/true);
+            drawCardHeader(L, L"strip", L"STRIP", /*collapsible=*/false,
+                           /*defaultCollapsed=*/false, nullptr);
+            static const wchar_t kLabel[] = L"Clear strip";
+            const D2D1_RECT_F& pr = L.rows[0].row;
+            // The label's width, measured again only when the pill format changes.
+            static IDWriteTextFormat* s_measuredFmt = nullptr;
+            static float              s_textW       = 0.0f;
+            if (s_measuredFmt != g_fmtPillCenter) {
+                s_measuredFmt = g_fmtPillCenter;
+                s_textW = 0.0f;
+                IDWriteTextLayout* tl = nullptr;
+                if (g_dw && g_fmtPillCenter &&
+                    SUCCEEDED(g_dw->CreateTextLayout(kLabel, (UINT32)wcslen(kLabel), g_fmtPillCenter,
+                                                     cxW, EditorSize::controlHeight, &tl)) && tl) {
+                    DWRITE_TEXT_METRICS m{};
+                    tl->GetMetrics(&m);
+                    s_textW = m.width;
+                    tl->Release();
+                }
+            }
+            const float textW = s_textW;
+            const D2D1_RECT_F r = {pr.left, pr.top,
+                                   pr.left + std::ceil(textW) + 2.0f * EditorSpacing::s16,
+                                   pr.top + EditorSize::controlHeight};
+            PillBackgroundSpec spec = { r, Editor_PillRadius(r), PillVariant::Glass,
+                                        /*zeroAlphaIdle=*/false, /*paintActiveStroke=*/false };
+            const PillBackgroundState st = { 0.0f, false, !canClear, fade };
+            Editor_PillButton_DrawBackground(spec, st, th);
+            g_dynBrush->SetColor(Editor_PillButton_LabelColor(spec, st, th));
+            g_rt->DrawTextW(kLabel, (UINT32)wcslen(kLabel), g_fmtPillCenter, r, g_dynBrush);
+            if (canClear)
+                s_fieldHits.push_back({ r, InspectorFieldId::ClearStrip, InspectorWidgetKind::ChromeButton,
+                                        g_activeProfileIdx, std::wstring{}, std::wstring{} });
+            InspectorTraceButton(canClear ? L"Clear strip" : L"Clear strip (off)", r);
+            if (note) {
+                drawCaptionAt(note, L.rows[rNote].row, rationaleColor());
+                note->Release();
+            }
+        });
     }
 
-    // ── ANIMATION ── (leaf-only, COLLAPSED by default)
-    // sync_group leader / follower hint. README's sync_group section: the
-    // first-declared zone with a given key is the leader; the rest follow.
+    // ── TYPE ── (leaf zones; card, 2c step 4). Font / Weight / Style / Size; file keys
+    // font_family / font_weight / font_style / font_size unchanged. A field with no value of
+    // the zone's own shows what the zone gets instead, the way the renderer resolves it
+    // (ComputeOneZoneMetrics: the profile's typography family and carousel role), with
+    // "(default)"; its menu's first item is "Default". Closed by default, summary
+    // "Geist · Black · 26 px". The section key stays kTypography (kType is the badge row).
     if (zc) {
-        if (drawSectionHeader(InspectorSectionKeys::kAnimation,
-                              L"ANIMATION",
-                              /*collapsible=*/true,
-                              /*defaultCollapsed=*/true))
+        const Typography& T = ActiveTypography();
+        const std::wstring& famShown = zc->fontFamily.empty() ? T.family : zc->fontFamily;
+        const DWRITE_FONT_WEIGHT wShown = (int)zc->fontWeight != 0 ? zc->fontWeight
+                                                                   : T.carousel.weight;
+        const bool italicShown = zc->fontItalic == 2 ||
+                                 (zc->fontItalic == 0 &&
+                                  T.carousel.style == DWRITE_FONT_STYLE_ITALIC);
+        const float sizeShown = zc->fontSize > 0.0f ? zc->fontSize : T.carousel.size;
+        wchar_t num[32];
+        InspectorFormatNumber(sizeShown, num, 32);
+        wchar_t summary[128];
+        _snwprintf_s(summary, _TRUNCATE, L"%ls · %ls%ls · %ls px", famShown.c_str(),
+                     FontWeightDisplay(wShown), italicShown ? L" italic" : L"", num);
+
+        // Polish #6: a family found in neither the bundled collection (Geist) nor the
+        // installed fonts shows dimmed with an asterisk and a hover tip; both collections
+        // are checked, as the renderer's resolution does.
+        bool familyMissing = false;
+        if (!zc->fontFamily.empty()) {
+            UINT32 dummyIdx = 0;
+            BOOL existsBundled = FALSE, existsSystem = FALSE;
+            if (g_fontColl)
+                (void)g_fontColl->FindFamilyName(zc->fontFamily.c_str(), &dummyIdx,
+                                                 &existsBundled);
+            if (!existsBundled && g_sysColl)
+                (void)g_sysColl->FindFamilyName(zc->fontFamily.c_str(), &dummyIdx,
+                                                &existsSystem);
+            familyMissing = !(existsBundled || existsSystem);
+        }
+
+        const bool open = !InspectorIsCollapsed(InspectorSectionKeys::kTypography,
+                                                /*defaultCollapsed=*/true);
+        InsCardRowSpec rows[4] = {
+            {InsCardRow::Field, kInspectorFieldH},   // Font
+            {InsCardRow::Field, kInspectorFieldH},   // Weight
+            {InsCardRow::Field, kInspectorFieldH},   // Style
+            {InsCardRow::Field, kInspectorFieldH},   // Size
+        };
+        addCard(open, /*hasSwitch=*/false, rows, 4, false,
+                [=, &th, &p, &sd, &T, &famShown](const InsCardLayout& L) mutable {
+        drawCardFrame(L, open);
+        drawCardHeader(L, InspectorSectionKeys::kTypography, L"TYPE",
+                       /*collapsible=*/true, /*defaultCollapsed=*/true, summary);
+        if (open) {
+            std::wstring famText;
+            if (zc->fontFamily.empty())  famText = T.family + L" (default)";
+            else if (familyMissing)      famText = zc->fontFamily + L"*";  // "Roboto*"
+            else                         famText = zc->fontFamily;
+            drawMenuAt(L.rows[0].label, L.rows[0].value, L"Font", InspectorFieldId::FontFamily,
+                       InspectorWidgetKind::FontFamilyPicker, famText.c_str(),
+                       zc->fontFamily.empty() || familyMissing, zc->fontFamily, sd.zoneId);
+            s_lastFontRow.missing = familyMissing;
+            s_lastFontRow.rect    = L.rows[0].value;
+
+            std::wstring wText = (int)zc->fontWeight != 0
+                ? std::wstring(FontWeightDisplay(zc->fontWeight))
+                : std::wstring(FontWeightDisplay(T.carousel.weight)) + L" (default)";
+            drawMenuAt(L.rows[1].label, L.rows[1].value, L"Weight", InspectorFieldId::FontWeight,
+                       InspectorWidgetKind::Dropdown, wText.c_str(), (int)zc->fontWeight == 0,
+                       FontWeightDisplay(zc->fontWeight), sd.zoneId);
+
+            std::wstring sText = zc->fontItalic != 0
+                ? std::wstring(FontItalicDisplay(zc->fontItalic))
+                : std::wstring(T.carousel.style == DWRITE_FONT_STYLE_ITALIC ? L"Italic"
+                                                                             : L"Regular")
+                      + L" (default)";
+            drawMenuAt(L.rows[2].label, L.rows[2].value, L"Style", InspectorFieldId::FontItalic,
+                       InspectorWidgetKind::Dropdown, sText.c_str(), zc->fontItalic == 0,
+                       FontItalicDisplay(zc->fontItalic), sd.zoneId);
+
+            InspectorFormatNumber(T.carousel.size, num, 32);
+            wchar_t inherited[48];
+            _snwprintf_s(inherited, _TRUNCATE, L"%ls px (default)", num);
+            drawEditableNullableNumFieldAt(L.rows[3].label, L.rows[3].value, L"Size",
+                                           InspectorFieldId::FontSize, zc->fontSize, L" px",
+                                           sd.zoneId, /*showPresetChevron=*/true, inherited);
+        }
+        });
+    }
+
+    // ── MOTION, EDGES, SYNC ── (leaf zones; cards, 2c step 3). Plain names on screen, the
+    // file keys unchanged: layout_mode -> Motion, scroll_speed -> Speed, alignment -> Align;
+    // mode / edges / fade_edges / fade_width -> Edges; sync_group -> Sync with. A row the
+    // zone's settings make meaningless is hidden, not greyed. Cards sit s12 (gapStandard)
+    // apart. Section keys are unchanged, so saved open / closed states carry over.
+    if (zc) {
+        wchar_t num[32];
+
+        // MOTION: Motion (read only; making it editable stays deferred), Speed (scrolling
+        // zones only), Align. Closed by default, with "Scroll · 120 px/s" / "Still".
         {
-            if (zc->syncGroup.empty()) {
-                drawKeyVal(L"sync", L"independent");
+            const bool scrolls = zc->mode == ZoneMode::Ticker;
+            const float speed  = InspectorEffectiveScrollSpeed(*zc);
+            wchar_t summary[64];
+            if (scrolls) {
+                InspectorFormatNumber(speed, num, 32);
+                _snwprintf_s(summary, _TRUNCATE, L"Scroll · %ls px/s", num);
             } else {
-                const ZoneConfig* leader =
-                    InspectorFindSyncLeader(p, zc->syncGroup);
+                wcscpy_s(summary, L"Still");
+            }
+            const bool open = !InspectorIsCollapsed(InspectorSectionKeys::kBehavior,
+                                                    /*defaultCollapsed=*/true);
+            InsCardRowSpec rows[4];
+            int n = 0;
+            const int rMotion = n; rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+            const int rSpeed  = scrolls ? n : -1;
+            if (scrolls) rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+            // Align: label line, then three equal segments across the card.
+            const int rAlignLabel = n; rows[n++] = {InsCardRow::Caption, kInspectorHeaderH};
+            const int rAlign      = n; rows[n++] = {InsCardRow::Full, kInsSegmentRowH};
+            addCard(open, /*hasSwitch=*/false, rows, n, false,
+                    [=, &th, &p, &sd](const InsCardLayout& L) mutable {
+            drawCardFrame(L, open);
+            drawCardHeader(L, InspectorSectionKeys::kBehavior, L"MOTION",
+                           /*collapsible=*/true, /*defaultCollapsed=*/true, summary);
+            if (open) {
+                drawLabelAt(L.rows[rMotion].label, L"Motion");
+                drawValueAt(L.rows[rMotion].value, scrolls ? L"Scroll" : L"Still");
+                if (rSpeed >= 0) {
+                    InspectorFormatNumber(speed, num, 32);
+                    wchar_t inherited[48];
+                    _snwprintf_s(inherited, _TRUNCATE, L"%ls px/s (default)", num);
+                    drawEditableNullableNumFieldAt(L.rows[rSpeed].label, L.rows[rSpeed].value,
+                                                   L"Speed", InspectorFieldId::ScrollSpeed,
+                                                   zc->scrollSpeed, L" px/s", sd.zoneId,
+                                                   /*showPresetChevron=*/false, inherited);
+                }
+                drawLabelAt(L.rows[rAlignLabel].row, L"Align");
+                const InsSegmentChoice align[3] = {
+                    {L"Left",   InspectorFieldId::AlignmentDropdown, 1,
+                     zc->hAlign == TextAlign::Left,   InspectorWidgetKind::Segment},
+                    {L"Center", InspectorFieldId::AlignmentDropdown, 2,
+                     zc->hAlign == TextAlign::Center, InspectorWidgetKind::Segment},
+                    {L"Right",  InspectorFieldId::AlignmentDropdown, 3,
+                     zc->hAlign == TextAlign::Right,  InspectorWidgetKind::Segment},
+                };
+                drawSegmentsAt(L.rows[rAlign].row, align, 3, sd.zoneId);
+            }
+            });
+        }
+
+        // EDGES: whether the zone's background and overlay stay inside it or extend past
+        // it; then, only when they extend, which sides, then a Taper for the extending left /
+        // right sides (render.fade_edges), then its width (render.fade_width) once one is on.
+        // Closed by default.
+        {
+            const bool extends = zc->renderMode == RenderMode::Seamless;
+            const Edges& e = zc->edges;
+            const bool fadeL = e.left && e.fadeLeft, fadeR = e.right && e.fadeRight;
+            wchar_t summary[64] = L"Inside the zone";
+            if (extends) {
+                std::wstring s;
+                auto add = [&](bool on, const wchar_t* side) {
+                    if (!on) return;
+                    s += s.empty() ? L"Extends " : L", ";
+                    s += side;
+                };
+                add(e.left, L"left"); add(e.right, L"right");
+                add(e.top, L"top");   add(e.bottom, L"bottom");
+                wcscpy_s(summary, s.empty() ? L"Extend past it" : s.c_str());
+            }
+            const bool open = !InspectorIsCollapsed(InspectorSectionKeys::kRender,
+                                                    /*defaultCollapsed=*/true);
+            InsCardRowSpec rows[6];
+            int n = 0;
+            const int rModeLabel = n; rows[n++] = {InsCardRow::Caption, kInspectorHeaderH};
+            const int rMode      = n; rows[n++] = {InsCardRow::Full, kInsSegmentRowH};
+            int rSidesLabel = -1, rSides = -1, rFade = -1, rFadeW = -1;
+            if (extends) {
+                rSidesLabel = n; rows[n++] = {InsCardRow::Caption, kInspectorHeaderH};
+                rSides      = n; rows[n++] = {InsCardRow::Full, kInspectorFieldH};
+                if (e.left || e.right) { rFade = n; rows[n++] = {InsCardRow::Field, kInspectorFieldH}; }
+                if (fadeL || fadeR)    { rFadeW = n; rows[n++] = {InsCardRow::Field, kInspectorFieldH}; }
+            }
+            addCard(open, /*hasSwitch=*/false, rows, n, false,
+                    [=, &th, &p, &sd, &e](const InsCardLayout& L) mutable {
+            drawCardFrame(L, open);
+            drawCardHeader(L, InspectorSectionKeys::kRender, L"EDGES",
+                           /*collapsible=*/true, /*defaultCollapsed=*/true, summary);
+            if (open) {
+                drawLabelAt(L.rows[rModeLabel].row, L"Background and overlay");
+                const InsSegmentChoice mode[2] = {
+                    {L"Inside the zone", InspectorFieldId::RenderModeDropdown, 1,
+                     !extends, InspectorWidgetKind::Segment},
+                    {L"Extend past it",  InspectorFieldId::RenderModeDropdown, 2,
+                     extends,  InspectorWidgetKind::Segment},
+                };
+                drawSegmentsAt(L.rows[rMode].row, mode, 2, sd.zoneId);
+                if (rSides >= 0) {
+                    drawLabelAt(L.rows[rSidesLabel].row, L"Extend to");
+                    const InsSegmentChoice sides[4] = {
+                        {L"Left",   InspectorFieldId::EdgesLeft,   0, e.left,
+                         InspectorWidgetKind::MultiSelectToggle},
+                        {L"Right",  InspectorFieldId::EdgesRight,  0, e.right,
+                         InspectorWidgetKind::MultiSelectToggle},
+                        {L"Top",    InspectorFieldId::EdgesTop,    0, e.top,
+                         InspectorWidgetKind::MultiSelectToggle},
+                        {L"Bottom", InspectorFieldId::EdgesBottom, 0, e.bottom,
+                         InspectorWidgetKind::MultiSelectToggle},
+                    };
+                    drawSegmentsAt(L.rows[rSides].row, sides, 4, sd.zoneId);
+                }
+                // "Taper" on screen (render.fade_edges / render.fade_width in the file): the
+                // background's taper into the extension, not the FADE card's text fade.
+                auto traceLabel = [](const wchar_t* label) {
+                    if (!Editor_InspectorTraceEnabled()) return;
+                    wchar_t tb[128];
+                    _snwprintf_s(tb, _TRUNCATE, L"[inspector] row-label card=render label=\"%ls\"\n",
+                                 label);
+                    Editor_InspectorTraceFrameLine(tb);
+                };
+                if (rFade >= 0) {
+                    traceLabel(L"Taper");
+                    drawLabelAt(L.rows[rFade].label, L"Taper");
+                    InsSegmentChoice fades[2];
+                    int nf = 0;
+                    if (e.left)  fades[nf++] = {L"Left",  InspectorFieldId::FadeEdgesLeft,  0,
+                                                e.fadeLeft,  InspectorWidgetKind::MultiSelectToggle};
+                    if (e.right) fades[nf++] = {L"Right", InspectorFieldId::FadeEdgesRight, 0,
+                                                e.fadeRight, InspectorWidgetKind::MultiSelectToggle};
+                    drawSegmentsAt(L.rows[rFade].value, fades, nf, sd.zoneId);
+                }
+                if (rFadeW >= 0) {
+                    // 0 in the file: the taper runs across the whole extension.
+                    traceLabel(L"Taper width");
+                    drawEditableNullableNumFieldAt(L.rows[rFadeW].label, L.rows[rFadeW].value,
+                                                   L"Taper width", InspectorFieldId::FadeWidth,
+                                                   e.fadeWidth, L" px", sd.zoneId,
+                                                   /*showPresetChevron=*/false,
+                                                   L"Whole extension");
+                }
+            }
+            });
+        }
+
+        // SYNC: Sync with (the group; a picker, or a text field while a new name is
+        // typed), then Status and, for a follower, Leader. Status is hidden when the zone
+        // is not synced (Sync with already says None). README's sync_group section: the
+        // first zone with a given key leads; the rest follow. Closed by default.
+        {
+            wchar_t status[96] = L"Not synced";
+            const wchar_t* leaderText = nullptr;
+            if (!zc->syncGroup.empty()) {
+                const ZoneConfig* leader = InspectorFindSyncLeader(p, zc->syncGroup);
                 if (!leader || leader == zc) {
-                    wchar_t buf[96];
-                    _snwprintf_s(buf, _TRUNCATE, L"leader '%ls'", zc->syncGroup.c_str());
-                    drawKeyVal(L"sync", buf);
+                    _snwprintf_s(status, _TRUNCATE, L"Leads \"%ls\"", zc->syncGroup.c_str());
                 } else {
-                    wchar_t buf[96];
-                    _snwprintf_s(buf, _TRUNCATE, L"follows '%ls'", zc->syncGroup.c_str());
-                    drawKeyVal(L"sync", buf);
-                    const std::wstring& leaderKey =
-                        leader->id.empty() ? leader->role : leader->id;
-                    drawKeyVal(L"leader", leaderKey.c_str());
+                    _snwprintf_s(status, _TRUNCATE, L"Follows \"%ls\"", zc->syncGroup.c_str());
+                    leaderText = (leader->id.empty() ? leader->role : leader->id).c_str();
                 }
             }
-            cy += 4.0f;
+            const bool open = !InspectorIsCollapsed(InspectorSectionKeys::kAnimation,
+                                                    /*defaultCollapsed=*/true);
+            InsCardRowSpec rows[3];
+            int n = 0;
+            const int rWith   = n; rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+            const int rStatus = zc->syncGroup.empty() ? -1 : n;
+            if (rStatus >= 0) rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+            const int rLeader = leaderText ? n : -1;
+            if (leaderText) rows[n++] = {InsCardRow::Field, kInspectorFieldH};
+            addCard(open, /*hasSwitch=*/false, rows, n, false,
+                    [=, &th, &p, &sd](const InsCardLayout& L) mutable {
+            drawCardFrame(L, open);
+            drawCardHeader(L, InspectorSectionKeys::kAnimation, L"SYNC",
+                           /*collapsible=*/true, /*defaultCollapsed=*/true, status);
+            if (open) {
+                const D2D1_RECT_F& lr = L.rows[rWith].label;
+                const D2D1_RECT_F& vr = L.rows[rWith].value;
+                const bool syncFocused = s_edit.field == InspectorFieldId::SyncGroup &&
+                                         s_edit.profileIdx == g_activeProfileIdx &&
+                                         s_edit.zoneId == sd.zoneId;
+                if (syncFocused) {
+                    drawEditableTextFieldAt(lr, vr, L"Sync with", InspectorFieldId::SyncGroup,
+                                            zc->syncGroup, L"Group name", sd.zoneId);
+                } else {
+                    // A menu, and it looks like one: the field well with a chevron. The
+                    // click opens the groups popup (None, the groups, New group...).
+                    drawLabelAt(lr, L"Sync with");
+                    drawFieldBackground(vr, zc->syncGroup.empty()
+                                              ? InspectorFieldVisualState::EnabledInherited
+                                              : InspectorFieldVisualState::EnabledSet,
+                                        /*focused*/ false);
+                    const wchar_t* shown = zc->syncGroup.empty() ? L"None"
+                                                                 : zc->syncGroup.c_str();
+                    g_dynBrush->SetColor(alphaScale(zc->syncGroup.empty() ? th.inspectorKey
+                                                                          : th.inspectorValue,
+                                                    fade));
+                    g_rt->DrawTextW(shown, (UINT32)wcslen(shown), g_fmtInspectorValue,
+                                    D2D1_RECT_F{vr.left + kInsFieldTextPadX, vr.top,
+                                                vr.right - kInspectorChevronW, vr.bottom},
+                                    g_dynBrush);
+                    DrawInspectorChevron({vr.right - kInspectorChevronW, vr.top,
+                                          vr.right, vr.bottom}, th, fade);
+                    s_fieldHits.push_back({vr, InspectorFieldId::SyncGroup,
+                                           InspectorWidgetKind::SyncGroupPicker,
+                                           g_activeProfileIdx, sd.zoneId, zc->syncGroup});
+                    InspectorTraceFieldRect(InspectorFieldId::SyncGroup, vr,
+                                            g_activeProfileIdx, sd.zoneId);
+                }
+                if (rStatus >= 0) {
+                    drawLabelAt(L.rows[rStatus].label, L"Status");
+                    drawValueAt(L.rows[rStatus].value, status);
+                }
+                if (rLeader >= 0) {
+                    drawLabelAt(L.rows[rLeader].label, L"Leader");
+                    drawValueAt(L.rows[rLeader].value, leaderText);
+                }
+            }
+            });
         }
-        drawSeparator();
     }
 
-    // ── EFFECTS (Background / Overlay / Shadow) ── Per A1: header only this slice +
-    // enabled-indicator dot reflecting the region's configured enabled state. 5d adds the
-    // gradient editor body. Lookup walks id → role (mirrors render-side resolution order).
+    // ── EFFECTS: OVERLAY, SHADOW, FADE (addEffectCards), then BACKGROUND ──
     if (zc) {
-        // Resolve the effects region by id (preferred) → role (fallback). Same lookup order
-        // as the renderer at render_layout.cpp.
-        auto findBgKey = [&](const ZoneConfig& z) -> const wchar_t* {
-            const auto& m = ActiveEffectsConfig().regionBackgrounds;
-            if (!z.id.empty() && m.find(z.id) != m.end())   return z.id.c_str();
-            if (!z.role.empty() && m.find(z.role) != m.end()) return z.role.c_str();
-            return nullptr;
-        };
-        auto findOvKey = [&](const ZoneConfig& z) -> const wchar_t* {
-            const auto& m = ActiveEffectsConfig().regionOverlays;
-            if (!z.id.empty() && m.find(z.id) != m.end())   return z.id.c_str();
-            if (!z.role.empty() && m.find(z.role) != m.end()) return z.role.c_str();
-            return nullptr;
-        };
-
-        const auto bgF = InspectorEffectFlagLookup(
-            ActiveEffectsConfig().regionBackgrounds, *zc);
-        if (drawSectionHeader(InspectorSectionKeys::kEffectsBackground,
-                              L"BACKGROUND",
-                              /*collapsible=*/true,
-                              /*defaultCollapsed=*/true,
-                              /*showIndicator=*/true,
-                              /*indicatorOn=*/bgF.configured && bgF.enabled))
+        addEffectCards({sd.zoneId, zc, L"this zone's", L"this zone",
+                        InspectorSectionKeys::kEffectsOverlay,
+                        InspectorSectionKeys::kEffectsShadow,
+                        InspectorSectionKeys::kEffectsFade});
         {
             const wchar_t* bgKey = findBgKey(*zc);
-            if (bgKey) {
-                const auto& bgRegion =
-                    ActiveEffectsConfig().regionBackgrounds.at(bgKey);
-                // Gradient editor — interactive (Part 1). Resolve the live selected-stop
-                // index, render, then publish the returned control geometry into
-                // s_fieldHits so clicks land.
-                const int selIdx = InspectorResolveSelectedStopIdx(
-                    InspectorEffectsRegion::Background,
-                    g_activeProfileIdx, sd.zoneId, bgRegion.gradient);
-                const D2D1_RECT_F geRect = {cx0, cy, cx1, cy + 96.0f};
-                GradientEditorHitLayout geHits;
-                const float consumed =
-                    Editor_GradientEditor_Render(geRect, bgRegion.gradient,
-                                                  fade, selIdx,
-                                                  s_inspectorMouse, &geHits);
-                InspectorPublishGradientHits(
-                    geHits, InspectorEffectsRegion::Background, sd.zoneId,
-                    bgRegion.gradient);
-                overlayGradientFocus(InspectorEffectsRegion::Background,
-                                     sd.zoneId, geHits);
-                cy += consumed;
-            } else {
-                drawValueLine(L"(not configured)",
-                              th.inspectorKey, g_fmtInspectorValue);
-            }
-            // F33-4: enabled toggle. Renders even when not configured — clicking creates
-            // the override with enabled=false (the create-on-edit semantic; commit path in
-            // InspectorToggleEffectsEnabled handles the allocation). bgF.enabled defaults
-            // to false when not configured, so the displayed state is honest.
-            DrawInspectorToggle(cy, cyMax, cx0, cx1,
-                                L"enabled",
-                                InspectorFieldId::BackgroundEnabled,
-                                bgF.configured ? bgF.enabled : true,
-                                sd.zoneId, th, fade);
-            cy += 4.0f;
+            const RegionBackground* bg = bgKey
+                ? &ActiveEffectsConfig().regionBackgrounds.at(bgKey) : nullptr;
+            effectCard(InspectorEffectsRegion::Background,
+                       InspectorSectionKeys::kEffectsBackground, L"BACKGROUND", nullptr,
+                       InspectorFieldId::BackgroundEnabled, bg ? &bg->gradient : nullptr,
+                       bg != nullptr, bg && bg->enabled, nullptr,
+                       /*defaultCollapsed=*/true, sd.zoneId);
         }
-        drawSeparator();
-
-        const auto ovF = InspectorEffectFlagLookup(
-            ActiveEffectsConfig().regionOverlays, *zc);
-        if (drawSectionHeader(InspectorSectionKeys::kEffectsOverlay,
-                              L"OVERLAY",
-                              /*collapsible=*/true,
-                              /*defaultCollapsed=*/true,
-                              /*showIndicator=*/true,
-                              /*indicatorOn=*/ovF.configured && ovF.enabled))
-        {
-            const wchar_t* ovKey = findOvKey(*zc);
-            float currentOpacity = RegionOverlay{}.opacity;
-            if (ovKey) {
-                const auto& ovRegion =
-                    ActiveEffectsConfig().regionOverlays.at(ovKey);
-                const int selIdx = InspectorResolveSelectedStopIdx(
-                    InspectorEffectsRegion::Overlay,
-                    g_activeProfileIdx, sd.zoneId, ovRegion.gradient);
-                const D2D1_RECT_F geRect = {cx0, cy, cx1, cy + 96.0f};
-                GradientEditorHitLayout geHits;
-                const float consumed =
-                    Editor_GradientEditor_Render(geRect, ovRegion.gradient,
-                                                  fade, selIdx,
-                                                  s_inspectorMouse, &geHits);
-                InspectorPublishGradientHits(
-                    geHits, InspectorEffectsRegion::Overlay, sd.zoneId,
-                    ovRegion.gradient);
-                overlayGradientFocus(InspectorEffectsRegion::Overlay,
-                                     sd.zoneId, geHits);
-                cy += consumed;
-                currentOpacity = ovRegion.opacity;
-            } else {
-                drawValueLine(L"(not configured)",
-                              th.inspectorKey, g_fmtInspectorValue);
-            }
-            // F33-4: opacity Number + enabled toggle. Defaults shown when not configured
-            // (opacity 1.0 / enabled true from RegionOverlay's struct defaults).
-            drawEditableNumField(L"opacity",
-                                  InspectorFieldId::OverlayOpacity,
-                                  /*enabled=*/true,
-                                  currentOpacity,
-                                  sd.zoneId);
-            DrawInspectorToggle(cy, cyMax, cx0, cx1,
-                                L"enabled",
-                                InspectorFieldId::OverlayEnabled,
-                                ovF.configured ? ovF.enabled : true,
-                                sd.zoneId, th, fade);
-            cy += 4.0f;
-        }
-        drawSeparator();
-
-        const auto shF = InspectorEffectFlagLookup(
-            ActiveEffectsConfig().regionShadows, *zc);
-        if (drawSectionHeader(InspectorSectionKeys::kEffectsShadow,
-                              L"SHADOW",
-                              /*collapsible=*/true,
-                              /*defaultCollapsed=*/true,
-                              /*showIndicator=*/true,
-                              /*indicatorOn=*/shF.configured && shF.enabled))
-        {
-            // F33-3: side dropdown + width + alpha; F33-4: enabled toggle. Defaults
-            // (Right/14/0.95/enabled=true) shown when not configured — first edit allocates
-            // the override via the create-on-edit path in InspectorCommitDropdown /
-            // InspectorCommitFocusedField / InspectorToggleEffectsEnabled.
-            const auto& shKeyZc = sd.zoneId;
-            RegionShadow shDefaults;
-            const RegionShadow* shCur = nullptr;
-            {
-                const auto& m = ActiveEffectsConfig().regionShadows;
-                auto probe = [&](const std::wstring& k) -> const RegionShadow* {
-                    if (k.empty()) return nullptr;
-                    auto it = m.find(k);
-                    return it != m.end() ? &it->second : nullptr;
-                };
-                shCur = probe(zc->id);
-                if (!shCur) shCur = probe(zc->role);
-            }
-            const RegionShadow& shView = shCur ? *shCur : shDefaults;
-            const wchar_t* sideStr = (shView.side == ShadowSide::Left)
-                                       ? L"left" : L"right";
-            drawEditableDropdown(L"side",
-                                  InspectorFieldId::ShadowSide,
-                                  sideStr,
-                                  shKeyZc);
-            drawEditableNumField(L"width",
-                                  InspectorFieldId::ShadowWidth,
-                                  /*enabled=*/true,
-                                  shView.width,
-                                  shKeyZc);
-            drawEditableNumField(L"alpha",
-                                  InspectorFieldId::ShadowAlpha,
-                                  /*enabled=*/true,
-                                  shView.alpha,
-                                  shKeyZc);
-            DrawInspectorToggle(cy, cyMax, cx0, cx1,
-                                L"enabled",
-                                InspectorFieldId::ShadowEnabled,
-                                shView.enabled,
-                                shKeyZc, th, fade);
-            cy += 4.0f;
-        }
-        drawSeparator();
     }
 
     // ── STRUCTURE ── (collapsible, COLLAPSED by default; gate: non-empty
     // rationale per A5). The compile-time rationale string answers "why does
     // this rect look like this?" — kept as the last section because it's
     // reference info, not an actionable surface.
-    if (!sd.rationale.empty()) {
-        if (drawSectionHeader(InspectorSectionKeys::kStructure,
-                              L"STRUCTURE",
-                              /*collapsible=*/true,
-                              /*defaultCollapsed=*/true))
-        {
-            // Caption-tier flowing wrap (foundation-slice refinement): sd.rationale renders
-            // as a single continuous paragraph at the caption font's natural line height,
-            // NOT row-by-row at kInspectorRowH. The pre-refinement loop manually wrapped at
-            // 36 chars then called drawValueLine, which advanced cy by the editable-row
-            // pitch (32px) per line — producing a paragraph-sized gap on what should be a
-            // sentence wrap.
-            drawCaptionFlow(sd.rationale.c_str(), th.inspectorValue);
-            cy += EditorSpacing::s4;  // small breath before the trailing separator
-        }
-        drawSeparator();
+    //
+    // A card (2c step 9): sd.rationale as one caption row (a single continuous paragraph at
+    // the caption font's natural line height). "Layout notes", Developer view only.
+    if (g_developerView && !sd.rationale.empty()) {
+        const bool open = !InspectorIsCollapsed(InspectorSectionKeys::kStructure,
+                                                /*defaultCollapsed=*/true);
+        IDWriteTextLayout* note = open ? makeCaptionLayout(sd.rationale.c_str()) : nullptr;
+        InsCardRowSpec rows[1];
+        int n = 0;
+        if (note) rows[n++] = {InsCardRow::Caption, captionHeight(note)};
+        addCard(open, /*hasSwitch=*/false, rows, n, false, [=, &th](const InsCardLayout& L) {
+            drawCardFrame(L, open);
+            drawCardHeader(L, InspectorSectionKeys::kStructure, L"LAYOUT NOTES",
+                           /*collapsible=*/true, /*defaultCollapsed=*/true, nullptr);
+            if (note) {
+                drawCaptionAt(note, L.rows[0].row, th.inspectorValue);
+                note->Release();
+            }
+        });
     }
 
-    // F34a — content height capture + end-of-frame clamp + clip pop. contentH is the total
-    // content rendered in inner-content-space (with scrollY backed out so the value is
-    // invariant to scroll position). End-of-frame clamp re-validates scrollY against this
-    // frame's content so the NEXT frame's start-of-frame clamp uses fresh data — covers the
-    // case where this frame's content shrank (a section just collapsed) leaving scrollY
-    // momentarily past the new bottom.
-    s_inspectorContentH = (cy + s_inspectorScrollY) - innerTop;
+    // ── SOURCE ── (2c step 7) the exact layout JSON for the selection, as the editor saves
+    // it (SerializeZoneSource), in Geist Mono with quiet syntax colors, and Copy. A sunk
+    // well, as the mockups draw it. Rows: "Layout JSON" with Copy, the code,
+    // then "This is what the editor saves in the layout file."
     {
+        const bool open = !InspectorIsCollapsed(kInspectorSourceKey, /*defaultCollapsed=*/false);
+        const std::wstring summary = SummarizeZoneSource(p, g_editorSelectIdx);
+        const std::wstring src = open ? SerializeZoneSource(p, g_editorSelectIdx)
+                                      : std::wstring();
+        const float codeW = std::max(0.0f, cxW - 2.0f * EditorSpacing::s12);   // card padding
+        const float codeH = open ? Editor_SourceCode_Measure(src, codeW) : 0.0f;
+        static const wchar_t kCopy[] = L"Copy";
+        float copyW = 0.0f;
+        {
+            IDWriteTextLayout* tl = nullptr;
+            if (g_dw && g_fmtPillCenter &&
+                SUCCEEDED(g_dw->CreateTextLayout(kCopy, (UINT32)wcslen(kCopy), g_fmtPillCenter,
+                                                 cxW, EditorSize::controlHeight, &tl)) && tl)
+            {
+                DWRITE_TEXT_METRICS m{};
+                tl->GetMetrics(&m);
+                copyW = std::ceil(m.width) + 2.0f * EditorSpacing::s16;
+                tl->Release();
+            }
+        }
+        IDWriteTextLayout* foot = open ? makeCaptionLayout(
+            L"This is what the editor saves in the layout file.") : nullptr;
+        InsCardRowSpec rows[3];
+        int n = 0;
+        const int rHead = n; rows[n++] = {InsCardRow::Split, EditorSize::controlHeight, copyW};
+        const int rCode = n; rows[n++] = {InsCardRow::Full, codeH};
+        const int rFoot = foot ? n : -1;
+        if (foot) rows[n++] = {InsCardRow::Caption, captionHeight(foot)};
+        addCard(open, /*hasSwitch=*/false, rows, n, false,
+                [=, &th, &p, &sd](const InsCardLayout& L) mutable {
+        // Open: a sunk well, as the mockups draw it. Closed: a pill like the other cards.
+        if (open) drawFieldBackground(L.card, InspectorFieldVisualState::EnabledSet, false);
+        else      drawCardFrame(L, /*open=*/false);
+        drawCardHeader(L, kInspectorSourceKey, L"SOURCE", /*collapsible=*/true,
+                       /*defaultCollapsed=*/false, summary.c_str());
+        if (open) {
+        g_dynBrush->SetColor(alphaScale(th.chromeText, fade));
+        const wchar_t* headText = L"Layout JSON";
+        // One line, cut with an ellipsis gapTight before Copy (a narrow panel can't fit the
+        // container wording).
+        {
+            const D2D1_RECT_F& hr = L.rows[rHead].label;
+            IDWriteTextLayout* tl = nullptr;
+            if (g_dw && SUCCEEDED(g_dw->CreateTextLayout(
+                    headText, (UINT32)wcslen(headText), g_fmtInspectorValue,
+                    std::max(0.0f, hr.right - hr.left - EditorSemantic::gapTight),
+                    hr.bottom - hr.top, &tl)) && tl) {
+                tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                IDWriteInlineObject* sign = nullptr;
+                if (SUCCEEDED(g_dw->CreateEllipsisTrimmingSign(tl, &sign)) && sign) {
+                    const DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                    tl->SetTrimming(&trim, sign);
+                    sign->Release();
+                }
+                g_rt->DrawTextLayout({hr.left, hr.top}, tl, g_dynBrush);
+                tl->Release();
+            }
+        }
+        {
+            const D2D1_RECT_F r = L.rows[rHead].value;
+            PillBackgroundSpec spec = { r, Editor_PillRadius(r), PillVariant::Glass,
+                                        /*zeroAlphaIdle=*/false, /*paintActiveStroke=*/false };
+            const PillBackgroundState st = { 0.0f, false, src.empty(), fade };
+            Editor_PillButton_DrawBackground(spec, st, th);
+            g_dynBrush->SetColor(Editor_PillButton_LabelColor(spec, st, th));
+            g_rt->DrawTextW(kCopy, (UINT32)wcslen(kCopy), g_fmtPillCenter, r, g_dynBrush);
+            if (!src.empty())
+                s_fieldHits.push_back({ r, InspectorFieldId::SourceCopy,
+                                        InspectorWidgetKind::ChromeButton,
+                                        g_activeProfileIdx, sd.zoneId, std::wstring{} });
+            InspectorTraceButton(kCopy, r);
+        }
+        Editor_SourceCode_Draw(src, {L.rows[rCode].row.left, L.rows[rCode].row.top}, codeW,
+                               fade, th);
+        if (rFoot >= 0) drawCaptionAt(foot, L.rows[rFoot].row, th.chromeTextLabel);
+        }   // open
+        if (foot) foot->Release();
+        });
+    }
+
+    }   // hasSel
+
+    // ── One Clay pass for the whole panel, then every painter ──
+    // The content height is known before anything paints, so the scroll clamps against this
+    // frame's content (a card just closed): lay out again at the clamped offset if it moved.
+    const D2D1_RECT_F view = {cx0, innerTop, cx1, innerBottom};
+    static std::vector<InsCardLayout> s_blockRects;   // reused across frames
+    // With nothing selected the panel is one line: the offset is kept for the next
+    // selection (scroll persists across selections) and the content draws unscrolled.
+    const bool unscrolled = !hasSel && !chromeSel;
+    float contentH = InspectorLayoutBlocks(view, unscrolled ? 0.0f : s_inspectorScrollY,
+                                           labelTrackW, blocks, s_blockRects);
+    if (!unscrolled) {
+        const float maxScroll = std::max(0.0f, contentH - innerH);
+        const float clamped   = std::clamp(s_inspectorScrollY, 0.0f, maxScroll);
+        if (clamped != s_inspectorScrollY) {
+            s_inspectorScrollY = clamped;
+            contentH = InspectorLayoutBlocks(view, s_inspectorScrollY, labelTrackW, blocks,
+                                             s_blockRects);
+        }
+    }
+    for (size_t i = 0; i < blocks.size(); ++i)
+        if (blocks[i].paint) blocks[i].paint(s_blockRects[i]);
+    s_inspectorContentH = contentH;
+
+    // A revealed card (quick bar): scroll so all of it shows, its top first. Its rects were
+    // recorded as it painted; the new offset applies from the next frame.
+    if (s_revealFound) {
         const float maxScroll = std::max(0.0f, s_inspectorContentH - innerH);
-        if (s_inspectorScrollY > maxScroll) s_inspectorScrollY = maxScroll;
-        if (s_inspectorScrollY < 0.0f)      s_inspectorScrollY = 0.0f;
+        float target = s_inspectorScrollY;
+        if (s_revealBottom - target > innerH) target = s_revealBottom - innerH;
+        if (s_revealTop < target)             target = s_revealTop;
+        s_inspectorScrollY = std::clamp(target, 0.0f, maxScroll);
+        s_revealKey.clear();
+        s_revealFound = false;
     }
 
     g_rt->PopAxisAlignedClip();
@@ -8500,4 +11610,22 @@ bool Editor_Inspector_OnMouseWheel(HWND hwnd, int delta,
     }
     return true;  // consume even when clamped at extremes — the wheel
                    // is "over the inspector," not destined elsewhere.
+}
+
+// The widget panels' collapsible cards by the name the panel shows: "Overlay", "Shadow"
+// and "Fade" on either widget, "Format" on the clock. Opens the card and scrolls it into
+// view (RevealSection).
+void Editor_Inspector_OpenWidgetCard(const wchar_t* cardName)
+{
+    if (!cardName) return;
+    const bool clock = (g_editorChromeSel == EditorChromeSel::Clock);
+    if (g_editorChromeSel == EditorChromeSel::None) return;
+    if (wcscmp(cardName, L"Overlay") == 0)
+        Editor_Inspector_RevealSection(clock ? L"chrome.clock.overlay" : L"chrome.brand.overlay");
+    else if (wcscmp(cardName, L"Shadow") == 0)
+        Editor_Inspector_RevealSection(clock ? L"chrome.clock.shadow" : L"chrome.brand.shadow");
+    else if (wcscmp(cardName, L"Fade") == 0)
+        Editor_Inspector_RevealSection(clock ? L"chrome.clock.fade" : L"chrome.brand.fade");
+    else if (wcscmp(cardName, L"Format") == 0 && clock)
+        Editor_Inspector_RevealSection(L"chrome.clock.format");
 }

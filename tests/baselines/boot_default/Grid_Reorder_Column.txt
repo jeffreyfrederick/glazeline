@@ -2,31 +2,34 @@ profile: Grid Reorder Column
 window: 1920 80
 mode: layout
 report: valid errors=0 warnings=0 tree=column containers=4 leaves=12 depth=1
-zone gc_a_a: x=0 y=0 w=958 h=10
-zone gc_a_b: x=962 y=0 w=958 h=10
-zone gc_a_c: x=0 y=14 w=958 h=10
-zone gc_a_d: x=962 y=14 w=958 h=10
-zone gc_b_a: x=0 y=28 w=958 h=10
-zone gc_b_b: x=962 y=28 w=958 h=10
-zone gc_b_c: x=0 y=42 w=958 h=10
-zone gc_b_d: x=962 y=42 w=958 h=10
-zone gc_c_a: x=0 y=56 w=958 h=10
-zone gc_c_b: x=962 y=56 w=958 h=10
-zone gc_c_c: x=0 y=70 w=958 h=10
-zone gc_c_d: x=962 y=70 w=958 h=10
-debug 0: container column d=0 parent=-1 outer=0,0,1920,80
-debug 1: container grid d=1 parent=0 outer=0,0,1920,24 grid=2x2 gap=4
-debug 2: leaf d=1 parent=1 zone=gc_a_a outer=0,0,958,10 cell=0,0 span=1x1
-debug 3: leaf d=1 parent=1 zone=gc_a_b outer=962,0,958,10 cell=1,0 span=1x1
-debug 4: leaf d=1 parent=1 zone=gc_a_c outer=0,14,958,10 cell=0,1 span=1x1
-debug 5: leaf d=1 parent=1 zone=gc_a_d outer=962,14,958,10 cell=1,1 span=1x1
-debug 6: container grid d=1 parent=0 outer=0,28,1920,24 grid=2x2 gap=4
-debug 7: leaf d=1 parent=6 zone=gc_b_a outer=0,28,958,10 cell=0,0 span=1x1
-debug 8: leaf d=1 parent=6 zone=gc_b_b outer=962,28,958,10 cell=1,0 span=1x1
-debug 9: leaf d=1 parent=6 zone=gc_b_c outer=0,42,958,10 cell=0,1 span=1x1
-debug 10: leaf d=1 parent=6 zone=gc_b_d outer=962,42,958,10 cell=1,1 span=1x1
-debug 11: container grid d=1 parent=0 outer=0,56,1920,24 grid=2x2 gap=4
-debug 12: leaf d=1 parent=11 zone=gc_c_a outer=0,56,958,10 cell=0,0 span=1x1
-debug 13: leaf d=1 parent=11 zone=gc_c_b outer=962,56,958,10 cell=1,0 span=1x1
-debug 14: leaf d=1 parent=11 zone=gc_c_c outer=0,70,958,10 cell=0,1 span=1x1
-debug 15: leaf d=1 parent=11 zone=gc_c_d outer=962,70,958,10 cell=1,1 span=1x1
+zone gc_a_a: x=60 y=0 w=858 h=10
+zone gc_a_b: x=922 y=0 w=858 h=10
+zone gc_a_c: x=60 y=14 w=858 h=10
+zone gc_a_d: x=922 y=14 w=858 h=10
+zone gc_b_a: x=60 y=28 w=858 h=10
+zone gc_b_b: x=922 y=28 w=858 h=10
+zone gc_b_c: x=60 y=42 w=858 h=10
+zone gc_b_d: x=922 y=42 w=858 h=10
+zone gc_c_a: x=60 y=56 w=858 h=10
+zone gc_c_b: x=922 y=56 w=858 h=10
+zone gc_c_c: x=60 y=70 w=858 h=10
+zone gc_c_d: x=922 y=70 w=858 h=10
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: leaf d=0 parent=0 widget=brand outer=0,0,60,80
+debug 2: container column d=1 parent=0 outer=60,0,1720,80
+debug 3: container grid d=2 parent=2 outer=60,0,1720,24 grid=2x2 gap=4
+debug 4: leaf d=2 parent=3 zone=gc_a_a outer=60,0,858,10 cell=0,0 span=1x1
+debug 5: leaf d=2 parent=3 zone=gc_a_b outer=922,0,858,10 cell=1,0 span=1x1
+debug 6: leaf d=2 parent=3 zone=gc_a_c outer=60,14,858,10 cell=0,1 span=1x1
+debug 7: leaf d=2 parent=3 zone=gc_a_d outer=922,14,858,10 cell=1,1 span=1x1
+debug 8: container grid d=2 parent=2 outer=60,28,1720,24 grid=2x2 gap=4
+debug 9: leaf d=2 parent=8 zone=gc_b_a outer=60,28,858,10 cell=0,0 span=1x1
+debug 10: leaf d=2 parent=8 zone=gc_b_b outer=922,28,858,10 cell=1,0 span=1x1
+debug 11: leaf d=2 parent=8 zone=gc_b_c outer=60,42,858,10 cell=0,1 span=1x1
+debug 12: leaf d=2 parent=8 zone=gc_b_d outer=922,42,858,10 cell=1,1 span=1x1
+debug 13: container grid d=2 parent=2 outer=60,56,1720,24 grid=2x2 gap=4
+debug 14: leaf d=2 parent=13 zone=gc_c_a outer=60,56,858,10 cell=0,0 span=1x1
+debug 15: leaf d=2 parent=13 zone=gc_c_b outer=922,56,858,10 cell=1,0 span=1x1
+debug 16: leaf d=2 parent=13 zone=gc_c_c outer=60,70,858,10 cell=0,1 span=1x1
+debug 17: leaf d=2 parent=13 zone=gc_c_d outer=922,70,858,10 cell=1,1 span=1x1
+debug 18: leaf d=0 parent=0 widget=clock outer=1780,0,140,80

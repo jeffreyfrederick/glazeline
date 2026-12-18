@@ -75,18 +75,8 @@ static constexpr float kEditorViewportEdgeStroke  = 1.0f;
 // shell.interior so the framed surface reads as one continuous design area; the padding is
 // *inside* that surface.
 static constexpr float kEditorStagePadPx          = 24.0f;
-// Stage and viewport panel fills. Stage covers the entire client area so the four reserve
-// strips read as one continuous editor "shell" backdrop. Viewport panel is slightly
-// brighter to read as the focused design surface where the layout lives.
-//
-// the prior cool-tinted values (0.025/0.030/0.040 stage; 0.040/0.050/0.065 viewport) were
-// the most visually-prominent teal surfaces remaining after the 3h-i palette refresh.
-// Swapped to neutral-950 (--background) for the stage and neutral-900 (--card) for
-// the viewport panel — same brightness ramp, neutral hue. Both are already editor-mode-only
-// (consumed only inside the g_editorMode == LayoutEdit gate at main.cpp), so runtime mode
-// is byte-identical.
-static constexpr D2D1_COLOR_F kEditorStageFill    = {0.039f, 0.039f, 0.039f, 1.0f};
-static constexpr D2D1_COLOR_F kEditorViewportFill = {0.090f, 0.090f, 0.090f, 1.0f};
+// Stage and viewport panel fills now come from the theme (chromeWindowBg, stageMid); see
+// the editor-mode fill in main.cpp's Render.
 
 // scrollbar dimensions + colors. Track is 12 px on the right + bottom edges of the
 // interior; the thumb fills the track (no inner padding for the thumb glyph). MinThumb

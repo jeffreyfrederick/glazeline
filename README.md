@@ -6,7 +6,8 @@ A smooth, configurable news ticker for Windows, with a built-in editor.
 
 Glazeline puts a borderless strip on your desktop and fills it with headlines, badges, icons and
 live values. Content lives in a plain text file that updates the strip as soon as you save it. Press
-**F3** and the strip turns into an editor, where you can rearrange zones and edit content in place.
+**F3** and the strip turns into an editor, with modes for the design and the content: rearrange and
+resize zones, the brand and the clock, and edit what each zone shows, in place.
 
 - **Smooth.** Time-based motion at your monitor's refresh rate, with real font metrics and no jumps
   when the text loops.
@@ -49,7 +50,7 @@ to move it.
 
 ### Change the content
 
-Open `assets/content.scl` and edit it:
+Open `assets/content.gzl` and edit it:
 
 ```xml
 <zone id="headlines">
@@ -65,21 +66,32 @@ Open `assets/content.scl` and edit it:
 ```
 
 Save, and the strip updates. Any [Lucide](https://lucide.dev/icons) icon works by file name; your own
-images go in `assets/images`. Values such as `weather.temperature` come from `assets/values.scl`,
+images go in `assets/images`. Values such as `weather.temperature` come from `assets/values.gzl`,
 which a script can rewrite at any time. See [Content](docs/content.md) for every tag.
 
 ### Edit on the strip
 
 ![The layout editor](docs/images/layout-editor.png)
 
-Press **F3**. Click a zone to select it, drag it to move it, drag its handles to resize it, and use
-the panel on the right for everything else. Double-click a zone to edit what it shows. Layout changes
-stay a draft until you press **Ctrl+S**.
+Press **F3**. The editor opens in the same window, with two modes on the top bar: **Design**
+arranges the strip, and **Content** edits what a zone shows (or double-click the zone). In Design:
+
+- **Layout list:** on the left, everything on the strip, with its size and how many pixels are free.
+- **Add:** a zone, a container, or the brand or clock when it isn't on the strip.
+- **Brand and clock:** items like any other; select and resize them on the canvas, and change their
+  text, colors and the brand's logo.
+- **Moving and resizing:** click an item to select it and drag a zone to move it; every side of every
+  item drags, from the handle that shows on the side nearest the pointer.
+- **Size card:** on the right, makes the width and height Fixed or Fill; nothing goes below 24 px.
+- **Space:** shows the room kept beside an item, which you can drag on the canvas or clear.
+- **Developer view:** on the tool row, shows the engine's names and raw values.
+
+Layout changes stay a draft until you press **Ctrl+S**.
 
 | Key | Action |
 |---|---|
 | F3 | Open or close the editor |
-| F2 | Show or hide the layout overlay |
+| F2 | Labels: show or hide a name tag on every item |
 | Ctrl+S | Save the layout |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+X / Ctrl+C / Ctrl+V / Del | Cut / copy / paste / delete |
@@ -94,7 +106,7 @@ Layouts are JSON files in `assets/profiles`, so you can also edit them by hand. 
 ## If something looks wrong
 
 - **Content doesn't update.** Right-click the strip. If *Content problem…* is in the menu, it names
-  the line to fix. The full list is in `assets/content.scl.log`.
+  the line to fix. The full list is in `assets/content.gzl.log`.
 - **An image is missing.** Check that the file is in `assets/images` or `assets/icons`, with the same
   name as in `src`.
 - **Start over.** Close Glazeline and delete `assets/settings.json` to reset the window and the
@@ -113,5 +125,16 @@ Bug reports and pull requests are welcome; start with [CONTRIBUTING.md](CONTRIBU
 
 ## License
 
-Glazeline is released under the [MIT License](LICENSE). The fonts, icons and layout library it ships
-with have their own licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Glazeline is licensed under either of
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in
+Glazeline, as defined in the Apache-2.0 license, is dual licensed as above, without any additional terms
+or conditions.
+
+The fonts, icons and layout library it ships with have their own licenses, listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

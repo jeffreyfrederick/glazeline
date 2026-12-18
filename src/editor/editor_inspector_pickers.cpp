@@ -25,8 +25,10 @@
 #include "editor_constants.h"  // Editor_EaseOutCubic
 #include "editor_design_system.h"   // EditorRadius
 #include "editor_field.h"      // P2-S2a: Editor_Field_DrawStroke + field tokens
-#include "editor_floating_panel.h"  // Editor_DrawFloatingPanel
+#include "editor_controls.h"   // glass segmented control (mode row)
+#include "editor_floating_panel.h"  // Editor_DrawCloseGlyph, EditorRadius
 #include "editor_theme.h"      // EditorTheme type
+#include "editor_surface.h"       // Editor_DrawFloatingGlass — glass style panel
 #include "editor_overlay.h"    // g_editorTheme extern + g_animTime
 #include "editor_chrome.h"     // inspector chrome geometry / extern globals
 #include "../app_config.h"     // g_cfg
@@ -210,15 +212,13 @@ constexpr float kPickerPanelW   = 260.0f;
 // ────────────────────────────────────────────────────────────────────────
 
 // Segment control + gap-from-anchor: not derived from content (chrome).
-constexpr float kPickerSegmentRowH      = 24.0f;
+// Glass segmented control: a well holding EditorSize::segmentHeight pills, inset by
+// kPickerSegmentInset on every side and spaced by the same amount.
+constexpr float kPickerSegmentInset     = EditorSpacing::s4;
+constexpr float kPickerSegmentRowH      = EditorSize::segmentHeight + 2.0f * kPickerSegmentInset; // 32
 constexpr float kPickerSegmentRowGap    = EditorSemantic::gapTight; //  8
 constexpr float kPickerSegmentInsetX    = EditorSemantic::gapStandard; // 12 (matches kPickerPadX)
 constexpr float kPickerSegmentInsetTop  = EditorSemantic::gapStandard; // 12 (matches kPickerPadY)
-constexpr float kPickerSegmentCornerR   = 6.0f;                        // visual decision (between sm 4 / md 8)
-constexpr float kPickerSegmentBorderW   = EditorStroke::hairline;     // 1
-constexpr float kPickerSegmentTextA     = 0.95f;
-constexpr float kPickerSegmentInactiveFillA = 0.06f;
-constexpr float kPickerSegmentActiveFillA   = 0.22f;
 constexpr float kPickerPanelGap         = 4.0f;   // gap from anchor (visual, not grid)
 
 // Relay B2 Pass-1 (scroll slice) — bumped 4 → 8 so the picker can host up to 8 stops with
@@ -385,15 +385,12 @@ static float CurrentPickerPanelH() {
 //
 // Mirror of editor_popup.cpp's NativePopup_* section (U3d-1). The picker today renders
 // in-window into whatever RT is active when Render() is called from main.cpp — that's
-// MAIN's RT only. To host the picker on the dock (U3c-2 onward), the picker needs the same
+// MAIN's RT only. Outside the main window's editor mode the picker takes the same
 // native-top-level path the popup got in U3d-1: a layered HWND owned by the invoker, a
-// DIBSECTION + ID2D1DCRenderTarget, and UpdateLayeredWindow blits. Then DockWndProc gates
-// (mirror of the popup gates) route input through the picker.
+// DIBSECTION + ID2D1DCRenderTarget, and UpdateLayeredWindow blits.
 //
-// THIS SLICE (U3c-1) IS DORMANT. The invoker class-name gate selects the native path only
-// for non-main invokers; today's lone callsite (editor_inspector.cpp, gradient stop color
-// edit) invokes from MAIN HWND in editor mode, so the gate evaluates `false` and the
-// existing in-window path is preserved unchanged. F41 byte-identity is the proof.
+// In editor mode every callsite invokes from MAIN HWND, so the invoker class-name gate
+// evaluates `false` and the in-window path is used. F41 byte-identity is the proof.
 //
 // IN-WINDOW vs NATIVE CONTRACT (mirror of U3d-1's popup contract):
 //   • In-window callers (Inspector today) pass MAIN HWND as anchor owner. The picker paints
@@ -401,7 +398,7 @@ static float CurrentPickerPanelH() {
 //     StepAnim-computed panelRect against the invoker's client coords. Caller is
 //     responsible for invalidating the host on state changes (existing InvalidateRect at
 //     Show + per-mouse-move in OnMouseMove).
-//   • Native callers (dock, future peer surfaces) pass their own HWND. The picker creates
+//   • Native callers (runtime mode, any non-main window) pass their own HWND. The picker creates
 //     its own top-level layered + NOACTIVATE + TOPMOST + TOOLWINDOW HWND and self-paints
 //     via UpdateLayeredWindow. Per meta-pattern 7 (popup-hover starvation lesson), the
 //     invoker does NOT invalidate on picker-gated input — the native picker self-paints via
@@ -462,6 +459,15 @@ namespace {  // reopen the anonymous namespace closed above for the
 static std::unordered_map<std::wstring,
                           std::vector<D2D1_COLOR_F>> s_palette;
 
+// True when the current profile has recent colors. The palette row exists only
+// then, so a picker with none hugs the hex field instead of leaving an empty band.
+// The palette changes only when the picker closes, so the height is stable while open.
+static bool PickerHasPalette()
+{
+    const auto it = s_palette.find(s_picker.profileName);
+    return it != s_palette.end() && !it->second.empty();
+}
+
 // 5d-1: forward declaration so DismissPickerWithSelection can register
 // the chosen color in the recently-used palette. Body lives with the
 // rest of the palette helpers further down in this TU (alongside
@@ -517,9 +523,9 @@ void BeginPickerClose()
     // DismissPickerWith{Selection,Inherit}). But the KEYBOARD-driven dismiss paths (Esc →
     // DismissPickerCancel; Enter → DismissPickerWithSelection) come straight from OnKeyDown
     // without going through WM_LBUTTONUP, so capture stayed held for the full popupCloseSec
-    // tween. During that 120ms window any real mouse click — including on a dock swatch
-    // trying to re-open the picker for a fresh edit — routed via capture to the dismissing
-    // picker, was consumed as in-bounds/out-of-bounds, and never reached the dock.
+    // tween. During that 120ms window any real mouse click — including on a swatch trying
+    // to re-open the picker for a fresh edit — routed via capture to the dismissing picker,
+    // was consumed as in-bounds/out-of-bounds, and never reached the invoker.
     // User-perceived symptom: swatches read DEAD for ~120ms after every keyboard
     // commit/cancel.
     //
@@ -733,14 +739,12 @@ void Editor_ColorPicker_Show(HWND hwnd,
 
     // U3c-1 — Native top-level picker window opens for:
     //   (a) runtime mode — pickers can float outside the ticker bounds.
-    //   (b) editor mode but invoker != main (the U3c dock-hosted path). Main HWND is
-    //       identified by class name "GlazelineTicker"; Dock is "GlazelineDock"; anything
-    //       else gets native too, by exclusion. Mirror of editor_popup.cpp's gate.
-    //   Inspector picker invokes with main HWND in editor mode → in-window
-    //   render preserved (existing behavior unchanged). THIS SLICE IS
-    //   DORMANT — no callsite passes a non-main HWND yet, so the native
-    //   branch is unreachable in production. F41 byte-identity is the
-    //   proof.
+    //   (b) editor mode but invoker != main. Main HWND is identified by class name
+    //       "GlazelineTicker"; anything else gets native, by exclusion. Mirror of
+    //       editor_popup.cpp's gate.
+    //   Every editor-mode callsite invokes with main HWND → in-window render. No
+    //   callsite passes a non-main HWND in editor mode today. F41 byte-identity is
+    //   the proof.
     s_pickerUsingNative = false;
     bool wantNativeWindow = (g_editorMode != EditorMode::LayoutEdit);
     if (!wantNativeWindow) {
@@ -803,12 +807,16 @@ void Editor_ColorPicker_StepAnim(float dt)
 
     // Advance the open / close tween. Reaching 0 while closing tears
     // down the state.
+    if (s_picker.closing || s_picker.openT < 1.0f) Editor_KeepAnimating();   // tween in flight
     if (s_picker.closing) {
         const float dec = dt / std::max(0.001f, EditorTiming::popupCloseSec);
         s_picker.openT  = std::max(0.0f, s_picker.openT - dec);
         MarkPickerDirty();   // U3c-6 — close tween in flight
         if (s_picker.openT <= 0.0f) {
             ResetPickerStateInactive();
+            // Test trace: the close tween is over. Choosing or cancelling already ran its
+            // callback when the close began, so nothing the close causes comes after this.
+            if (Editor_InspectorTraceEnabled()) Editor_InspectorTrace(L"[picker] closed which=color\n");
             return;
         }
     } else {
@@ -840,16 +848,36 @@ void Editor_ColorPicker_StepAnim(float dt)
     const float winW = (float)(rc.right - rc.left);
     const float winH = (float)(rc.bottom - rc.top);
 
-    float left   = s_picker.anchorRect.left;
-    float top    = s_picker.anchorRect.bottom + kPickerPanelGap;
+    // Margin to the window edge and gap to the inspector: one token each.
+    constexpr float kEdge = EditorSemantic::gapTight;
     const float curH = CurrentPickerPanelH();
-    if (left + kPickerPanelW > winW - 4.0f) left = winW - kPickerPanelW - 4.0f;
-    if (left < 4.0f) left = 4.0f;
-    if (top + curH > winH - 4.0f) {
-        // Flip above the anchor.
-        top = s_picker.anchorRect.top - kPickerPanelGap - curH;
-        if (top < 4.0f) top = 4.0f;
+    float left, top;
+    // The bottom limit is the status line's top edge when it is showing, else the window.
+    const D2D1_RECT_F status = Editor_StatusStripRect(winW, winH);
+    const float bottomLimit = (status.bottom > status.top)
+                                ? std::min(status.top, winH) - kEdge
+                                : winH - kEdge;
+    const D2D1_RECT_F insp = Editor_InspectorRect(winW, winH);
+    const D2D1_POINT_2F anchorMid = {
+        0.5f * (s_picker.anchorRect.left + s_picker.anchorRect.right),
+        0.5f * (s_picker.anchorRect.top  + s_picker.anchorRect.bottom)};
+    const bool fromInspector = insp.right > insp.left &&
+        anchorMid.x >= insp.left && anchorMid.x <= insp.right &&
+        anchorMid.y >= insp.top  && anchorMid.y <= insp.bottom;
+    if (fromInspector) {
+        // Beside the inspector, level with the row it edits, so the section stays in view.
+        left = insp.left - EditorSemantic::gapTight - kPickerPanelW;
+        top  = s_picker.anchorRect.top;
+    } else {
+        // Below the anchor, flipped above when it would run off the bottom.
+        left = s_picker.anchorRect.left;
+        top  = s_picker.anchorRect.bottom + kPickerPanelGap;
+        if (top + curH > bottomLimit)
+            top = s_picker.anchorRect.top - kPickerPanelGap - curH;
     }
+    // Always inside the window and clear of the status line.
+    left = std::clamp(left, kEdge, std::max(kEdge, winW - kEdge - kPickerPanelW));
+    top  = std::clamp(top,  kEdge, std::max(kEdge, bottomLimit - curH));
     s_picker.panelRect = {left, top,
                           left + kPickerPanelW, top + curH};
 }
@@ -894,6 +922,7 @@ struct PickerSubRects {
     // Three-way segmented control at panel top (Inherit | Solid |
     // Gradient). Replaces U3c-2's bottom Inherit pill — Inherit is a
     // MODE now, not a special commit affordance.
+    D2D1_RECT_F segRow;        // the well around the three segments
     D2D1_RECT_F segInherit;
     D2D1_RECT_F segSolid;
     D2D1_RECT_F segGradient;
@@ -952,15 +981,21 @@ void ComputePickerSubRects(const D2D1_RECT_F& panel,
         out.palette      = D2D1_RECT_F{0.0f, 0.0f, 0.0f, 0.0f};
         // Cache the gradient editor's outer rect; the render path reads it.
         s_gradEditorRect = pub("gradient");
-    } else {
+    } else if (PickerHasPalette()) {
         out.palette = pub("palette");
+    } else {
+        out.palette = D2D1_RECT_F{0.0f, 0.0f, 0.0f, 0.0f};
     }
 
     // 3-segment HStack inside the "segments" parent. Inline math (unchanged):
     // the seg.inherit / seg.solid / seg.gradient sub-pills are derived from
     // the published "segments" rect and added to the region map downstream.
-    const D2D1_RECT_F seg = pub("segments");
-    const float segGap = 4.0f;
+    out.segRow = pub("segments");
+    const D2D1_RECT_F seg = { out.segRow.left  + kPickerSegmentInset,
+                              out.segRow.top   + kPickerSegmentInset,
+                              out.segRow.right - kPickerSegmentInset,
+                              out.segRow.bottom - kPickerSegmentInset };
+    const float segGap = kPickerSegmentInset;
     const float segW = (seg.right - seg.left - 2.0f * segGap) / 3.0f;
     out.segInherit  = {seg.left,                          seg.top,
                        seg.left + segW,                   seg.bottom};
@@ -1105,19 +1140,28 @@ static void RenderPickerPanelInto()
     if (panel.right - panel.left < 8.0f) return;
 
     ComputePickerSubRects(panel, s_subRects);
+    // Test trace: the hex field's rect, whenever it moves (scenarios click it to type).
+    if (Editor_InspectorTraceEnabled()) {
+        static D2D1_RECT_F s_lastHex = {};
+        const D2D1_RECT_F& hx = s_subRects.hex;
+        if (hx.left != s_lastHex.left || hx.top != s_lastHex.top ||
+            hx.right != s_lastHex.right || hx.bottom != s_lastHex.bottom) {
+            s_lastHex = hx;
+            wchar_t tb[128];
+            swprintf_s(tb, L"[picker] hex-rect x=%d y=%d w=%d h=%d\n", (int)hx.left, (int)hx.top,
+                       (int)(hx.right - hx.left), (int)(hx.bottom - hx.top));
+            Editor_InspectorTrace(tb);
+        }
+    }
 
     const EditorTheme& th = *g_editorTheme;
     const float fade = Editor_EaseOutCubic(s_picker.openT);
 
-    // Drop shadow + glass panel — shared chrome helper. Edge stays {0,0,0,0}
-    // (DrawEditorPanel skips the stroke pass on edge.a == 0).
-    D2D1_COLOR_F panelFill = th.glassPanel;
-    panelFill.a *= fade;
-    Editor_DrawFloatingPanel(panel,
-                             /*radius=*/EditorRadius::md,
-                             panelFill,
-                             /*edge=*/D2D1::ColorF(0, 0, 0, 0),
-                             /*shadowAlpha=*/fade);
+    // Glass style: floating glass panel over an opaque black base. The corner stays
+    // EditorRadius::md: in its native window the picker fills the window exactly, and the
+    // window's corners are not transparent, so a large radius would show square corners.
+    Editor_DrawFloatingGlass(panel, EditorRadius::md, th.surfacePanel,
+                             th.chromeWindowBg, fade);
 
     // SV square.
     RenderSvSquare(s_subRects.sv, s_picker.hsv.h, fade);
@@ -1265,6 +1309,7 @@ static void RenderPickerPanelInto()
                         (UINT32)s_picker.hexCaret, FALSE,
                         &caretX, &caretY, &hitM);
                     const float caretAbsX = interiorL + caretX;
+                    Editor_KeepAnimating();   // the caret breathes
                     const float caretT =
                         0.5f * (1.0f + cosf((float)g_animTime
                                             * EditorTiming::caretBreathRate));
@@ -1393,15 +1438,13 @@ static void RenderPickerPanelInto()
     // vocabulary. The visual language is unified — active segment matches active preset
     // chip; inactive segment matches inactive chip. Text centered via DrawCenteredVal
     // (matches preset chip's centered glyph).
+    // Glass style: one well around the row, the chosen segment raised inside it.
+    Editor_DrawSegmentWell(s_subRects.segRow, fade, th);
     auto drawSeg = [&](const D2D1_RECT_F& r, bool active,
                        const wchar_t* label, UINT32 labelLen) {
-        RenderRaisedButton(r, kPickerSegmentCornerR,
-                            /*accent=*/active,
-                            /*hovered=*/false, fade);
+        Editor_DrawSegment(r, active, /*hoverT=*/0.0f, fade, th);
         if (g_fmtInspectorVal) {
-            D2D1_COLOR_F tx = active ? th.textPrimary : th.textMuted;
-            tx.a *= kPickerSegmentTextA * fade;
-            g_dynBrush->SetColor(tx);
+            g_dynBrush->SetColor(Editor_SegmentLabelColor(active, /*hoverT=*/0.0f, fade, th));
             DrawCenteredVal(label, labelLen, r);
         }
     };
@@ -1434,7 +1477,7 @@ void Editor_ColorPicker_Render(float /*winW*/, float /*winH*/)
     if (!g_rt || !g_dynBrush || !g_fmtInspectorVal || !g_editorTheme) return;
 
     // U3c-1 — native picker window path: render into its own RT each frame so animations
-    // (open tween, hover, slider drag) stay smooth even when the invoker (dock) has no
+    // (open tween, hover, slider drag) stay smooth even when the invoker has no
     // per-frame idle render. Mirror of editor_popup.cpp. U3c-2 fills the body
     // (NativePicker_RenderToBitmap now calls RenderPickerPanelInto through the swapped
     // s_pickerCtx scope).
@@ -1626,9 +1669,8 @@ bool Editor_ColorPicker_OnKeyDown(HWND hwnd, WPARAM wParam)
         return true;
     }
 
-    // The reason is the dock-host integration: dock's WM_KEYDOWN handler routes VK_RETURN
-    // to DockCommitOK, which closes the dock. If the picker doesn't consume Enter,
-    // dock-host closes instead of committing the picker selection.
+    // The picker consumes Enter so the host's own Enter handling never sees it and the
+    // picker selection is committed instead.
     //
     //   • Outside hex field: commit on current composed color. DismissPickerWithSelection
     //     fires onChoice(color, false) when hasPendingSelection; otherwise onCancel via the
@@ -1723,16 +1765,15 @@ bool Editor_ColorPicker_OnLButtonDown(HWND hwnd, LPARAM lParam,
                                       float /*winW*/, float /*winH*/)
 {
     if (!s_picker.active || s_picker.closing) return false;
-    // Relay B2 — when the picker is in NATIVE mode, this helper is reached by the
-    // dock-window / main-window WM_LBUTTONDOWN routing (editor_dock_window.cpp,
-    // editor_input.cpp). Those callers route to here whenever the picker is active, but the
-    // click coordinates are CALLER-window-local — not the native picker's window-local
+    // Relay B2 — when the picker is in NATIVE mode, this helper is reached by the main
+    // window's WM_LBUTTONDOWN routing (editor_input.cpp). It routes here whenever the picker
+    // is active, but the click coordinates are CALLER-window-local — not the native picker's window-local
     // frame. The legacy implementation would hit-test against s_subRects
     // (native-picker-local) AND then fall through to DismissPickerWithSelection when no
     // rect matched, EATING the caller's click. The native picker handles its own clicks via
     // NativePicker_WndProc + the chrome gesture core; the caller's click never legitimately
     // belongs to this helper. Early-return false so the caller's normal click handling
-    // proceeds (e.g., the dock's swatch chip reopens the picker).
+    // proceeds (e.g., a swatch chip reopens the picker).
     if (s_pickerUsingNative) return false;
     const POINT pt = {(int)(short)LOWORD(lParam),
                        (int)(short)HIWORD(lParam)};
@@ -2039,7 +2080,7 @@ bool Editor_ColorPicker_OnLButtonUp(HWND hwnd, LPARAM lParam,
                                     float /*winW*/, float /*winH*/)
 {
     if (!s_picker.active || s_picker.closing) return false;
-    // Relay B2 — see the OnLButtonDown guard. Same rationale: dock / main routing reaches
+    // Relay B2 — see the OnLButtonDown guard. Same rationale: main's routing reaches
     // here even when the click was for the CALLER window, not the native picker. The native
     // picker owns its own input via NativePicker_WndProc + chrome gesture core.
     if (s_pickerUsingNative) return false;
@@ -2102,7 +2143,7 @@ bool Editor_ColorPicker_OnLButtonUp(HWND hwnd, LPARAM lParam,
     ReleaseCapture();
     ResyncHexBufferFromColor();
     PickerNotePendingChange();
-    // Gradient drag end: fire FirePickerValueChange so the dock sees the
+    // Gradient drag end: fire FirePickerValueChange so the caller sees the
     // FINAL state, not just the last WM_MOUSEMOVE's preview. Symmetric
     // with how SV/Hue/Alpha LBUTTONUP works via the next implicit
     // MOUSEMOVE (or the LBUTTONUP-time UpdateXxxFromPoint then
@@ -2117,7 +2158,7 @@ bool Editor_ColorPicker_OnMouseMove(HWND hwnd, LPARAM lParam,
                                     float /*winW*/, float /*winH*/)
 {
     if (!s_picker.active || s_picker.closing) return false;
-    // Relay B2 — see the OnLButtonDown guard. Same rationale: dock / main routing reaches
+    // Relay B2 — see the OnLButtonDown guard. Same rationale: main's routing reaches
     // here even when the move was for the CALLER window, not the native picker. The native
     // picker owns its own input via NativePicker_WndProc + chrome gesture core.
     if (s_pickerUsingNative) return false;
@@ -2196,7 +2237,7 @@ bool Editor_ColorPicker_OnMouseMove(HWND hwnd, LPARAM lParam,
         }
     }
     PickerNotePendingChange();        // U3c-2 — drag tick is a pending change
-    FirePickerValueChange();          // U3c-2 — live preview through dock
+    FirePickerValueChange();          // U3c-2 — live preview for the caller
     MarkPickerDirty();                // U3c-6 — drag tick mutates hsv/alpha
     InvalidateRect(hwnd, nullptr, FALSE);
     return true;
@@ -2238,11 +2279,14 @@ constexpr float kGradStripInsetX    = 16.0f;
 constexpr float kGradStopHandleH    = 17.0f;
 constexpr float kGradStopHandleW    = 20.0f;
 constexpr float kGradReadoutH       = 18.0f;
-constexpr float kGradAngleRowH      = 28.0f;
+// Angle row holds the preset segmented control: EditorSize::segmentHeight pills inset by
+// kGradPresetInset inside a well.
+constexpr float kGradPresetInset    = EditorSpacing::s4;
+constexpr float kGradAngleRowH      = EditorSize::segmentHeight + 2.0f * kGradPresetInset;  // 32
 constexpr float kGradGapY           = 4.0f;
 constexpr float kGradAngleDiscD     = 24.0f;
-constexpr float kGradPresetChipW    = 34.0f;   // fits "270°" with padding
-constexpr float kGradPresetChipGap  = 4.0f;
+constexpr float kGradPresetChipW    = EditorSpacing::s32 + EditorSpacing::s8;  // 40: "270°" clears the pill ends
+constexpr float kGradPresetChipGap  = EditorSpacing::s4;
 
 // Selected-handle tab — rendered ABOVE the strip pointing DOWN at the
 // selected stop's column. Same ~equilateral proportion as the unselected
@@ -2273,51 +2317,45 @@ constexpr float kGradTablePlusW     = 18.0f;
 // buttons) so the bar doesn't crowd the controls below it.
 constexpr float kGradBarAngleGap    = 12.0f;
 
-// Raised "button" background in the GRID-matrix-dot vocabulary: base fill +
-// REVERSED field gradient (light top → dark bottom = raised/embossed) + a
-// stroke. `accent` tints it as the active/selected state (accent fill + accent
-// stroke, like a lit matrix dot); otherwise a dim perimeter (idle dot). Used
-// by the angle degree chips + the stops-table +/- buttons so they read as
-// pressable, in the field family.
+// Card-style gradient editor (inspector cards, editor redesign). Same controls and hits as
+// the editor above, drawn in the glass style: bar in a well, round stop knobs above it,
+// presets as a full-width segmented control, quiet stop rows.
+constexpr float kGradCardKnobD        = EditorSpacing::s12;      // stop knob (mockup 12)
+constexpr float kGradCardKnobSelD     = EditorSize::sliderKnob;  // selected stop knob
+// Band above the bar that holds the knobs; as tall as the selected knob.
+constexpr float kGradCardKnobBandH    = kGradCardKnobSelD;
+constexpr float kGradCardKnobGap      = EditorSpacing::s4;       // knob band to bar (mockup 3)
+constexpr float kGradCardBarH         = EditorSize::fieldHeight;
+// The bar sits in from the card's edges by the selected knob's radius, so a knob at
+// 0 % or 100 % stays inside the card.
+constexpr float kGradCardBarInsetX    = 0.5f * kGradCardKnobSelD;
+constexpr float kGradCardHandleHalfW  = EditorSpacing::s12;      // knob hit: 24 px wide
+constexpr float kGradCardSectionGap   = EditorSemantic::gapStandard;
+constexpr float kGradCardRowH         = EditorSize::fieldHeight;
+constexpr float kGradCardRowGap       = EditorSpacing::s4;
+constexpr float kGradCardColGap       = EditorSemantic::gapTight;
+constexpr float kGradCardPosW         = EditorSpacing::s32;      // "100%" (mockup 34)
+constexpr float kGradCardOpacityW     = EditorSpacing::s32;
+constexpr float kGradCardButtonD      = EditorSize::fieldHeight; // round + and - buttons
+constexpr float kGradCardCheckerCell  = EditorSpacing::s4;       // checker under see-through color
+constexpr float kGradCardDiscD        = EditorSize::fieldHeight; // angle disc (24)
+constexpr float kGradCardDiscDotR     = EditorStroke::medium;    // disc center dot radius
+// Faint white wash and edge for the selected stop row and the swatch rim (no accent color).
+constexpr float kGradCardSelRowAlpha  = 0.06f;
+constexpr float kGradCardSwatchEdgeA  = 0.18f;
+constexpr float kGradCardBarEdgeA     = 0.14f;   // the gradient bar's hairline
+
+// Small raised button (the stops table's + and -), glass style: a glass pill, brighter
+// under the pointer; `accent` (selected) is the white active pill.
 void RenderRaisedButton(const D2D1_RECT_F& rect, float cornerR,
                         bool accent, bool hovered, float fade)
 {
-    const D2D1_ROUNDED_RECT rr = {rect, cornerR, cornerR};
-    D2D1_COLOR_F base = kInsFieldBaseFill; base.a *= fade;
-    g_dynBrush->SetColor(base);
-    g_rt->FillRoundedRectangle(rr, g_dynBrush);
-    D2D1_COLOR_F gLight = kInsFieldGradBotEnabled; gLight.a *= fade;  // top
-    D2D1_COLOR_F gDark  = kInsFieldGradTopEnabled; gDark.a  *= fade;  // bottom
-    ID2D1LinearGradientBrush* grad = MakeAlphaRampBrush(
-        {rect.left, rect.top}, {rect.left, rect.bottom}, gLight, gDark);
-    if (grad) { g_rt->FillRoundedRectangle(rr, grad); grad->Release(); }
-
-    if (hovered) {
-        // Hover breath — accent fill alpha sweeping [0.10, 0.20] on the same
-        // cosine cycle as the GRID matrix hover (dimmer peak than the matrix
-        // dots per spot-check — these buttons sit on a busy gradient surface).
-        const float t = 0.5f * (1.0f - cosf((float)g_animTime * kFocusPulseRate));
-        D2D1_COLOR_F hf = g_editorTheme->inspectorAccent;
-        hf.a = (0.20f - 0.10f * t) * fade;
-        g_dynBrush->SetColor(hf);
-        g_rt->FillRoundedRectangle(rr, g_dynBrush);
-        D2D1_COLOR_F hs = g_editorTheme->inspectorAccent; hs.a *= fade * 0.85f;
-        g_dynBrush->SetColor(hs);
-        g_rt->DrawRoundedRectangle(rr, g_dynBrush, 1.0f);
-    } else if (accent) {
-        D2D1_COLOR_F af = g_editorTheme->inspectorAccent; af.a *= fade * 0.45f;
-        g_dynBrush->SetColor(af);
-        g_rt->FillRoundedRectangle(rr, g_dynBrush);
-        D2D1_COLOR_F as = g_editorTheme->inspectorAccent; as.a *= fade * 0.85f;
-        g_dynBrush->SetColor(as);
-        g_rt->DrawRoundedRectangle(rr, g_dynBrush, 1.0f);
-    } else {
-        D2D1_COLOR_F edge = kInsFieldStrokeEnabled; edge.a *= fade;
-        g_dynBrush->SetColor(edge);
-        g_rt->DrawRoundedRectangle(rr, g_dynBrush, kInsFieldStrokeWidth);
-    }
+    const EditorTheme& th = *g_editorTheme;
+    const EditorGlassRecipe& g = accent  ? th.surfaceActive
+                               : hovered ? th.surfacePillHover
+                                         : th.surfacePill;
+    Editor_DrawGlass(rect, cornerR, g, fade);
 }
-
 // Cursor-in-rect test for hover.
 inline bool PtInGradRect(D2D1_POINT_2F p, const D2D1_RECT_F& r) {
     return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom;
@@ -2590,17 +2628,14 @@ void RenderGradientAngleDisc(const D2D1_RECT_F& cell, float angleDeg,
 void RenderGradientPresetChip(const D2D1_RECT_F& chip, int angle,
                               bool active, bool hovered, float fade)
 {
-    // Raised matrix-dot button; accent-tinted when it matches the current
-    // angle, hover-pulse when the cursor is over it. Label centered.
-    RenderRaisedButton(chip, 4.0f, active, hovered, fade);
+    // Glass segment (the caller draws the well around all four): raised when it matches
+    // the current angle, a faint pill under the pointer. Label centered.
+    const float hoverT = hovered ? 1.0f : 0.0f;
+    Editor_DrawSegment(chip, active, hoverT, fade, *g_editorTheme);
 
     wchar_t label[12];
     swprintf_s(label, L"%d°", angle);
-    D2D1_COLOR_F tc = active
-                        ? g_editorTheme->textPrimary
-                        : g_editorTheme->textMuted;
-    tc.a *= fade;
-    g_dynBrush->SetColor(tc);
+    g_dynBrush->SetColor(Editor_SegmentLabelColor(active, hoverT, fade, *g_editorTheme));
     DrawCenteredVal(label, (UINT32)wcslen(label), chip);
 }
 
@@ -2651,7 +2686,7 @@ float RenderGradientStopsTable(const D2D1_RECT_F& outer,
                                         hdr.left + 60.0f, plus.bottom};
         g_rt->DrawTextW(L"Stops", 5, g_fmtInspectorVal, labelRect, g_dynBrush);
 
-        RenderRaisedButton(plus, 3.0f, /*accent=*/false,
+        RenderRaisedButton(plus, EditorRadius::swatch, /*accent=*/false,
                            /*hovered=*/PtInGradRect(mouse, plus), fade);
         D2D1_COLOR_F plusFg = g_editorTheme->textMuted;
         plusFg.a *= fade;
@@ -2867,7 +2902,7 @@ float RenderGradientStopsTable(const D2D1_RECT_F& outer,
                                         minusR.top    + 2.0f,
                                         minusR.right,
                                         minusR.bottom - 2.0f};
-            RenderRaisedButton(minus, 3.0f, /*accent=*/false,
+            RenderRaisedButton(minus, EditorRadius::swatch, /*accent=*/false,
                                /*hovered=*/PtInGradRect(mouse, minus), fade);
             D2D1_COLOR_F minusFg = g_editorTheme->textMuted;
             minusFg.a *= fade;
@@ -2956,6 +2991,332 @@ float RenderGradientStopsTable(const D2D1_RECT_F& outer,
     return cy - outer.top;
 }
 
+// ─── Card-style gradient editor helpers ─────────────────────────────────────
+
+inline bool PtInRoundedRect(float x, float y, const D2D1_RECT_F& r, float rad) {
+    if (x < r.left || x > r.right || y < r.top || y > r.bottom) return false;
+    const float cx = std::clamp(x, r.left + rad, r.right - rad);
+    const float cy = std::clamp(y, r.top + rad, r.bottom - rad);
+    const float dx = x - cx, dy = y - cy;
+    return dx * dx + dy * dy <= rad * rad;
+}
+
+// Checker under see-through color, kept inside a rounded rect without a clip layer: a dark
+// rounded fill, then the light cells that lie wholly inside the shape.
+void FillCheckerRounded(const D2D1_RECT_F& r, float rad, float fade) {
+    D2D1_COLOR_F lo = kGradCheckerLo; lo.a *= fade;
+    g_dynBrush->SetColor(lo);
+    g_rt->FillRoundedRectangle({r, rad, rad}, g_dynBrush);
+    D2D1_COLOR_F hi = kGradCheckerHi; hi.a *= fade;
+    g_dynBrush->SetColor(hi);
+    const float c = kGradCardCheckerCell;
+    int row = 0;
+    for (float y = r.top; y + c <= r.bottom + 0.01f; y += c, ++row) {
+        int col = 0;
+        for (float x = r.left; x + c <= r.right + 0.01f; x += c, ++col) {
+            if (((row + col) & 1) == 0) continue;
+            if (!PtInRoundedRect(x,     y,     r, rad) ||
+                !PtInRoundedRect(x + c, y,     r, rad) ||
+                !PtInRoundedRect(x,     y + c, r, rad) ||
+                !PtInRoundedRect(x + c, y + c, r, rad)) continue;
+            g_rt->FillRectangle({x, y, x + c, y + c}, g_dynBrush);
+        }
+    }
+}
+
+// One line of text in `r`, vertically centered, with the given alignment. `tnum` turns on
+// tabular figures so percent columns line up.
+void DrawCardText(const wchar_t* s, IDWriteTextFormat* fmt, const D2D1_RECT_F& r,
+                  DWRITE_TEXT_ALIGNMENT align, bool tnum, D2D1_COLOR_F color)
+{
+    if (!fmt || !g_dw) return;
+    const UINT32 n = (UINT32)wcslen(s);
+    IDWriteTextLayout* tl = nullptr;
+    if (FAILED(g_dw->CreateTextLayout(s, n, fmt, r.right - r.left, r.bottom - r.top, &tl))
+        || !tl) return;
+    tl->SetTextAlignment(align);
+    tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    if (tnum && g_typoTnum) tl->SetTypography(g_typoTnum, DWRITE_TEXT_RANGE{0, n});
+    g_dynBrush->SetColor(color);
+    g_rt->DrawTextLayout({r.left, r.top}, tl, g_dynBrush);
+    tl->Release();
+}
+
+// Gradient (or solid) bar in a sunk pill well: the well's base, a checker if any color is
+// see-through, the color, then the well's inner shadow and edges over it.
+void RenderGradientCardBar(const D2D1_RECT_F& bar, const ColorSpec& src, float fade) {
+    const EditorTheme& th = *g_editorTheme;
+    const float rad = Editor_PillRadius(bar);
+    Editor_DrawWell(bar, rad, th.surfaceWell, fade);
+
+    bool seeThrough = false;
+    if (src.isGradient) {
+        for (const auto& s : src.gradStops) if (s.color.a < 1.0f) { seeThrough = true; break; }
+    } else {
+        seeThrough = src.solid.a < 1.0f;
+    }
+    if (seeThrough) FillCheckerRounded(bar, rad, fade);
+
+    ID2D1LinearGradientBrush* gb =
+        (src.isGradient && !src.gradStops.empty()) ? MakeGradientStripBrush(src, bar, fade)
+                                                   : nullptr;
+    if (gb) {
+        g_rt->FillRoundedRectangle({bar, rad, rad}, gb);
+        gb->Release();
+    } else {
+        D2D1_COLOR_F c = (src.isGradient && !src.gradStops.empty())
+                             ? src.gradStops[0].color : src.solid;
+        c.a *= fade;
+        g_dynBrush->SetColor(c);
+        g_rt->FillRoundedRectangle({bar, rad, rad}, g_dynBrush);
+    }
+
+    // Second pass: shadow and edges only (zero-alpha fill and bottom light are skipped).
+    EditorWellRecipe over = th.surfaceWell;
+    over.fill.a             = 0.0f;
+    over.outerBottomLight.a = 0.0f;
+    Editor_DrawWell(bar, rad, over, fade);
+
+    // A faint hairline all round, so a dark gradient still shows where the bar ends (the
+    // same edge the stop swatches have).
+    const float h = 0.5f * EditorStroke::hairline;
+    g_dynBrush->SetColor(Hex(0xFFFFFF, kGradCardBarEdgeA * fade));
+    g_rt->DrawRoundedRectangle(
+        {{bar.left + h, bar.top + h, bar.right - h, bar.bottom - h}, rad - h, rad - h},
+        g_dynBrush, EditorStroke::hairline);
+}
+
+// Angle disc in the glass style: a small round well with a light pointer (0 = up,
+// 90 = right, as RenderGradientAngleDisc).
+void RenderGradientCardDisc(const D2D1_RECT_F& cell, float angleDeg, float fade) {
+    const EditorTheme& th = *g_editorTheme;
+    const float cx = (cell.left + cell.right) * 0.5f;
+    const float cy = (cell.top + cell.bottom) * 0.5f;
+    const float r  = kGradCardDiscD * 0.5f;
+    const D2D1_RECT_F disc = {cx - r, cy - r, cx + r, cy + r};
+    Editor_DrawWell(disc, r, th.surfaceWell, fade);
+
+    const float t  = ((angleDeg - 90.0f) * 3.14159265f) / 180.0f;
+    const float len = r - EditorSpacing::s4;
+    D2D1_COLOR_F line = th.textPrimary; line.a *= fade;
+    g_dynBrush->SetColor(line);
+    g_rt->DrawLine({cx, cy}, {cx + std::cos(t) * len, cy + std::sin(t) * len},
+                   g_dynBrush, EditorStroke::thin);
+    g_rt->FillEllipse({{cx, cy}, kGradCardDiscDotR, kGradCardDiscDotR}, g_dynBrush);
+}
+
+// Small round + / - button. `alwaysPill` draws the glass pill at rest (the + button);
+// otherwise only the glyph shows until the pointer is over it (the quiet - button).
+void RenderGradientCardButton(const D2D1_RECT_F& r, const wchar_t* glyph,
+                              bool alwaysPill, bool hovered, float fade)
+{
+    const EditorTheme& th = *g_editorTheme;
+    const float rad = Editor_PillRadius(r);
+    if (hovered)         Editor_DrawGlass(r, rad, th.surfacePillHover, fade);
+    else if (alwaysPill) Editor_DrawGlass(r, rad, th.surfacePill, fade);
+    D2D1_COLOR_F fg = hovered ? th.textPrimary : th.textMuted;
+    fg.a *= fade;
+    g_dynBrush->SetColor(fg);
+    DrawCenteredVal(glyph, (UINT32)wcslen(glyph), r);
+}
+
+// Stops list for the card editor: "Stops" label with a round + at its right, then one row
+// per stop (position | swatch | hex | opacity | -), at most kStopsTableMaxVisible rows
+// with a scrollbar past that. Fills the same per-stop hits as RenderGradientStopsTable.
+void RenderGradientCardStops(const D2D1_RECT_F& outer, const ColorSpec& src,
+                             int selectedRowIdx, float fade, D2D1_POINT_2F mouse,
+                             GradientEditorHitLayout* outHits)
+{
+    const EditorTheme& th = *g_editorTheme;
+    const float left  = outer.left;
+    const float right = outer.right;
+    float cy = outer.top;
+
+    // Header: label + round "+".
+    {
+        const D2D1_RECT_F hdr = {left, cy, right, cy + kGradCardRowH};
+        Editor_Clay_Begin(hdr);
+        CLAY({ .id = CLAY_ID("cardStops.hdr"),
+               .layout = { .sizing = { .width  = CLAY_SIZING_GROW(),
+                                       .height = CLAY_SIZING_GROW() },
+                           .childGap = (uint16_t)kGradCardColGap,
+                           .layoutDirection = CLAY_LEFT_TO_RIGHT } }) {
+            CLAY({ .id = CLAY_ID("cardStops.label"),
+                   .layout = { .sizing = { .width  = CLAY_SIZING_GROW(),
+                                           .height = CLAY_SIZING_GROW() } } }) {}
+            CLAY({ .id = CLAY_ID("cardStops.add"),
+                   .layout = { .sizing = { .width  = CLAY_SIZING_FIXED(kGradCardButtonD),
+                                           .height = CLAY_SIZING_GROW() } } }) {}
+        }
+        Editor_Clay_End();
+        const D2D1_RECT_F labelR = Editor_Clay_RectById("cardStops.label");
+        const D2D1_RECT_F plus   = Editor_Clay_RectById("cardStops.add");
+        D2D1_COLOR_F labelCol = th.textMuted; labelCol.a *= fade;
+        DrawCardText(L"Stops", g_fmtInspectorVal, labelR, DWRITE_TEXT_ALIGNMENT_LEADING,
+                     false, labelCol);
+        RenderGradientCardButton(plus, L"+", /*alwaysPill=*/true,
+                                 PtInGradRect(mouse, plus), fade);
+        if (outHits) {
+            outHits->addButton = plus;
+            outHits->hasAdd    = true;
+        }
+    }
+    cy += kGradCardRowH;
+
+    const int N = (int)src.gradStops.size();
+    if (N <= 0) return;
+    cy += kGradCardRowGap;
+
+    const bool  scrollable  = N > kStopsTableMaxVisible;
+    const float scrollResv  = scrollable ? (kStopsScrollbarW + kStopsScrollbarGap) : 0.0f;
+    const float rowRight    = right - scrollResv;
+    const float rowStep     = kGradCardRowH + kGradCardRowGap;
+    const int   visible     = std::min(N, kStopsTableMaxVisible);
+    const float bandTop     = cy;
+    const float bandBottom  = bandTop + (float)visible * rowStep - kGradCardRowGap;
+    const float maxScroll   = (float)std::max(0, N - kStopsTableMaxVisible);
+    if (s_picker.stopsScrollRows < 0.0f) s_picker.stopsScrollRows = 0.0f;
+    if (s_picker.stopsScrollRows > maxScroll) s_picker.stopsScrollRows = maxScroll;
+    const float scrollOffsetY = s_picker.stopsScrollRows * rowStep;
+
+    g_rt->PushAxisAlignedClip(D2D1_RECT_F{left, bandTop, right, bandBottom},
+                              D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    for (int i = 0; i < N; ++i) {
+        const auto& s = src.gradStops[(size_t)i];
+        const float rowTop    = bandTop + (float)i * rowStep - scrollOffsetY;
+        const float rowBottom = rowTop + kGradCardRowH;
+        const bool  hasHit    = outHits && i < (int)outHits->stops.size();
+        if (rowBottom <= bandTop || rowTop >= bandBottom) {
+            if (hasHit) {
+                outHits->stops[(size_t)i].row    = {0, 0, 0, 0};
+                outHits->stops[(size_t)i].swatch = {0, 0, 0, 0};
+                outHits->stops[(size_t)i].minus  = {0, 0, 0, 0};
+            }
+            continue;
+        }
+        const D2D1_RECT_F row = {left, rowTop, rowRight, rowBottom};
+        if (hasHit) outHits->stops[(size_t)i].row = row;
+
+        if (i == selectedRowIdx) {
+            const float rr = Editor_PillRadius(row);
+            g_dynBrush->SetColor(Hex(0xFFFFFF, kGradCardSelRowAlpha * fade));
+            g_rt->FillRoundedRectangle({row, rr, rr}, g_dynBrush);
+        }
+
+        Editor_Clay_Begin(row);
+        CLAY({ .id = CLAY_ID("cardRow"),
+               .layout = { .sizing = { .width  = CLAY_SIZING_GROW(),
+                                       .height = CLAY_SIZING_GROW() },
+                           .childGap = (uint16_t)kGradCardColGap,
+                           .layoutDirection = CLAY_LEFT_TO_RIGHT } }) {
+            CLAY({ .id = CLAY_ID("cardRow.pos"),
+                   .layout = { .sizing = { .width  = CLAY_SIZING_FIXED(kGradCardPosW),
+                                           .height = CLAY_SIZING_GROW() } } }) {}
+            CLAY({ .id = CLAY_ID("cardRow.swatch"),
+                   .layout = { .sizing = { .width  = CLAY_SIZING_FIXED(EditorSize::swatchSize),
+                                           .height = CLAY_SIZING_GROW() } } }) {}
+            CLAY({ .id = CLAY_ID("cardRow.hex"),
+                   .layout = { .sizing = { .width  = CLAY_SIZING_GROW(),
+                                           .height = CLAY_SIZING_GROW() } } }) {}
+            CLAY({ .id = CLAY_ID("cardRow.opacity"),
+                   .layout = { .sizing = { .width  = CLAY_SIZING_FIXED(kGradCardOpacityW),
+                                           .height = CLAY_SIZING_GROW() } } }) {}
+            CLAY({ .id = CLAY_ID("cardRow.minus"),
+                   .layout = { .sizing = { .width  = CLAY_SIZING_FIXED(kGradCardButtonD),
+                                           .height = CLAY_SIZING_GROW() } } }) {}
+        }
+        Editor_Clay_End();
+        const D2D1_RECT_F posR   = Editor_Clay_RectById("cardRow.pos");
+        const D2D1_RECT_F swCell = Editor_Clay_RectById("cardRow.swatch");
+        const D2D1_RECT_F hexR   = Editor_Clay_RectById("cardRow.hex");
+        const D2D1_RECT_F opR    = Editor_Clay_RectById("cardRow.opacity");
+        const D2D1_RECT_F minusR = Editor_Clay_RectById("cardRow.minus");
+
+        D2D1_COLOR_F valueCol = th.textPrimary; valueCol.a *= fade;
+        D2D1_COLOR_F mutedCol = th.textMuted;   mutedCol.a *= fade;
+        wchar_t buf[16];
+
+        // Position.
+        swprintf_s(buf, L"%.0f%%", std::clamp(s.position, 0.0f, 1.0f) * 100.0f);
+        DrawCardText(buf, g_fmtInspectorVal, posR, DWRITE_TEXT_ALIGNMENT_LEADING, true,
+                     mutedCol);
+
+        // Swatch: checker under see-through color, the color, a faint rim.
+        {
+            const float sz = EditorSize::swatchSize;
+            const float sy = 0.5f * (swCell.top + swCell.bottom) - 0.5f * sz;
+            const D2D1_RECT_F sw = {swCell.left, sy, swCell.left + sz, sy + sz};
+            const float rad = EditorRadius::swatch;
+            if (s.color.a < 1.0f) FillCheckerRounded(sw, rad, fade);
+            D2D1_COLOR_F sc = s.color; sc.a *= fade;
+            g_dynBrush->SetColor(sc);
+            g_rt->FillRoundedRectangle({sw, rad, rad}, g_dynBrush);
+            const float h = 0.5f * EditorStroke::hairline;
+            g_dynBrush->SetColor(Hex(0xFFFFFF, kGradCardSwatchEdgeA * fade));
+            g_rt->DrawRoundedRectangle(
+                {{sw.left + h, sw.top + h, sw.right - h, sw.bottom - h}, rad - h, rad - h},
+                g_dynBrush, EditorStroke::hairline);
+            if (hasHit) outHits->stops[(size_t)i].swatch = sw;
+        }
+
+        // Hex (RGB only; opacity has its own column).
+        {
+            auto byteOf = [](float f) -> int {
+                return (int)std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f);
+            };
+            wchar_t hexBuf[10];
+            swprintf_s(hexBuf, L"#%02X%02X%02X",
+                       byteOf(s.color.r), byteOf(s.color.g), byteOf(s.color.b));
+            IDWriteTextFormat* const fmt = g_fmtCodeMono ? g_fmtCodeMono
+                                         : g_fmtHexMono  ? g_fmtHexMono
+                                                         : g_fmtInspectorVal;
+            DrawCardText(hexBuf, fmt, hexR, DWRITE_TEXT_ALIGNMENT_LEADING, false, valueCol);
+        }
+
+        // Opacity, right-aligned.
+        swprintf_s(buf, L"%.0f%%", std::clamp(s.color.a, 0.0f, 1.0f) * 100.0f);
+        DrawCardText(buf, g_fmtInspectorVal, opR, DWRITE_TEXT_ALIGNMENT_TRAILING, true,
+                     valueCol);
+
+        // Delete.
+        RenderGradientCardButton(minusR, L"−", /*alwaysPill=*/false,
+                                 PtInGradRect(mouse, minusR), fade);
+        if (hasHit) outHits->stops[(size_t)i].minus = minusR;
+    }
+
+    g_rt->PopAxisAlignedClip();
+
+    if (scrollable) {
+        const float trackLeft  = rowRight + kStopsScrollbarGap;
+        const float trackRight = trackLeft + kStopsScrollbarW;
+        const D2D1_RECT_F track = {trackLeft, bandTop, trackRight, bandBottom};
+        const float rad = kStopsScrollbarW * 0.5f;
+        D2D1_COLOR_F trackCol = th.textMuted; trackCol.a *= fade * 0.18f;
+        g_dynBrush->SetColor(trackCol);
+        g_rt->FillRoundedRectangle({track, rad, rad}, g_dynBrush);
+
+        const float trackH    = track.bottom - track.top;
+        const float thumbH    = std::max(kStopsScrollbarW * 1.5f,
+                                         trackH * (float)kStopsTableMaxVisible / (float)N);
+        const float maxThumbY = trackH - thumbH;
+        const float thumbY    = (maxScroll > 0.0f)
+            ? (s_picker.stopsScrollRows / maxScroll) * maxThumbY : 0.0f;
+        const D2D1_RECT_F thumb = {trackLeft, track.top + thumbY,
+                                   trackRight, track.top + thumbY + thumbH};
+        D2D1_COLOR_F thumbCol = th.textPrimary; thumbCol.a *= fade * 0.55f;
+        g_dynBrush->SetColor(thumbCol);
+        g_rt->FillRoundedRectangle({thumb, rad, rad}, g_dynBrush);
+
+        if (outHits) {
+            outHits->scrollbarTrack = track;
+            outHits->scrollbarThumb = thumb;
+            outHits->hasScrollbar   = true;
+        }
+    }
+}
+
 // Relay B (client zero) — panel height derives from the chrome layout walk. CR-CLIP closes
 // by construction: layout walk owns consumedMain, which both the window/bitmap sizing and
 // the render's rect-by-name consumers read. No parallel arithmetic survives in this TU (the
@@ -3015,7 +3376,7 @@ static void EmitPickerClayTree(PickerMode mode, int stopCount) {
             CLAY({ .id = CLAY_ID("gradient"),
                    .layout = { .sizing = { .width  = CLAY_SIZING_GROW(),
                                            .height = CLAY_SIZING_FIXED(gradH) } } }) {}
-        } else {
+        } else if (PickerHasPalette()) {
             CLAY({ .id = CLAY_ID("palette"),
                    .layout = { .sizing = { .width  = CLAY_SIZING_GROW(),
                                            .height = CLAY_SIZING_FIXED(kPickerPaletteH) } } }) {}
@@ -3293,12 +3654,18 @@ float Editor_GradientEditor_Render(const D2D1_RECT_F& outer,
         const float angleClamped = (angleNorm < 0.0f)
                                     ? angleNorm + 360.0f
                                     : angleNorm;
-        float rightCursor = angleRow.right;
+        // Glass segmented control: one well, the four presets inside it.
+        const float wellW = 4.0f * kGradPresetChipW + 3.0f * kGradPresetChipGap
+                          + 2.0f * kGradPresetInset;
+        Editor_DrawSegmentWell({angleRow.right - wellW, angleRow.top,
+                                angleRow.right, angleRow.bottom},
+                               fade, *g_editorTheme);
+        float rightCursor = angleRow.right - kGradPresetInset;
         for (int i = 3; i >= 0; --i) {
             const D2D1_RECT_F chip = {rightCursor - kGradPresetChipW,
-                                       angleRow.top + 2.0f,
+                                       angleRow.top + kGradPresetInset,
                                        rightCursor,
-                                       angleRow.bottom - 2.0f};
+                                       angleRow.bottom - kGradPresetInset};
             const bool active =
                 (std::fabs(angleClamped - (float)presets[i]) < 0.5f) ||
                 (presets[i] == 0 &&
@@ -3361,6 +3728,140 @@ float Editor_GradientEditor_MeasureHeight(int stopCount) {
            kGradBarAngleGap + kGradAngleRowH + kGradGapY + tableH;
 }
 
+// Card-style gradient editor height: knob band, bar, angle row, "Stops" line, then the
+// visible stop rows (capped at kStopsTableMaxVisible). Pure; RenderCard returns the same.
+float Editor_GradientEditor_MeasureSpecHeight(const ColorSpec& src, bool card) {
+    if (!src.isGradient) return card ? kGradCardBarH : kGradStripH + kGradGapY;
+    const int n = (int)src.gradStops.size();
+    return card ? Editor_GradientEditor_MeasureCardHeight(n)
+                : Editor_GradientEditor_MeasureHeight(n);
+}
+
+float Editor_GradientEditor_MeasureCardHeight(int stopCount) {
+    const int visible = std::clamp(stopCount, 0, kStopsTableMaxVisible);
+    float h = kGradCardKnobBandH + kGradCardKnobGap + kGradCardBarH
+            + kGradCardSectionGap + kGradAngleRowH
+            + kGradCardSectionGap + kGradCardRowH;
+    if (visible > 0)
+        h += kGradCardRowGap + (float)visible * kGradCardRowH
+           + (float)(visible - 1) * kGradCardRowGap;
+    return h;
+}
+
+float Editor_GradientEditor_RenderCard(const D2D1_RECT_F& outer,
+                                       const ColorSpec& src,
+                                       float fade,
+                                       int selectedStopIdx,
+                                       D2D1_POINT_2F mouseClient,
+                                       GradientEditorHitLayout* outHits)
+{
+    if (!g_rt || !g_dynBrush || !g_fmtInspectorVal || !g_editorTheme) return 0.0f;
+    const EditorTheme& th = *g_editorTheme;
+
+    if (!src.isGradient) {
+        // Solid color: a flat bar in the same well, no controls.
+        const D2D1_RECT_F bar = {outer.left + kGradCardBarInsetX, outer.top,
+                                 outer.right - kGradCardBarInsetX, outer.top + kGradCardBarH};
+        RenderGradientCardBar(bar, src, fade);
+        return kGradCardBarH;
+    }
+
+    const int nStops = (int)src.gradStops.size();
+    const int selectedIdx =
+        (selectedStopIdx >= 0 && selectedStopIdx < nStops) ? selectedStopIdx : -1;
+
+    // Bar, below the knob band.
+    const float barTop = outer.top + kGradCardKnobBandH + kGradCardKnobGap;
+    const D2D1_RECT_F bar = {outer.left + kGradCardBarInsetX, barTop,
+                             outer.right - kGradCardBarInsetX, barTop + kGradCardBarH};
+    if (outHits) outHits->strip = bar;
+    RenderGradientCardBar(bar, src, fade);
+
+    if (outHits) {
+        outHits->stops.assign((size_t)nStops, GradientEditorHitLayout::StopHit{});
+        for (int i = 0; i < nStops; ++i) outHits->stops[(size_t)i].index = i;
+    }
+
+    // Stop knobs above the bar; the selected one larger and drawn last. The hit is the
+    // whole knob band over the stop's column, the same whether selected or not.
+    const float knobCY = outer.top + 0.5f * kGradCardKnobBandH;
+    auto stopX = [&](int i) {
+        return bar.left + std::clamp(src.gradStops[(size_t)i].position, 0.0f, 1.0f)
+                          * (bar.right - bar.left);
+    };
+    for (int i = 0; i < nStops; ++i) {
+        const float x = stopX(i);
+        if (i != selectedIdx)
+            Editor_DrawKnob({x, knobCY}, kGradCardKnobD, th.knobLight, th.knobDark,
+                            EditorDepth::handle, fade, th);
+        if (outHits)
+            outHits->stops[(size_t)i].handle =
+                D2D1_RECT_F{x - kGradCardHandleHalfW, outer.top,
+                            x + kGradCardHandleHalfW, bar.top};
+    }
+    if (selectedIdx >= 0)
+        Editor_DrawKnob({stopX(selectedIdx), knobCY}, kGradCardKnobSelD,
+                        th.knobLight, th.knobDark, EditorDepth::handle, fade, th);
+
+    // Angle row: disc (drag to rotate) + the four presets as a segmented control.
+    const float rowTop = bar.bottom + kGradCardSectionGap;
+    const D2D1_RECT_F angleRow = {outer.left, rowTop, outer.right, rowTop + kGradAngleRowH};
+    Editor_Clay_Begin(angleRow);
+    CLAY({ .id = CLAY_ID("cardAngle"),
+           .layout = { .sizing = { .width  = CLAY_SIZING_GROW(),
+                                   .height = CLAY_SIZING_GROW() },
+                       .childGap = (uint16_t)EditorSemantic::gapTight,
+                       .layoutDirection = CLAY_LEFT_TO_RIGHT } }) {
+        CLAY({ .id = CLAY_ID("cardAngle.disc"),
+               .layout = { .sizing = { .width  = CLAY_SIZING_FIXED(kGradCardDiscD),
+                                       .height = CLAY_SIZING_GROW() } } }) {}
+        CLAY({ .id = CLAY_ID("cardAngle.presets"),
+               .layout = { .sizing = { .width  = CLAY_SIZING_GROW(),
+                                       .height = CLAY_SIZING_GROW() } } }) {}
+    }
+    Editor_Clay_End();
+    const D2D1_RECT_F discCell = Editor_Clay_RectById("cardAngle.disc");
+    const D2D1_RECT_F wellR    = Editor_Clay_RectById("cardAngle.presets");
+
+    RenderGradientCardDisc(discCell, src.gradAngle, fade);
+    if (outHits) {
+        outHits->angleDisc    = discCell;
+        outHits->hasAngleDisc = true;
+    }
+
+    {
+        const int presets[4] = {0, 90, 180, 270};
+        const float angleNorm = std::fmod(src.gradAngle, 360.0f);
+        const float angle360  = (angleNorm < 0.0f) ? angleNorm + 360.0f : angleNorm;
+        Editor_DrawSegmentWell(wellR, fade, th);
+        const D2D1_RECT_F inner = {wellR.left + kGradPresetInset, wellR.top + kGradPresetInset,
+                                   wellR.right - kGradPresetInset,
+                                   wellR.bottom - kGradPresetInset};
+        const float segW = (inner.right - inner.left - 3.0f * kGradPresetChipGap) / 4.0f;
+        for (int i = 0; i < 4; ++i) {
+            const float x0 = inner.left + (float)i * (segW + kGradPresetChipGap);
+            const D2D1_RECT_F seg = {x0, inner.top, x0 + segW, inner.bottom};
+            const bool chosen =
+                (std::fabs(angle360 - (float)presets[i]) < 0.5f) ||
+                (presets[i] == 0 && std::fabs(angle360 - 360.0f) < 0.5f);
+            RenderGradientPresetChip(seg, presets[i], chosen,
+                                     PtInGradRect(mouseClient, seg), fade);
+            if (outHits) {
+                outHits->presets[i].rect  = seg;
+                outHits->presets[i].angle = presets[i];
+            }
+        }
+        if (outHits) outHits->presetCount = 4;
+    }
+
+    // Stops list.
+    const float stopsTop = angleRow.bottom + kGradCardSectionGap;
+    RenderGradientCardStops({outer.left, stopsTop, outer.right, outer.bottom},
+                            src, selectedIdx, fade, mouseClient, outHits);
+
+    return Editor_GradientEditor_MeasureCardHeight(nStops);
+}
+
 // ─── U3c-1 Native-window picker — implementations (DORMANT) ───────────────
 //
 // All five helpers + the WndProc mirror editor_popup.cpp's NativePopup_* counterparts at
@@ -3413,6 +3914,7 @@ static void NativePicker_ReleaseRTAndBitmap() {
     // editor_popup.cpp's NativePopup_ReleaseRTAndBitmap.
     ReleaseAssetBitmapsFor(s_pickerCtx);
     ReleaseBrushCachesFor(s_pickerCtx);
+    Editor_Surface_ReleaseDeviceResourcesFor(s_pickerRT);   // shadow masks made for its device
     s_pickerCtx.rtBase   = nullptr;
     s_pickerCtx.rtHwnd   = nullptr;
     s_pickerCtx.dynBrush = nullptr;
@@ -3563,7 +4065,7 @@ static void NativePicker_Hide() {
         // that capture is SEPARATE from the dispatcher's drag-capture (dispatcher's
         // captureHeld only tracks per-drag acquires). Chrome_ResetHwnd releases only the
         // dispatcher's tracked capture — the session capture from Open leaks past hide.
-        // Subsequent clicks (e.g., on the dock swatch to reopen) routed to the now-hidden
+        // Subsequent clicks (e.g., on a swatch to reopen) routed to the now-hidden
         // picker HWND, were consumed by the picker's WndProc fallthrough, and never reached
         // their intended target. Pattern mirrors editor_popup.cpp verbatim.
         if (GetCapture() == s_pickerHwnd) ReleaseCapture();
@@ -4059,8 +4561,8 @@ void PickerRegisterRegions(HWND hwnd) {
             return GestureVerdict::Consume;
         }, nullptr, nullptr, nullptr});
 
-    // ─── Palette (Solid / Inherit only) — tap, swatch hit ────────────
-    if (!gradMode) {
+    // ─── Palette (Solid / Inherit only, when there are recent colors) ─
+    if (!gradMode && PickerHasPalette()) {
         regions.push_back({"palette",
             [notify](D2D1_POINT_2F p) {
                 const POINT pt = {(LONG)p.x, (LONG)p.y};

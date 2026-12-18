@@ -1,7 +1,7 @@
 // ────────────────────────────────────────────────────────────────────────────
-// Glazeline — shared inspector-field visual vocabulary (Part 2). Extracted verbatim from
-// RenderInspectorPanel's drawFieldBackground lambda; see editor_field.h for the rationale.
-// Render output is byte-identical.
+// Glazeline — shared inspector-field visual vocabulary (Part 2). See editor_field.h. The
+// field background is the redesign's glass well; the stroke and shine helpers below keep
+// the previous look for the surfaces that still use it.
 // ────────────────────────────────────────────────────────────────────────────
 
 #define NOMINMAX
@@ -13,7 +13,9 @@
 
 #include "../render/render_d2d.h"       // g_rt, g_dynBrush
 #include "../render/render_brushes.h"   // MakeAlphaRampBrush
-#include "editor_overlay.h"             // g_animTime
+#include "editor_overlay.h"             // g_animTime, g_editorTheme
+#include "editor_constants.h"           // Editor_KeepAnimating
+#include "editor_surface.h"             // Editor_DrawWell — glass field background
 
 namespace {
 // Trivial alpha multiplier — was a RenderInspectorPanel lambda; inlined here.
@@ -23,6 +25,7 @@ D2D1_COLOR_F alphaScale(const D2D1_COLOR_F& c, float k) {
 }  // namespace
 
 float Editor_Field_FocusPulse() {
+    Editor_KeepAnimating();   // the pulse moves every frame
     const float t = 0.5f * (1.0f - cosf((float)g_animTime * kFocusPulseRate));
     return 1.0f + kFocusPulseAmp * t;
 }
@@ -111,58 +114,31 @@ void Editor_Field_DrawStroke(const D2D1_RECT_F& rect,
     }
 }
 
+// Glass style (editor redesign): the field is a sunk-in well from the theme, pill-shaped
+// for one-line fields and capped at EditorRadius::lg for taller boxes. State shows in the
+// edge: inherited = the well's own faint edge, set = theme.fieldSetEdge, focused = breathing
+// toward theme.fieldFocusEdge on the field family's pulse. Disabled dims the whole well.
+// strokeOverride replaces the edge outright, as before.
 void Editor_Field_DrawBackground(const D2D1_RECT_F& rect,
                                  InspectorFieldVisualState st,
                                  bool focused,
                                  float fade,
                                  const D2D1_COLOR_F* strokeOverride)
 {
-    const D2D1_ROUNDED_RECT rr = { rect, kInsFieldCornerRadius,
-                                           kInsFieldCornerRadius };
-
-    // Pulse scale — computed once on the FOCUS axis (independent of shine).
-    // Applied to BOTH the fill's bottom gradient stop AND (if Layer B is
-    // drawn) the top highlight's center color so they breathe in phase. On a
-    // focused-inherited field (no Layer B), the fill modulation alone carries
-    // the breath — this is why pulseScale derives from `focused` not from `st`.
-    float pulseScale = 1.0f;
-    if (focused) {
-        pulseScale = Editor_Field_FocusPulse();
-    }
-
-    // 1. Base solid fill (#161616).
-    g_dynBrush->SetColor(alphaScale(kInsFieldBaseFill, fade));
-    g_rt->FillRoundedRectangle(rr, g_dynBrush);
-
-    // 2. Vertical linear gradient overlay (top → bottom, alpha 0.5).
-    // gradBot pulse-brightened when focused — the bigger visibility lever
-    // (the gradient covers the whole lozenge interior; the highlight is one
-    // band at the top). Same pulseScale as Layer B so the bottom-band breath
-    // stays in phase with the top-band breath when both are drawn.
-    const D2D1_COLOR_F gradTop =
-        (st == InspectorFieldVisualState::Disabled)
-          ? kInsFieldGradTopDisabled
-          : kInsFieldGradTopEnabled;
-    D2D1_COLOR_F gradBot =
-        (st == InspectorFieldVisualState::Disabled)
-          ? kInsFieldGradBotDisabled
-          : kInsFieldGradBotEnabled;
+    const EditorTheme& th = *g_editorTheme;
+    EditorWellRecipe well = th.surfaceWell;
+    if (st == InspectorFieldVisualState::EnabledSet) well.edge = th.fieldSetEdge;
     if (focused && st != InspectorFieldVisualState::Disabled) {
-        gradBot.r = std::min(1.0f, gradBot.r * pulseScale);
-        gradBot.g = std::min(1.0f, gradBot.g * pulseScale);
-        gradBot.b = std::min(1.0f, gradBot.b * pulseScale);
+        // Editor_Field_FocusPulse runs 1 .. 1 + amp; map it to 0 .. 1.
+        const float t = (Editor_Field_FocusPulse() - 1.0f) / kFocusPulseAmp;
+        const D2D1_COLOR_F& a = well.edge;
+        const D2D1_COLOR_F& b = th.fieldFocusEdge;
+        well.edge = { a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t,
+                      a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t };
     }
-    ID2D1LinearGradientBrush* fillGrad = MakeAlphaRampBrush(
-        { rect.left, rect.top }, { rect.left, rect.bottom },
-        alphaScale(gradTop, fade), alphaScale(gradBot, fade));
-    if (fillGrad) {
-        g_rt->FillRoundedRectangle(rr, fillGrad);
-        fillGrad->Release();
-    }
+    if (strokeOverride) well.edge = *strokeOverride;
 
-    // 3. Stroke (Layer A perimeter + Layer B top-highlight shine). Factored
-    // out so non-field surfaces that fill themselves (the gradient bar) can
-    // wear the same shiny stroke without the field's recessed fill.
-    Editor_Field_DrawStroke(rect, st, focused, fade,
-                             kInsFieldCornerRadius, strokeOverride);
+    const float radius = std::min(Editor_PillRadius(rect), EditorRadius::lg);
+    const float k = (st == InspectorFieldVisualState::Disabled) ? kInsFieldDisabledAlpha : 1.0f;
+    Editor_DrawWell(rect, radius, well, fade * k);
 }

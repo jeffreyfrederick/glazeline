@@ -53,10 +53,13 @@ namespace InspectorSectionKeys {
     inline constexpr const wchar_t* kEffectsBackground = L"effects.background";
     inline constexpr const wchar_t* kEffectsOverlay    = L"effects.overlay";
     inline constexpr const wchar_t* kEffectsShadow     = L"effects.shadow";
+    inline constexpr const wchar_t* kEffectsFade       = L"effects.fade";
     inline constexpr const wchar_t* kStructure         = L"structure";
     // Grid container configurator section (rows / cols / rowGap / columnGap pills +
     // display-only matrix). Renders only when the selected container has type == Grid.
     inline constexpr const wchar_t* kGrid              = L"grid";
+    // ARRANGE card (containers and the strip): Direction, Gap, Padding.
+    inline constexpr const wchar_t* kArrange           = L"arrange";
 }
 
 // ─── Render entry point ────────────────────────────────────────────────────
@@ -84,6 +87,20 @@ void RenderInspectorPanel(const DisplayProfile& p, float winW, float winH);
 // (or any section header while a field is focused), the previous edit is flushed first via
 // Editor_Inspector_FlushOnFocusChange (commit-when-valid / cancel-when-invalid). hwnd is
 // needed for the flush path's InvalidateRect + ApplyFullLayoutPipeline calls.
+// Release the inspector's own text formats (the panel title). Call at shutdown.
+void Editor_Inspector_ReleaseFormats();
+
+// Opens an inspector card and scrolls the inspector to it on the next frame (the canvas
+// quick bar's Overlay, Shadow, Type and Colors). key: L"effects.overlay", L"effects.shadow",
+// L"typography", L"chrome.brand.background".
+void Editor_Inspector_RevealSection(const wchar_t* key);
+// Edit text (the brand's quick bar): reveal the brand's TEXT card and focus its Text field
+// with the whole text selected, so typing replaces it. Call with the brand selected.
+void Editor_Inspector_EditBrandText(HWND hwnd);
+// After Add zone: focus the zone's Name field with the whole name selected, so typing
+// renames it. Focus alone changes nothing (no undo step). Call with the zone selected.
+void Editor_Inspector_EditZoneName(HWND hwnd, const std::wstring& zoneId);
+
 bool Editor_Inspector_HandleClick(HWND hwnd,
                                   float winW, float winH,
                                   float px, float py);
@@ -172,3 +189,24 @@ bool Editor_Inspector_OnMouseWheel(HWND hwnd, int delta,
 // avoid every-frame formatting + file IO when the trace is off.
 bool Editor_InspectorTraceEnabled();
 void Editor_InspectorTrace(const wchar_t* line);
+// A rect line drawn every frame: skipped when it repeats the same line from the frame
+// before with no other inspector line in between.
+void Editor_InspectorTraceFrameLine(const wchar_t* line);
+// Appends a line to the GLAZELINE_TRACE_LOG file (one handle, kept open). Every trace
+// channel writes through here; the channel decides whether the line is wanted.
+void Editor_TraceAppend(const wchar_t* line);
+// Frames drawn so far (main.cpp counts them in Render).
+uint64_t Editor_FrameIndex();
+
+// Test sync (GLAZELINE_INSPECTOR_TRACE only). A script posts WM_KEYUP VK_F24; once every
+// message posted before it is handled, at least one whole frame has been drawn after it and
+// then two frames in a row wrote no inspector trace line (rects stopped moving), the
+// trace gets "[test] sync n=N" (N counts the requests). Lets tests wait for the editor
+// instead of sleeping. Request: Editor_OnKeyUp. Step: once per frame, at its start.
+void Editor_TestSync_Request();
+void Editor_TestSync_Step();
+
+// Show the selected widget's panel with one card open and in view (quick bar pills:
+// "Shadow" for either widget, "Format" for the clock; "Overlay" and "Fade" also work).
+// Card names as the panel shows them.
+void Editor_Inspector_OpenWidgetCard(const wchar_t* cardName);

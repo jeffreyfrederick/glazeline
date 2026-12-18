@@ -3,9 +3,8 @@
 // the cluster role + the future-home commentary for the at-work-area / maximize-toggle
 // helpers reserved for the D3-ruled third caller.
 //
-// Promoted from main.cpp (RestoreFromMaximizedUnder Cursor body). N=2 consumers: main
-// (existing WM_NCLBUTTONDOWN HTCAPTION handler at main.cpp) + the dock (3.6c
-// WM_NCLBUTTONDOWN handler replacing the 3.3a swallow).
+// Promoted from main.cpp (RestoreFromMaximizedUnderCursor body). Used by main's
+// WM_NCLBUTTONDOWN HTCAPTION handler.
 // ────────────────────────────────────────────────────────────────────────────
 
 #define UNICODE

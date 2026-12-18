@@ -19,6 +19,37 @@
 #include <d2d1.h>
 
 #include "../scene_types.h"   // ColorSpec — toolbarPill*Grad gradient fields
+#include "editor_design_system.h"   // EditorShadow, EditorDepth — glass recipes
+
+// ─── Glass style recipes (editor redesign, GLAZELINE_REDESIGN.md section 5) ──
+//
+// A recipe is the full look of one kind of surface, so every surface of that kind draws the
+// same way. Editor_DrawGlass / Editor_DrawWell (editor_surface.h) paint them. Any color with
+// alpha 0 and any shadow with alpha 0 is skipped.
+//
+// Glass: panels, cards, pills, the chosen segment, the selected list row, the white
+// "active" pill. A vertical fill, a hairline edge, a bright line along the inside top edge,
+// a dark line along the inside bottom edge, and up to two drop shadows.
+struct EditorGlassRecipe {
+    D2D1_COLOR_F fillTop;
+    D2D1_COLOR_F fillBottom;
+    D2D1_COLOR_F edge;
+    D2D1_COLOR_F innerTopLight;
+    D2D1_COLOR_F innerBottomShade;
+    EditorShadow dropFar;
+    EditorShadow dropNear;
+};
+
+// Well: text fields, segmented controls, code boxes, slider tracks. Pure black, sunk in: a
+// hairline edge, a dark line just inside it, an inner shadow along the top, and a faint
+// light line just under the bottom edge.
+struct EditorWellRecipe {
+    D2D1_COLOR_F fill;
+    D2D1_COLOR_F edge;
+    D2D1_COLOR_F innerEdge;
+    EditorShadow inner;
+    D2D1_COLOR_F outerBottomLight;
+};
 
 struct EditorTheme {
     // Panel surfaces. Two intentionally-distinct families:
@@ -35,15 +66,8 @@ struct EditorTheme {
     D2D1_COLOR_F textPrimary;     // bright readable text on cool surfaces
     D2D1_COLOR_F textMuted;       // secondary detail text
 
-    // editor-mode canvas content-area background. Overrides the content-domain g_bgBrush at
-    // the canvas-fill site (main.cpp) when g_editorMode == LayoutEdit. Runtime mode keeps
-    // reading g_bgBrush (sourced from g_cfg.layout via colors.json) so user-authored canvas
-    // backgrounds apply unchanged in production.
-    D2D1_COLOR_F canvasBg;
-
     // Layout-overlay outlines.
     D2D1_COLOR_F leaf;            // leaf rect (white)
-    D2D1_COLOR_F padFill;         // padding gutter
     D2D1_COLOR_F gridGuide;       // grid cell separator lines
 
     // Selection / interaction.
@@ -95,14 +119,14 @@ struct EditorTheme {
     // glance which menu items will outlive the session.
     D2D1_COLOR_F popupPersistentToggleAccent;
 
-    // shared edge color for floating panel chrome (modal, popup, font picker, and future
-    // dock window —). Replaces three duplicate file-local constexprs that were each
-    // {1,1,1,0.40}: kModalPanelEdge / kPopupPanelEdge / kPickerPanelEdge.
+    // shared edge color for floating panel chrome (modal, popup, font picker). Replaces
+    // three duplicate file-local constexprs that were each {1,1,1,0.40}:
+    // kModalPanelEdge / kPopupPanelEdge / kPickerPanelEdge.
     ColorSpec floatingPanelEdge;
 
     // primary / --primary-foreground, from
     // kModalPrimaryFill/Text + kStatusPrimaryFill/Text twins. Consumed by modal primary
-    // pill, status-strip Save button when dirty, and the dock bottom-strip OK pill.
+    // pill and the status-strip Save button when dirty.
     // Action-button semantic — the cyan active-state vocabulary is reserved for
     // state/selection/focus surfaces; primary action buttons get this neutral-200
     // fill with neutral-900 foreground so "this is the affirmative click" reads regardless
@@ -176,6 +200,88 @@ struct EditorTheme {
     D2D1_COLOR_F tabContainerGradientEnd;
     D2D1_COLOR_F tabContainerNameText;
     D2D1_COLOR_F tabContainerMetaText;
+
+    // ─── Glass style (editor redesign) ───────────────────────────────────────
+    // Values from the approved mockups. Not consumed by the older fields above; surfaces
+    // move over to these one at a time. Pure black is for editor chrome only; the strip
+    // keeps its own colors.
+    D2D1_COLOR_F chromeWindowBg;        // editor window background, pure black
+    D2D1_COLOR_F chromeText;            // body text
+    D2D1_COLOR_F chromeTextSecondary;   // secondary text, inactive controls
+    D2D1_COLOR_F chromeTextLabel;       // small spaced capitals, hints
+    D2D1_COLOR_F chromeTextRow;         // unselected list row text
+    D2D1_COLOR_F chromeTextWarn;        // quiet warnings and their mark (amber, not alarm red)
+    // Source cards (layout JSON, later markup), Geist Mono, quiet syntax colors (owner,
+    // 2026-12-15; no blue or purple text, whatever the mockups show):
+    D2D1_COLOR_F chromeTextCode;        // keys and tag names (and any other code text)
+    D2D1_COLOR_F codePunctuation;       // { } [ ] : , and quotes around keys
+    D2D1_COLOR_F codeString;            // string values
+    D2D1_COLOR_F codeNumber;            // numbers
+    D2D1_COLOR_F codeLiteral;           // true / false / null
+
+    EditorGlassRecipe surfacePanel;
+    // The always-on-screen panels (toolbar, tool rail, status line, inspector): surfacePanel
+    // without the far shadow. On the black window the far shadow only shows where it falls
+    // on a neighbor, so for panels that sit side by side it would only dim each other.
+    // Floating panels (popups, modal, pickers) keep surfacePanel.
+    EditorGlassRecipe surfaceChrome;
+    EditorGlassRecipe surfaceCard;
+    EditorGlassRecipe surfacePill;
+    EditorGlassRecipe surfacePillHover;
+    EditorGlassRecipe surfaceActive;      // white "active" / primary pill
+    EditorGlassRecipe surfaceRaised;      // chosen pill in a segmented control
+    EditorGlassRecipe surfaceRowSelected; // selected left-panel row
+    EditorWellRecipe  surfaceWell;
+    EditorWellRecipe  surfaceSliderTrack;
+    // Text fields are wells. A field holding its own value (not inherited from the layout)
+    // gets a brighter edge; a focused field's edge breathes toward fieldFocusEdge.
+    D2D1_COLOR_F      fieldSetEdge;
+    D2D1_COLOR_F      fieldFocusEdge;
+    D2D1_COLOR_F      activeText;         // text on surfaceActive
+    D2D1_COLOR_F      activeInnerShade;   // inner shade at the bottom of surfaceActive
+
+    // Accent: a violet-to-ice gradient, only in slider fills and switches that are on.
+    D2D1_COLOR_F accentStart;           // left of a slider fill
+    D2D1_COLOR_F accentEnd;             // right of a slider fill
+    D2D1_COLOR_F accentGlow;            // faint light around a slider fill
+    D2D1_COLOR_F accentTopLight;        // bright line along the top of a slider fill
+    D2D1_COLOR_F accentBottomShade;     // dark line along the bottom of a slider fill
+    D2D1_COLOR_F switchOnTop;
+    D2D1_COLOR_F switchOnBottom;
+    D2D1_COLOR_F switchOnEdge;
+
+    // Knobs (slider, switch, gradient stops, canvas handles): lit from the upper left.
+    D2D1_COLOR_F knobLight;
+    D2D1_COLOR_F knobDark;
+    D2D1_COLOR_F knobEdge;
+    D2D1_COLOR_F switchKnobDark;        // switch knob is a touch lighter than a slider knob
+    D2D1_COLOR_F switchOffKnobLight;    // off switch: grey knob in a well
+    D2D1_COLOR_F switchOffKnobDark;
+
+    // Selected zone on the canvas: the only full glow in the editor.
+    D2D1_COLOR_F selectOutline;
+    D2D1_COLOR_F selectGlow;
+
+    // Status words. Always shown with the word, never color alone.
+    D2D1_COLOR_F statusGood;
+    D2D1_COLOR_F statusBad;
+
+    // Canvas stage (the area around the display) and the display outline.
+    D2D1_COLOR_F stageCenter;
+    D2D1_COLOR_F stageMid;
+    D2D1_COLOR_F stageEdge;
+    D2D1_COLOR_F stageBorder;
+    D2D1_COLOR_F displayTop;
+    D2D1_COLOR_F displayBottom;
+    D2D1_COLOR_F displayEdge;
+
+    // A toggle that is on: brighter glass than a plain pill or the chosen segment, so "on"
+    // never reads as an ordinary button. Off toggles use surfacePill with a grey label.
+    EditorGlassRecipe surfaceToggleOn;
+
+    // Faint line just outside the strip on the canvas, so its edges show against the black
+    // canvas. Editor only: the strip itself is never drawn with it.
+    D2D1_COLOR_F stripHairline;
 };
 
 // Default ("dark-cinematic") theme. Tuned to match the visual identity that landed through

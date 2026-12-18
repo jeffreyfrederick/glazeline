@@ -152,9 +152,10 @@ const wchar_t*  LayoutErrorFixHint(const std::wstring& msg);
 std::wstring    ExtractErrorZoneId(const std::wstring& msg);
 
 // ─── Overlay entry point ───────────────────────────────────────────────────
-// Renders the depth-tinted layout outlines, leaf rects, labels, snapshot
-// diff overlay, selection breadcrumb panel, error/warning banner, and the
-// footer legend. Pure visualization: reads p.debugRects + p.layout + p.zones,
+// Renders the depth-tinted layout outlines and leaf rects (plain strip only; in
+// the editor Labels draws just the name tags), the snapshot diff overlay,
+// selection breadcrumb panel, error/warning banner, and the footer legend.
+// Fills nothing over the strip. Pure visualization: reads p.debugRects + p.layout + p.zones,
 // writes only g_lastBannerBottomY as a side-output. Drawn from Render()
 // between the per-zone content pass and the editor chrome / inspector pass.
 void RenderLayoutDebugOverlay(const DisplayProfile& p, float winW, float winH);

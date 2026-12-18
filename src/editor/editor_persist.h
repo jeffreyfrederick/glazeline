@@ -80,6 +80,15 @@ bool Persist_DiscardProfile(int idx);
 // Discard every dirty profile. Returns count of profiles reverted.
 int  Persist_DiscardAll();
 
+// ─── Changed on disk ───────────────────────────────────────────────────────
+// True when layout idx's file was changed (or removed) by something else since the editor
+// loaded or last saved it. The file's last-write time and size are recorded at load
+// (Persist_SnapshotLoadedBaseline) and after each save. A layout never saved has no file
+// and is never "changed". Layout files are not reloaded while the editor runs, so an edit
+// to such a layout would overwrite the outside change; callers that touch several layouts
+// at once (Apply to all layouts) leave these out.
+bool Persist_FileChangedOnDisk(int idx);
+
 // ─── Concurrency-notes policy helper ───────────────────────────────────────
 // Returns true when any profile is dirty.
 bool Persist_BlockExternalReload();

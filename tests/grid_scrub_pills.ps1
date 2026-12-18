@@ -49,7 +49,7 @@ function Scrub-Field {
     $lpDown = [IntPtr](($cy -shl 16) -bor ($cx -band 0xFFFF))
     [SmokeP]::PostMessageW($Hwnd, $script:WM_LBUTTONDOWN,
                             [IntPtr]$script:MK_LBUTTON, $lpDown) | Out-Null
-    Start-Sleep -Milliseconds 80
+    Start-Sleep -Milliseconds 80   # input pacing: press, then move
     # 4-px hops so each WM_MOUSEMOVE is well past the threshold.
     $steps = [math]::Abs([math]::Ceiling($DeltaY / 4.0))
     $direction = if ($DeltaY -lt 0) { -1 } else { 1 }
@@ -58,17 +58,15 @@ function Scrub-Field {
         $lpMv = [IntPtr](($stepY -shl 16) -bor ($cx -band 0xFFFF))
         [SmokeP]::PostMessageW($Hwnd, $script:WM_MOUSEMOVE,
                                 [IntPtr]$script:MK_LBUTTON, $lpMv) | Out-Null
-        Start-Sleep -Milliseconds 35
+        Start-Sleep -Milliseconds 35   # input pacing: the pointer's speed
     }
     $endY = $cy + $DeltaY
     $lpUp = [IntPtr](($endY -shl 16) -bor ($cx -band 0xFFFF))
     [SmokeP]::PostMessageW($Hwnd, $script:WM_LBUTTONUP, [IntPtr]0, $lpUp) | Out-Null
-    Start-Sleep -Milliseconds 350
+    Sync-Editor -Hwnd $Hwnd
 }
 
 try {
-    Start-Sleep -Milliseconds 250
-
     # Select the root grid container.
     $tab = $null
     foreach ($line in Get-Content $tracePath) {
@@ -81,7 +79,7 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $rRows = Get-FieldRect -TracePath $tracePath -FieldId "GridRows"
         $rRG   = Get-FieldRect -TracePath $tracePath -FieldId "GridRowGap"

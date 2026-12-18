@@ -3,23 +3,20 @@
 //
 // Math + modal-loop choreography for borderless top-level windows that need to behave like
 // standard Windows titlebars while owning their own non-client frame. The project's
-// borderless windows (main runtime/editor HWND + the editor dock HWND) share a small set of
-// WM_NC* gestures whose implementations are mechanical enough to share but non-trivial
-// enough to resist duplication: drag-to-restore from maximized + (future) at-work-area
-// predicates + (future) NCHITTEST edge-zone classification.
+// borderless window (the main runtime/editor HWND) uses a small set of WM_NC* gestures
+// whose implementations are mechanical but non-trivial: drag-to-restore from maximized +
+// (future) at-work-area predicates + (future) NCHITTEST edge-zone classification.
 //
-// ─── N=2 promotion ──────────────────────────────────────────────────────
-// Promoted as the dock's drag-to-restore (3.6c) arrives — the SECOND consumer of the
-// proportional-restore math originally written for main's WM_NCLBUTTONDOWN HTCAPTION
-// handler. Per the project's promote-on-second-consumer rule, the math lands here once and
-// both consumers route through it.
+// ─── Origin ─────────────────────────────────────────────────────────────
+// The proportional-restore math was written for main's WM_NCLBUTTONDOWN HTCAPTION handler
+// and lifted here when a second window needed it. That window is gone; main is the only
+// consumer today.
 //
 // ─── Future home for at-work-area predicates (do not move them now) ─────
 //
-// Same reasoning applies to ToggleEditorMaximize / ToggleDockMaximize: shared math but
-// per-window file-static pre-max rects. They can lift here when N=3 materializes,
-// parameterizing on the consumer's pre-max rect by reference. Until then they stay
-// duplicated under D3.
+// ToggleEditorMaximize keeps its file-static pre-max rect in main.cpp. It can lift here,
+// parameterized on the consumer's pre-max rect by reference, if another borderless window
+// needs it.
 //
 // ─── Threading ──────────────────────────────────────────────────────────
 // UI thread only. All entry points are called from a WndProc on the thread that owns the
@@ -50,9 +47,8 @@
 // Parameters:
 //   hwnd              — window to restore.
 //   preMaxRect        — captured pre-maximize window rect (consumer's
-//                       file-static; main has g_editorPreMaxRect, dock
-//                       has s_dockPreMaxRect). Width/height define the
-//                       restored size.
+//                       file-static; main has g_editorPreMaxRect).
+//                       Width/height define the restored size.
 //   cursorScreenX/Y   — cursor screen position at the moment the drag
 //                       was detected (LOWORD/HIWORD of WM_NCLBUTTONDOWN's
 //                       lParam — caller passes the ORIGINAL click point,
@@ -72,10 +68,9 @@ void Editor_RestoreFromMaximizedUnderCursor(HWND        hwnd,
 // still reach the chrome strip / edge handles) — never shrink, matching how a real Windows
 // window behaves when its persisted size exceeds the current display geometry.
 //
-// Promoted from main.cpp (was file-static ClampPosToWorkArea). N=3 consumers: main's
-// Editor_ApplyWindowPositionOnEnter + main's runtime bootstrap + dock Open (3.6b
-// restore-persisted-rect path). The promote brings the helper to the natural domain home
-// (borderless-window chrome math) alongside Editor_RestoreFromMaximizedUnderCursor.
+// Promoted from main.cpp (was file-static ClampPosToWorkArea). Consumers: main's
+// Editor_ApplyWindowPositionOnEnter + main's runtime bootstrap. It lives here, with the
+// other borderless-window chrome math, alongside Editor_RestoreFromMaximizedUnderCursor.
 //
 // In/out: x,y are clamped in-place. w,h are read-only sizing inputs.
 void Editor_ClampPosToWorkArea(int& x, int& y, int w, int h);

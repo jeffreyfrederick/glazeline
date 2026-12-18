@@ -43,15 +43,22 @@
 #include <d2d1.h>
 
 #include "../scene_types.h"   // LayoutDebugRect, LayoutChild, ProfileLayout, DisplayProfile
+#include "../layout/layout_compile.h"   // LayoutCompile::kMinItemPx
 
 // ─── Canvas hit-test / handle constants ────────────────────────────────────
-// Tolerance band around each handle's center, in px. Handles draw smaller than this (visual
-// size = 8 px) so the user has a comfortable hit zone. hit band widened from 9 → 14 px. The
-// 8 px glyph is still the visual affordance; the bigger invisible target eliminates the
-// "missed by 1 px" frustration on small handles, especially after the viewport camera
-// started shrinking large canvases.
+// How far from a side, in screen px, the pointer still grabs it (each way). The drawn
+// handle is smaller; the bigger invisible target eliminates the "missed by 1 px"
+// frustration, especially on a fit-shrunk canvas.
 static constexpr float kEditorHandleHit  = 14.0f;
-static constexpr float kEditorHandleSize = 8.0f;
+// A side's handle (picture 24): a white pill along the middle of the side, inside the item
+// (outside the strip), in screen px.
+static constexpr float kEditorSideHandleLength    = 24.0f;
+static constexpr float kEditorSideHandleThickness = 6.0f;
+// A side's grab area is at least this wide across the side, in screen px. The reach inside
+// the item alone covers it, so it holds where a neighbor widget or a Space band takes the
+// outer half (they win there); on an open side the grab is 2 * kEditorHandleHit, centered.
+static constexpr float kEditorSideGrabMin = 12.0f;
+static_assert(kEditorHandleHit >= kEditorSideGrabMin, "the reach inside the item covers the minimum");
 
 // container-exit grace margin for drag-reorder. While a drag is in flight inside a
 // Row/Column container, cursor leaving the parent container's outer rect by more than this
@@ -122,6 +129,12 @@ void Editor_ZoomToSelection();
 // rather than refits.
 void Editor_SaveCurrentProfileView();
 void Editor_LoadProfileViewOrFit();
+// Auto fit: centered at 100%, scaled down only when the strip is bigger than the canvas,
+// re-applied every frame until the user zooms or pans (detected by comparing the view
+// with what auto fit last wrote). Editor_StepAutoFit runs at the top of each frame.
+void Editor_StepAutoFit();
+void Editor_SetAutoFit(bool on);
+bool Editor_AutoFitOn();
 
 // grid-cell-guide visibility, editor-mode-only. Mirrors g_debugOverlay's lifecycle pattern
 // (non-persistent, force-true on F3 entry and GLAZELINE_EDITOR_MODE=1). Render gate
@@ -150,36 +163,71 @@ extern float          g_editorDragStartOuterX;     // rect outer at drag start (
 extern float          g_editorDragStartOuterY;
 extern float          g_editorDragStartOuterW;
 extern float          g_editorDragStartOuterH;
-extern float          g_editorDragStartSize;       // sourceChild->size at drag start
-extern float          g_editorDragStartWidth;      // sourceChild->width
-extern float          g_editorDragStartHeight;     // sourceChild->height
-extern bool           g_editorDragStartHadSize;
-extern bool           g_editorDragStartHadWidth;
-extern bool           g_editorDragStartHadHeight;
-// parent container's inner cross-axis dims captured at drag-mode entry. Source for the
-// cross-axis preview clamp in Editor_UpdateDragPreview — preview width/height grow is
-// clipped to the parent's interior so the ghost matches what the commit will actually
-// render. 0 ⇒ no clamp (root container drag, or parent type that doesn't need it on this
-// axis).
-extern float          g_editorDragStartParentInnerW;
-extern float          g_editorDragStartParentInnerH;
-// parent container's MAIN-AXIS slot-available budget captured at drag-mode entry.
-//   • Column parent → slotAvailH = parent.innerH - sumOtherFixed - totalGap; slotAvailW = 0
-//     (cross-axis stays on 3b's clamp).
-//   • Row parent    → slotAvailW = parent.innerW - sumOtherFixed - totalGap; slotAvailH =
-//     0.
-//   • Grid parent   → both 0 (no main axis; 3b's clamp covers both axes).
-// 0 ⇒ no main-axis clamp; preview falls through to 3b's parentInner clamp.
-extern float          g_editorDragStartSlotAvailW;
-extern float          g_editorDragStartSlotAvailH;
-// Item 1b: previous sibling's compiled main-axis size, captured at drag-mode entry when the
-// dragged child is at slot ≥ 1 inside a Row or Column parent. Source for the split-pane
-// preview floor — the preview's main-axis cursor delta clamps to keep this sibling ≥ 24 px
-// in the GROW-DRAGGED direction. The COMMIT path also reads this to compute the previous
-// sibling's post-drag size (prevStart + delta) for the split-pane mutation. 0 ⇒ no previous
-// sibling (slot 0, or Grid/manual parent); preview falls through to the dragged-child 24-px
-// floor only.
-extern float          g_editorDragStartPrevSiblingMajorSize;
+
+// Smallest size a zone may be dragged or typed to, on either axis: the layout's one minimum
+// (LayoutCompile::kMinItemPx), which the status line also checks.
+static constexpr float kEditorMinZonePx = LayoutCompile::kMinItemPx;
+
+// The most a layout child may measure along one axis (axisX: width) inside its parent, so
+// no drag or typed value overflows. Row/Column main axis: the parent's inner length less
+// the other children at their smallest (Editor_Size_ItemMin: a fixed size as it is, the
+// minimum for a Fill zone, what a Fill container's items need), and the gaps. Cross axis:
+// the parent's inner length. Grid: the child's cell (its span of the uniform tracks). 0 when
+// there is no limit (root, unknown parent).
+float Editor_ChildSizeLimit(const DisplayProfile& p, int rectIdx, bool axisX);
+
+// ─── Brand and clock on the canvas (phase 2b) ──────────────────────────
+// Brand and clock are strip chrome, not layout children, so they have their own selection
+// beside g_editorSelectIdx; the two are exclusive (a zone selection clears this one).
+// Their rects come from the renderer's EffectiveBrandRect / EffectiveClockRect, in canvas
+// space. Each side drags as any item's does (Editor_Side_Plan): the inner edge moves the
+// space between it and its neighbor, the outer, top and bottom edges its size or a margin.
+// The width is always written Fixed. No handle when the widget is not on the strip.
+enum class EditorChromeSel { None, Brand, Clock };
+extern EditorChromeSel g_editorChromeSel;
+D2D1_RECT_F     Editor_ChromeRect(EditorChromeSel which);      // canvas space; empty if hidden
+bool            Editor_ChromeResizable(EditorChromeSel which);
+bool            Editor_ChromeDragActive();
+D2D1_RECT_F     Editor_ChromePreviewRect();                    // valid while dragging
+void            Editor_SelectChrome(HWND hwnd, EditorChromeSel which);
+// Input hooks, called by the editor's mouse handlers with client (pt) and canvas (cx, cy)
+// points. Each returns true when it consumed the event.
+bool            Editor_Chrome_OnLButtonDownHandle(HWND hwnd, POINT pt, float cx, float cy);
+bool            Editor_Chrome_OnLButtonDownBody(HWND hwnd, float cx, float cy);
+bool            Editor_Chrome_OnMouseMove(HWND hwnd, POINT pt);
+bool            Editor_Chrome_OnLButtonUp(HWND hwnd);
+// The selected widget's side under a canvas point: 0 none, else 1 + ItemSide.
+int             Editor_Chrome_HandleUnder(float cx, float cy);
+// Where the widget's handle for a side sits (canvas space), and whether that side can move.
+bool            Editor_Chrome_SideCanMove(EditorChromeSel which, int side);
+int             Editor_ChromeDragSide();                       // 0 when no widget drag
+// The widget under a canvas point (Brand / Clock), or None. Inside a widget the widget wins
+// every click, over the strip's and a zone's handles.
+EditorChromeSel Editor_WidgetAt(float cx, float cy);
+// True when the widget sits on the strip's right end (its inner edge is then its left).
+bool            Editor_ChromeAtRightEnd(EditorChromeSel which);
+// The part of debugRects[idx] that shows, given r (its compiled or tweened rect): a cut-off
+// zone's visible part. Selection frame, handles and the tag sit on it.
+D2D1_RECT_F     Editor_ShownRect(const DisplayProfile& p, int idx, D2D1_RECT_F r);
+
+// ─── Strip handles (phase 2b) ──────────────────────────────────────────
+// With the root (the whole strip) selected: the left and right edges → container_width,
+// the top and bottom edges → container_height. The handles and their grab areas sit just
+// outside the strip, so nothing on it (the clock) covers them. Dragging the left or top
+// edge keeps the opposite edge where it is on screen (the view scrolls by the change).
+// HandleUnder returns 1 (right), 2 (bottom), 3 (left), 4 (top) or 0.
+bool  Editor_RootSelected();
+int   Editor_Strip_HandleUnder(float cx, float cy);
+int   Editor_StripDragAxis();          // 0 when no strip drag
+float Editor_StripPreviewValue();
+D2D1_RECT_F Editor_StripPreviewRect(); // canvas space, valid while dragging
+bool  Editor_Strip_OnLButtonDownHandle(HWND hwnd, POINT pt, float cx, float cy);
+bool  Editor_Strip_OnMouseMove(HWND hwnd, POINT pt);
+bool  Editor_Strip_OnLButtonUp(HWND hwnd);
+
+// Test trace of every compiled rect (screen rect + authored size), emitted on change.
+// No-op unless GLAZELINE_INSPECTOR_TRACE is set. Called once per editor frame.
+void Editor_TraceZoneRects(const DisplayProfile& p);
 
 // Latest preview rect during drag (target outer rect the user sees). When
 // EditorDragKind != None, the editor overlay renders this ghost in addition
@@ -213,59 +261,28 @@ D2D1_RECT_F  Editor_TweenedRectFor(const LayoutDebugRect& d);
 void         Editor_HandleCenter(const D2D1_RECT_F& r, EditorHandle h,
                                  float& cx, float& cy);
 
-// Hit-test the 8 handles around `r`. Returns None when the point is outside every handle's
-// tolerance band. Order matters: corners win over edges so a click in the overlap zone is
-// unambiguous.
-//
-// (px, py) and `r` are both in CANVAS space. `effectiveScale` is the viewport's
-// fit-to-stage scale — passed in so the tolerance is divided by it, keeping the
-// screen-pixel hit zone constant regardless of how much the viewport camera shrunk the
-// canvas. Without this, a 0.5-scale fit would halve the effective hit zone to ~7 px on
-// screen (a noticeably worse target). Defaults to 1.0 when callers don't have a scale
-// handy.
-//
-// `parentType` + `childAlign` gate the iteration so handles hidden by
-// Editor_HandleVisibleForParent are not hit-testable — otherwise the user could grab an
-// invisible handle and trigger the broken commit path. Defaults (None/Start) preserve
-// pre-3b "all 8 hit-testable" behavior for any caller that doesn't have a parent
-// (defensive: never reached in production — both call sites have a selected rect with
-// editParent + editChild back-pointers).
-//
-// Item 1: `childIdx` is the dragged child's position in parent->children. Required for the
-// main-axis-leading slot gate (split-pane N/W family is feasible only at slot ≥ 1, where a
-// previous sibling exists to co-mutate).
+// Hit-test the 8 handles around `r`, then anywhere along each edge. Returns None when the
+// point is outside every handle's tolerance band. Near a corner the closer edge wins (no
+// corner is offered). (px, py) and `r` are in CANVAS space; the tolerance is divided by
+// `effectiveScale` so the hit zone stays the same on screen at any zoom. With a profile,
+// a handle whose edge can't move (Editor_HandleChangesAmount) is skipped.
 EditorHandle Editor_HandleAt(const D2D1_RECT_F& r, float px, float py,
                              float effectiveScale = 1.0f,
-                             LayoutType parentType = LayoutType::Unset,
-                             LayoutAlign childAlign = LayoutAlign::Start,
-                             int childIdx = -1);
+                             const DisplayProfile* profile = nullptr,
+                             int rectIdx = -1);
 
-// visibility predicate. True ⇒ this handle's anchor-opposite preview promise CAN be honored
-// by the flex/grid commit; safe to draw + hit-test. False ⇒ commit would silently move the
-// opposite edge (or no-op via avail clamp); hide the handle so the user never sees a
-// misleading preview.
-//
-// Hide set:
-//   • Main-axis leading edge — sequential solver places it first; cannot move without
-//     sibling-reorder or leading-gap injection. Column → N family; Row → W family.
-//   • Cross-axis alignment-anchored edge — depends on lc->align: align=Start → leading edge
-//     anchored (W in Column / N in Row / both N+W in Grid). align=End   → trailing edge
-//     anchored (E / S / both S+E). align=Center → no anchor; preview shows asymmetric
-//     motion but solver renders symmetric.
-//
-// Net effect for the dominant case (LayoutAlign::Start default): every flex/grid parent
-// type shows only 3 handles per child — S, SE, E.
-//
-// Item 1 — main-axis-leading hides become SLOT-AWARE. N/NW/NE on Column and W/NW/SW on Row
-// are now visible at slot ≥ 1 (where a previous sibling exists for split-pane co-mutation);
-// they remain hidden at slot 0. Cross-axis-alignment-anchored hides are unchanged. Corners
-// (NW / NE / SW) require BOTH axis components feasible; for the dominant align=Start case,
-// the cross component stays anchored, so NW/SW stay hidden while NE (Column) and NE (Row)
-// become visible at slot ≥ 1. `childIdx` default -1 ⇒ defensive hide (matches pre-3d
-// behavior for callers that haven't been updated).
-bool Editor_HandleVisibleForParent(EditorHandle h, LayoutType parentType,
-                                   LayoutAlign childAlign,
-                                   int childIdx = -1);
+// The handle the pointer is near: a zone handle, the selected widget's side (0 none, else
+// 1 + ItemSide), the strip's side (1 right, 2 bottom, 3 left, 4 top). Only that handle is
+// drawn; the others show just the frame.
+EditorHandle Editor_HoveredZoneHandle();
+int          Editor_HoveredWidgetSide();
+int          Editor_HoveredStripAxis();
+
+// True when handle `h` of debug rect `rectIdx` can move: every side of every item drags
+// (format 2 step 6, Editor_Side_Plan), unless it has no room (a minimum on both sides of
+// it). A grid child's Fill right / bottom edge takes whole cells instead. Sides
+// only: a corner is never offered (picture 24).
+bool Editor_HandleChangesAmount(EditorHandle h, const DisplayProfile& p, int rectIdx);
 
 // System cursor for a handle direction. Used during hover + drag.
 LPCWSTR      Editor_HandleCursor(EditorHandle h);
@@ -299,6 +316,15 @@ void Editor_UpdateDragPreview(POINT clientPt);
 // or the editChild pointer is stale).
 bool Editor_CommitDrag(HWND hwnd);
 
+// The side resize gesture, for the canvas and for the side-drag script (hwnd null: no
+// window, nothing to capture or repaint). Press: a press at canvas (cx, cy) on a resize
+// handle (the selected brand's or clock's, the strip's, the selected rect's) starts that
+// resize; scale is the canvas scale on screen. Move: the drag follows pt (true while a
+// resize is in flight). End: the resize is written and goes on the undo stack.
+bool Editor_PressResizeHandle(HWND hwnd, POINT pt, float cx, float cy, float scale);
+bool Editor_SideDragMove(HWND hwnd, POINT pt);
+void Editor_SideDragEnd(HWND hwnd);
+
 // ─── WndProc entry points ──────────────────────────────────────────────────
 // One per editor-relevant message. Each returns true when the message was
 // fully handled (router returns 0) and false to let the router fall through
@@ -310,10 +336,9 @@ bool Editor_OnMouseLeave     (HWND hwnd);
 bool Editor_OnLButtonDown    (HWND hwnd, LPARAM lParam);
 bool Editor_OnLButtonUp      (HWND hwnd, LPARAM lParam);
 // Resolves the deepest containing rect via FindDeepestRectAt + leaf-only filter
-// (isContainer==false && !zoneId.empty()) and warps the panel from that rect to the
-// centered destination. Dispatch order in WM_LBUTTONDBLCLK: this BEFORE
-// Editor_Inspector_HandleDoubleClick (canvas-first matches WM_LBUTTONDOWN editor-first
-// pattern).
+// (isContainer==false && !zoneId.empty()), selects it and enters Content mode with that
+// zone. Dispatch order in WM_LBUTTONDBLCLK: this BEFORE Editor_Inspector_HandleDoubleClick
+// (canvas-first matches WM_LBUTTONDOWN editor-first pattern).
 bool Editor_OnLButtonDblClk  (HWND hwnd, float px, float py);
 bool Editor_OnCaptureChanged (HWND hwnd);
 // WM_MOUSEWHEEL forwarder for popup overflow scroll. Returns true when consumed by an
@@ -586,6 +611,28 @@ struct EditorContainerGhostInfo {
 };
 bool Editor_TryGetContainerGhostInfo(EditorContainerGhostInfo& out);
 
+// Where a dragged zone or container will land (picture 28). Nothing reflows during the
+// drag, so the accessors above that drew a moving copy of the content stay false; the
+// editor draws this instead (RenderDropLanding, editor_chrome): the old place dimmed with
+// a dashed outline, the container that will take it outlined with its tag lit, a bar in
+// the gap where it goes (or its whole inside when it is empty), and the item's name in a
+// pill under the pointer. A drag that can't land shows no bar, dims the pill and says why
+// on the status line. Canvas coordinates. A dragged brand or clock fills in the same
+// struct with no landing (the strip's ends only, for now).
+struct EditorDropVisual {
+    bool          active      = false;
+    bool          ok          = false;        // a place to land, shown by the marker
+    bool          markerIsBox = false;        // empty container: its whole inside
+    D2D1_RECT_F   marker      = {0, 0, 0, 0}; // the bar as a line (zero width or height)
+    int           destIdx     = -1;           // debugRects index of the container
+    D2D1_RECT_F   oldPlace    = {0, 0, 0, 0}; // where the item is now
+    D2D1_POINT_2F cursor      = {0, 0};
+    const wchar_t* label      = L"";          // the item's name for the pill
+};
+bool Editor_GetDropVisual(EditorDropVisual& out);
+// Why the drag in flight can't land where the pointer is, in plain words; null otherwise.
+const wchar_t* Editor_DragRefusalText();
+
 // b — descendant filter used by the container ghost render branch in main.cpp. Walks the
 // active profile's debugRects parentIdx chain upward from the leaf with matching zoneId;
 // returns true iff any ancestor's editChild->nested or editParent equals `root`. 6b-a
@@ -637,6 +684,12 @@ bool Editor_ApplyWindowSize             (HWND hwnd);
 bool Editor_ApplyWindowPositionOnEnter  (HWND hwnd);
 void ApplyFullLayoutPipeline            ();
 
+// After an edit to the brand, the clock or the logo: fonts, brushes and the logo follow the
+// layout (RefreshActiveProfileResourcesKeepWindow), and the editor window keeps its size,
+// even when it is smaller than the editor's minimum. Only when the edit changed the strip's
+// own height does the window follow it (Editor_ApplyWindowSize), as a strip edit does.
+void Editor_RefreshAfterEdit            (HWND hwnd);
+
 // Active profile accessor. Returns nullptr when no profile is active. Implemented in
 // editor_input.cpp. Avoids exposing the AppConfig struct to callers that only need the
 // active profile; editor_input.cpp includes app_config.h to reach g_cfg.
@@ -659,12 +712,11 @@ int  Editor_GetOpenMenuBarCmd();
 //     parent)
 //   • nothing selected    → append as last child of the root ProfileLayout
 //
-//   ZoneConfig.role     = same as id (parser falls back role↔id at
-//                          config_parse.cpp; setting role==id keeps
-//                          re-parse stable)
+//   ZoneConfig.id, role = "zone N" (Editor_MakeNewZoneName): the name the left list,
+//                          the tag and the inspector's Name field all show
 //   ZoneConfig.mode     = ZoneMode::Static (simplest; no carousel timing)
 //   ZoneConfig.hAlign   = TextAlign::Left
-//   LayoutChild.flex    = 1.0f, hasFlex = true (claim equal share — Row /
+//   LayoutChild.w / .h  = Fill, weight 1 (claim equal share — Row /
 //                          Column ignore size in this state, Grid reads the
 //
 // Pipeline reuse (same as DnD's cross-container insert leg):
@@ -681,9 +733,13 @@ int  Editor_GetOpenMenuBarCmd();
 // (matches Editor_DispatchRailCmd's no-mode-gate convention — the rail itself is
 // editor-mode-only).
 //
-// Editor_MakeUniqueZoneId is exposed separately so future add-multiple flows or import
-// paths can reuse the id-collision-free generator.
-std::wstring Editor_MakeUniqueZoneId(const DisplayProfile& p);
+// After the Add, the inspector's Name field has the focus with the name selected, so
+// typing renames the zone (no undo step until a changed name is committed).
+//
+// A new zone's id and name (role): "zone N" for the smallest N that is no zone's id or name
+// yet. Layout ids are free text (docs/layouts.md: "Unique name"); the editor shows the id as
+// the zone's name everywhere but the Name field, which shows the role, so both are the same.
+std::wstring Editor_MakeNewZoneName(const DisplayProfile& p);
 void         Editor_AddZoneIntoSelected(HWND hwnd);
 
 // Add a new empty container into the active profile, anchored to the current selection.
@@ -692,7 +748,7 @@ void         Editor_AddZoneIntoSelected(HWND hwnd);
 // the push_back when the target is a full Grid.
 //
 // Defaults: LayoutChild with zoneId empty, nested = a fresh ProfileLayout(type=Row, gap=4,
-// children={}). flex=1, hasFlex=true. Empty children vector is a valid intermediate state —
+// children={}). Width and height Fill (flex 1). Empty children vector is a valid intermediate state —
 // the validator at config_parse.cpp only checks leaf zoneId resolution / uniqueness, and an
 // empty container has zero leaves to validate. The compiler renders an empty Row as a blank
 // rect; user fills it with further Add Zone / Add Container or DnD.
@@ -816,6 +872,19 @@ bool         Editor_ClipboardIsActive();
 // fire from their own handlers; harness can grep the `cut` trace alone for gesture
 // verification, or the full sequence for diagnostic chasing.
 void         Editor_CutSelected(HWND hwnd);
+
+// Tool row (phase 2b). Move the selection one place earlier (dir < 0) or later among its
+// siblings; duplicate it right after itself with fresh ids (clipboard untouched). Each is
+// one undo step and keeps the moved / new child selected. The Can* checks gate the tools'
+// unavailable look: false for no selection, the root, or an end slot.
+bool         Editor_CanMoveSelected(int dir);
+// True when the selection sits in a Stacked container: its moves go up and down.
+bool         Editor_SelectedMovesVertically();
+bool         Editor_CanDuplicateSelected();
+// Delete applies: a zone that can be duplicated, or the selected brand or clock.
+bool         Editor_CanDeleteSelected();
+void         Editor_MoveSelected(HWND hwnd, int dir);
+void         Editor_DuplicateSelected(HWND hwnd);
 
 // open the menu bar dropdown for `cmd` anchored below `pillRect`. Placeholder contents this
 // slice; future slices replace the items vector with real PopupItem lists per menu (File /

@@ -2,21 +2,24 @@ profile: Nested Sidebar + Dashboard
 window: 1920 80
 mode: layout
 report: valid errors=0 warnings=1 tree=row containers=3 leaves=7 depth=1
-warning 0: layout column: fixed sizes + gaps (88.0) exceed container (80.0) — squeezed to fit (ratio=0.900)
-zone main_a: x=246 y=0 w=834 h=37
-zone main_b: x=1086 y=0 w=834 h=37
-zone main_c: x=246 y=43 w=834 h=37
-zone main_d: x=1086 y=43 w=834 h=37
-zone side_alerts: x=0 y=0 w=240 h=72
-zone side_social: x=0 y=80 w=240 h=0
-zone side_weather: x=0 y=76 w=240 h=0
+warning 0: layout column: fixed sizes + gaps (88.0) exceed container (80.0) — 8.0 px cut off
+zone main_a: x=306 y=0 w=734 h=37
+zone main_b: x=1046 y=0 w=734 h=37
+zone main_c: x=306 y=43 w=734 h=37
+zone main_d: x=1046 y=43 w=734 h=37
+zone side_alerts: x=60 y=0 w=240 h=80
+zone side_social: x=60 y=88 w=240 h=0
+zone side_weather: x=60 y=84 w=240 h=0
 debug 0: container row d=0 parent=-1 outer=0,0,1920,80
-debug 1: container column d=1 parent=0 outer=0,0,240,80
-debug 2: leaf d=1 parent=1 zone=side_alerts outer=0,0,240,72
-debug 3: leaf d=1 parent=1 zone=side_weather outer=0,76,240,0
-debug 4: leaf d=1 parent=1 zone=side_social outer=0,80,240,0
-debug 5: container grid d=1 parent=0 outer=246,0,1674,80 grid=2x2 gap=6
-debug 6: leaf d=1 parent=5 zone=main_a outer=246,0,834,37 cell=0,0 span=1x1
-debug 7: leaf d=1 parent=5 zone=main_b outer=1086,0,834,37 cell=1,0 span=1x1
-debug 8: leaf d=1 parent=5 zone=main_c outer=246,43,834,37 cell=0,1 span=1x1
-debug 9: leaf d=1 parent=5 zone=main_d outer=1086,43,834,37 cell=1,1 span=1x1
+debug 1: leaf d=0 parent=0 widget=brand outer=0,0,60,80
+debug 2: container row d=1 parent=0 outer=60,0,1720,80
+debug 3: container column d=2 parent=2 outer=60,0,240,80
+debug 4: leaf d=2 parent=3 zone=side_alerts outer=60,0,240,80
+debug 5: leaf d=2 parent=3 zone=side_weather outer=60,84,240,0
+debug 6: leaf d=2 parent=3 zone=side_social outer=60,88,240,0
+debug 7: container grid d=2 parent=2 outer=306,0,1474,80 grid=2x2 gap=6
+debug 8: leaf d=2 parent=7 zone=main_a outer=306,0,734,37 cell=0,0 span=1x1
+debug 9: leaf d=2 parent=7 zone=main_b outer=1046,0,734,37 cell=1,0 span=1x1
+debug 10: leaf d=2 parent=7 zone=main_c outer=306,43,734,37 cell=0,1 span=1x1
+debug 11: leaf d=2 parent=7 zone=main_d outer=1046,43,734,37 cell=1,1 span=1x1
+debug 12: leaf d=0 parent=0 widget=clock outer=1780,0,140,80

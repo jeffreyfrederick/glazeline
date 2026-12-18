@@ -91,18 +91,22 @@ constexpr D2D1_COLOR_F kInsFieldTopHighlightCenter = { 0xD3/255.0f, 0xD3/255.0f,
 // they pulse in phase.
 float Editor_Field_FocusPulse();
 
-// Paint the recessed-lozenge field background into `rect`: base fill + vertical depth
-// gradient + perimeter stroke, plus the shiny top-edge highlight when EnabledSet, all
-// pulse-modulated when `focused`. `fade` is the inspector's open-tween alpha (1.0 when
-// fully open). Behavior-identical to the former RenderInspectorPanel lambda.
+// Disabled fields draw at this fraction of their normal alpha (glass style).
+constexpr float kInsFieldDisabledAlpha = 0.5f;
+
+// Paint the field background into `rect` in the redesign's glass style: a sunk-in well
+// (theme.surfaceWell via Editor_DrawWell), pill-shaped for one-line fields and capped at
+// EditorRadius::lg for taller boxes. State shows in the edge: inherited keeps the well's
+// faint edge, EnabledSet uses theme.fieldSetEdge, and `focused` breathes the edge toward
+// theme.fieldFocusEdge on Editor_Field_FocusPulse. Disabled dims the whole well. `fade` is
+// the host surface's open-tween alpha (1.0 when fully open).
 //
-// strokeOverride: optional Layer A perimeter color. nullptr (default) → use
-// kInsFieldStrokeEnabled / kInsFieldStrokeDisabled per state, exactly as before. Non-null →
-// that color replaces Layer A in whichever state branch runs. Layer B (SHINE) is unaffected
-// — search-style consumers pair the override with EnabledInherited so no SHINE draws.
-// Introduced for the font picker search input, whose accent-bordered "always-focused" look
-// needed to compose this helper without repointing the cross-consumed th.inspectorAccent
-// theme token.
+// strokeOverride: optional edge color that replaces the state-derived edge. Introduced for
+// the font picker search input's accent-bordered "always-focused" look.
+//
+// The kInsField* fill / gradient / stroke colors above describe the previous lozenge look;
+// they remain only for surfaces that still paint it themselves (picker raised buttons,
+// gradient handles, grid matrix) until those move to the glass style.
 void Editor_Field_DrawBackground(const D2D1_RECT_F& rect,
                                  InspectorFieldVisualState st,
                                  bool focused,

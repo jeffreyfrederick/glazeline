@@ -20,9 +20,10 @@ tests/baselines/** -text
 *.bat text eol=crlf
 *.md  text eol=lf
 *.json text eol=lf
-*.scl text eol=lf
+*.gzl text eol=lf
 *.svg text eol=lf
 *.txt text eol=lf
 *.yml text eol=lf
+LICENSE-* text eol=lf
 src/third_party/** linguist-vendored
 assets/icons/** linguist-vendored

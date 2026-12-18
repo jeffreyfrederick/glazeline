@@ -481,6 +481,16 @@ static void LoadRegionBackground(const std::wstring& blk, RegionBackground& rb)
     JLoadB(blk, L"enabled", rb.enabled);
     auto g = JGetVal(blk, L"gradient");
     if (!g.empty()) rb.gradient = ParseColorSpec(g);
+    // fade {edge, width} (the brand's and clock's): an unknown edge leaves it off.
+    auto fd = JGetVal(blk, L"fade");
+    if (!fd.empty()) {
+        const std::wstring edge = JGetVal(fd, L"edge");
+        if      (edge == L"left")  rb.fadeEdge = BgFadeEdge::Left;
+        else if (edge == L"right") rb.fadeEdge = BgFadeEdge::Right;
+        else if (edge == L"both")  rb.fadeEdge = BgFadeEdge::Both;
+        JLoadF(fd, L"width", rb.fadeWidth);
+        if (rb.fadeWidth < 0.0f) rb.fadeWidth = 0.0f;
+    }
 }
 
 // Parse one per-region shadow object: { enabled, side, width, alpha }. Defaults match
@@ -496,6 +506,20 @@ static void LoadRegionShadow(const std::wstring& blk, RegionShadow& rs)
     auto sideStr = JGetVal(blk, L"side");
     if      (sideStr == L"left")  rs.side = ShadowSide::Left;
     else if (sideStr == L"right") rs.side = ShadowSide::Right;
+}
+
+// Parse one per-region fade object: { enabled, side, width }. Defaults: enabled, right,
+// kDefaultFadeWidth. An unknown side leaves the default and is not marked as set.
+static void LoadRegionFade(const std::wstring& blk, RegionFade& rf)
+{
+    if (blk.empty()) return;
+    rf.explicitConfig = true;
+    JLoadB(blk, L"enabled", rf.enabled);
+    JLoadF(blk, L"width",   rf.width);
+    auto sideStr = JGetVal(blk, L"side");
+    if      (sideStr == L"left")  { rf.side = FadeSide::Left;  rf.sideSet = true; }
+    else if (sideStr == L"right") { rf.side = FadeSide::Right; rf.sideSet = true; }
+    else if (sideStr == L"both")  { rf.side = FadeSide::Both;  rf.sideSet = true; }
 }
 
 static void LoadEffectsConfig(const std::wstring& blk, EffectsConfig& e) {
@@ -516,6 +540,8 @@ static void LoadEffectsConfig(const std::wstring& blk, EffectsConfig& e) {
             if (!ovObj.empty()) LoadRegionOverlay(ovObj, e.regionOverlays[kv.first]);
             auto shObj = JGetVal(kv.second, L"shadow");
             if (!shObj.empty()) LoadRegionShadow(shObj, e.regionShadows[kv.first]);
+            auto fdObj = JGetVal(kv.second, L"fade");
+            if (!fdObj.empty()) LoadRegionFade(fdObj, e.regionFades[kv.first]);
         }
     }
 
@@ -728,29 +754,32 @@ static ProfileLayout ParseLayoutNode(const std::wstring&        blk,
             ch.nested = std::make_unique<ProfileLayout>(std::move(sub));
         }
 
-        // Role-aware key → internal-storage mapping. Internal storage stays
-        // in main/cross-axis terms (size/flex/width/height/x/y/col/row);
-        // the parser does the role→axis translation per shape.
+        // Role-aware key → width / height. The file names sizes by the parent's direction
+        // (main: row_width / column_height or flex; cross: row_height / column_width;
+        // grid: cell_width / cell_height); in memory a child has a width and a height
+        // (AxisSize), each Fixed or Fill. An absent cross size is Fill.
         auto parseFloatKey = [&](const std::wstring& key,
                                  float& outVal, bool& outHas) {
             std::wstring s = JGetVal(cObj, key);
             outHas = !s.empty();
             if (outHas) outVal = wcstof(s.c_str(), nullptr);
         };
+        float mainPx = 0.0f, flex = 0.0f, crossW = 0.0f, crossH = 0.0f;
+        bool  hasMainPx = false, hasFlex = false, hasCrossW = false, hasCrossH = false;
 
         if (pl.type == LayoutType::Row) {
-            parseFloatKey(L"row_width",  ch.size,   ch.hasSize);
-            parseFloatKey(L"flex",       ch.flex,   ch.hasFlex);
-            parseFloatKey(L"row_height", ch.height, ch.hasHeight);
+            parseFloatKey(L"row_width",  mainPx, hasMainPx);
+            parseFloatKey(L"flex",       flex,   hasFlex);
+            parseFloatKey(L"row_height", crossH, hasCrossH);
         }
         else if (pl.type == LayoutType::Column) {
-            parseFloatKey(L"column_height", ch.size,  ch.hasSize);
-            parseFloatKey(L"flex",          ch.flex,  ch.hasFlex);
-            parseFloatKey(L"column_width",  ch.width, ch.hasWidth);
+            parseFloatKey(L"column_height", mainPx, hasMainPx);
+            parseFloatKey(L"flex",          flex,   hasFlex);
+            parseFloatKey(L"column_width",  crossW, hasCrossW);
         }
         else if (pl.type == LayoutType::Grid) {
-            parseFloatKey(L"cell_width",  ch.width,  ch.hasWidth);
-            parseFloatKey(L"cell_height", ch.height, ch.hasHeight);
+            parseFloatKey(L"cell_width",  crossW, hasCrossW);
+            parseFloatKey(L"cell_height", crossH, hasCrossH);
             JLoadI(cObj, L"colSpan", ch.colSpan);
             JLoadI(cObj, L"rowSpan", ch.rowSpan);
             if (ch.colSpan < 1) ch.colSpan = 1;
@@ -773,8 +802,8 @@ static ProfileLayout ParseLayoutNode(const std::wstring&        blk,
         // B: absolute branch retired with the layout type.
 
         // Range checks (post-role-aware-parse).
-        if (ch.hasWidth  && ch.width  < 0.0f) { fail(L"layout child width must be >= 0");  return pl; }
-        if (ch.hasHeight && ch.height < 0.0f) { fail(L"layout child height must be >= 0"); return pl; }
+        if (hasCrossW && crossW < 0.0f) { fail(L"layout child width must be >= 0");  return pl; }
+        if (hasCrossH && crossH < 0.0f) { fail(L"layout child height must be >= 0"); return pl; }
 
         // align — common across all shapes (the only multi-shape position-key).
         std::wstring alignStr = JGetVal(cObj, L"align");
@@ -791,24 +820,27 @@ static ProfileLayout ParseLayoutNode(const std::wstring&        blk,
         if (pl.type == LayoutType::Row || pl.type == LayoutType::Column) {
             const wchar_t* mainKey =
                 (pl.type == LayoutType::Row) ? L"row_width" : L"column_height";
-            if ( ch.hasSize &&  ch.hasFlex) {
+            if ( hasMainPx &&  hasFlex) {
                 std::wstring m = L"layout child has both '";
                 m += mainKey; m += L"' and 'flex' (use one)";
                 fail(m); return pl;
             }
-            if (!ch.hasSize && !ch.hasFlex) {
+            if (!hasMainPx && !hasFlex) {
                 std::wstring m = L"layout child requires '";
                 m += mainKey; m += L"' (px) or 'flex' (weight)";
                 fail(m); return pl;
             }
-            if (ch.hasSize && ch.size < 0.0f) {
+            if (hasMainPx && mainPx < 0.0f) {
                 std::wstring m = L"layout child '"; m += mainKey; m += L"' must be >= 0";
                 fail(m); return pl;
             }
-            if (ch.hasFlex && ch.flex < 0.0f) {
+            if (hasFlex && flex < 0.0f) {
                 fail(L"layout child 'flex' must be >= 0"); return pl;
             }
+            MainSize(ch, pl.type) = hasMainPx ? AxisSize::Fixed(mainPx) : AxisSize::Fill(flex);
         }
+        if (hasCrossW) ch.w = AxisSize::Fixed(crossW);
+        if (hasCrossH) ch.h = AxisSize::Fixed(crossH);
         if (pl.type == LayoutType::Grid) {
             if (ch.colSpan > pl.columns) {
                 fail(L"grid child colSpan exceeds 'columns'"); return pl;
@@ -1200,6 +1232,555 @@ static ProfileLayout ParseProfileLayout(const std::wstring&            blk,
     return pl;
 }
 
+enum class LayoutStatus { Valid, Failed, Manual };
+static LayoutStatus ClassifyLayout(const ProfileLayout& l);   // below, with the dump
+
+// ─── Layout format 2 ───────────────────────────────────────────────────────
+// A format 2 layout ("format": 2) stores the strip itself:
+//   "strip": { "width", "height", "direction", "gap", "padding", "items": [...] }
+// width / height: a number (px) or "fill" (the window size from config.json). direction:
+// "across" (default) or "stacked". gap / rowGap / columnGap and padding read as they did in
+// profile_layout. An item is exactly one of
+//   { "zone": id }
+//   { "widget": "brand" | "clock", ...its settings }   (strip items only, at either end)
+//   a container { "direction", "gap", "padding", "items" }
+//   a grid      { "columns", "rows", "gap", "padding", "items" }   (kept for old layouts)
+// and any item may carry "width" / "height" (a number = Fixed px, "fill" or { "fill": n } =
+// Fill; absent = "fill"), "margin" (a number or { "left", "right", "top", "bottom" }) and
+// "align"; a grid's items also "col" / "row" / "colSpan" / "rowSpan".
+//
+// In memory (DisplayProfile::strip / ::layout): the strip keeps the widget items and one
+// content item. The content item holds the layout's own root, which is either the strip's
+// only container item (that item's sizes go to the content item) or, for any other items,
+// a container with the strip's direction and gap holding them (and the strip's padding when
+// no widget is on the strip). A strip that holds no zone while the layout has zones is a
+// manual layout: the zones keep their own x / y / width / height.
+
+static const wchar_t* const kF2Across  = L"across";
+static const wchar_t* const kF2Stacked = L"stacked";
+
+// "width" / "height": a number (Fixed px), "fill", or { "fill": n }. False on anything else.
+static bool ParseSize2(const std::wstring& v, AxisSize& out)
+{
+    if (v == L"fill") { out = AxisSize::Fill(); return true; }
+    if (!v.empty() && v[0] == L'{') {
+        const std::wstring f = JGetVal(v, L"fill");
+        if (f.empty()) return false;
+        wchar_t* end = nullptr;
+        const float w = wcstof(f.c_str(), &end);
+        if (end == f.c_str() || w < 0.0f) return false;
+        out = AxisSize::Fill(w);
+        return true;
+    }
+    wchar_t* end = nullptr;
+    const float px = wcstof(v.c_str(), &end);
+    if (end == v.c_str() || px < 0.0f) return false;
+    out = AxisSize::Fixed(px);
+    return true;
+}
+
+// "margin": a number (every side) or { "left", "right", "top", "bottom" }. False when negative.
+static bool ParseMargin2(const std::wstring& v, LayoutMargin& m)
+{
+    if (!v.empty() && v[0] == L'{') {
+        JLoadF(v, L"left",   m.left);
+        JLoadF(v, L"right",  m.right);
+        JLoadF(v, L"top",    m.top);
+        JLoadF(v, L"bottom", m.bottom);
+    } else {
+        const float all = wcstof(v.c_str(), nullptr);
+        m.left = m.right = m.top = m.bottom = all;
+    }
+    return m.left >= 0.0f && m.right >= 0.0f && m.top >= 0.0f && m.bottom >= 0.0f;
+}
+
+// A container's own keys (direction or columns / rows, gaps, padding) into `pl`. `what`
+// names it in messages ("strip" / "container").
+static bool ParseContainerKeys2(const std::wstring& obj, ProfileLayout& pl, const std::wstring& what,
+                                const std::wstring& profileName, std::vector<std::wstring>& errs)
+{
+    auto fail = [&](const std::wstring& msg) { EmitLayoutError(errs, profileName, msg); return false; };
+    const std::wstring dir = JGetVal(obj, L"direction");
+    const bool grid = !JGetVal(obj, L"columns").empty() || !JGetVal(obj, L"rows").empty();
+    if (grid && !dir.empty()) return fail(what + L": use \"direction\" or \"columns\" / \"rows\", not both");
+    if (grid) {
+        pl.type = LayoutType::Grid;
+        JLoadI(obj, L"columns", pl.columns);
+        JLoadI(obj, L"rows",    pl.rows);
+        if (pl.columns <= 0 || pl.rows <= 0) return fail(L"grid layout requires positive 'columns' and 'rows'");
+    } else if (dir.empty() || dir == kF2Across) {
+        pl.type = LayoutType::Row;
+    } else if (dir == kF2Stacked) {
+        pl.type = LayoutType::Column;
+    } else {
+        return fail(what + L".direction must be 'across' or 'stacked'");
+    }
+    if (!JGetVal(obj, L"gap").empty()) {
+        int g = 0;
+        JLoadI(obj, L"gap", g);
+        pl.rowGap = pl.columnGap = g;
+    }
+    if (!JGetVal(obj, L"rowGap").empty())    JLoadI(obj, L"rowGap",    pl.rowGap);
+    if (!JGetVal(obj, L"columnGap").empty()) JLoadI(obj, L"columnGap", pl.columnGap);
+    if (pl.rowGap < 0 || pl.columnGap < 0) return fail(what + L" gaps must be >= 0");
+    const std::wstring padRaw = JGetVal(obj, L"padding");
+    if (!padRaw.empty()) {
+        if (padRaw[0] == L'{') {
+            int px = 0, py = 0;
+            JLoadI(padRaw, L"x", px);
+            JLoadI(padRaw, L"y", py);
+            pl.padLeft = pl.padRight = px;
+            pl.padTop  = pl.padBottom = py;
+            if (!JGetVal(padRaw, L"left"  ).empty()) JLoadI(padRaw, L"left",   pl.padLeft);
+            if (!JGetVal(padRaw, L"right" ).empty()) JLoadI(padRaw, L"right",  pl.padRight);
+            if (!JGetVal(padRaw, L"top"   ).empty()) JLoadI(padRaw, L"top",    pl.padTop);
+            if (!JGetVal(padRaw, L"bottom").empty()) JLoadI(padRaw, L"bottom", pl.padBottom);
+        } else {
+            pl.padLeft = pl.padRight = pl.padTop = pl.padBottom = (int)wcstol(padRaw.c_str(), nullptr, 10);
+        }
+        if (pl.padLeft < 0 || pl.padRight < 0 || pl.padTop < 0 || pl.padBottom < 0)
+            return fail(what + L".padding values must be >= 0");
+    }
+    return true;
+}
+
+static bool ParseItems2(const std::wstring& obj, ProfileLayout& pl, const std::wstring& what,
+                        const std::wstring& profileName, std::vector<std::wstring>& errs,
+                        int depth, bool stripItems);
+
+static bool IsWidgetSettingKey2(const std::wstring& k, StripWidget w)
+{
+    if (k == L"gap" || k == L"padding" || k == L"alignment" || k == L"color") return true;
+    if (w == StripWidget::Brand) return k == L"text" || k == L"image";
+    return k == L"hours" || k == L"seconds";
+}
+
+// The error for a brand or clock item anywhere but the strip's ends (a current limit):
+// "The clock is in the middle of the strip. For now the brand and the clock can only sit
+// at the start or the end of the strip."
+static std::wstring WidgetNotAtEndMessage(StripWidget w, const wchar_t* where)
+{
+    return std::wstring(w == StripWidget::Brand ? L"The brand" : L"The clock") + L" is " + where +
+           L". For now the brand and the clock can only sit at the start or the end of the strip.";
+}
+
+// One item into `ch` (its settings, for a widget, are read by the strip). `parentType` is
+// the container it sits in.
+static bool ParseItem2(const std::wstring& obj, LayoutType parentType, LayoutChild& ch,
+                       const std::wstring& profileName, std::vector<std::wstring>& errs,
+                       int depth, bool stripItem)
+{
+    auto fail = [&](const std::wstring& msg) { EmitLayoutError(errs, profileName, msg); return false; };
+    if (obj.empty() || obj[0] != L'{') return fail(L"each item must be an object");
+    const std::wstring zone   = JGetVal(obj, L"zone");
+    const std::wstring widget = JGetVal(obj, L"widget");
+    const bool container = !JGetVal(obj, L"items").empty();
+    if ((!zone.empty()) + (!widget.empty()) + (int)container != 1)
+        return fail(L"an item needs exactly one of \"zone\", \"widget\" or \"items\"");
+    if (!widget.empty()) {
+        if      (widget == L"brand") ch.widget = StripWidget::Brand;
+        else if (widget == L"clock") ch.widget = StripWidget::Clock;
+        else return fail(L"\"widget\" must be 'brand' or 'clock'");
+        if (!stripItem) return fail(WidgetNotAtEndMessage(ch.widget, L"inside a group"));
+    }
+    const bool inGrid = parentType == LayoutType::Grid;
+    for (const auto& [k, v] : JObjectEntries(obj)) {
+        (void)v;
+        bool ok = k == L"width" || k == L"height" || k == L"margin" || k == L"align";
+        if (inGrid) ok = ok || k == L"col" || k == L"row" || k == L"colSpan" || k == L"rowSpan";
+        if (!zone.empty())   ok = ok || k == L"zone";
+        if (!widget.empty()) ok = ok || k == L"widget" || IsWidgetSettingKey2(k, ch.widget);
+        if (container)
+            ok = ok || k == L"items" || k == L"direction" || k == L"columns" || k == L"rows" ||
+                 k == L"gap" || k == L"rowGap" || k == L"columnGap" || k == L"padding";
+        if (!ok) return fail(L"item has key '" + k + L"' that it can't take");
+    }
+    const std::wstring wv = JGetVal(obj, L"width"), hv = JGetVal(obj, L"height");
+    if (!wv.empty() && !ParseSize2(wv, ch.w))
+        return fail(L"\"width\" must be a number, \"fill\" or { \"fill\": n }");
+    if (!hv.empty() && !ParseSize2(hv, ch.h))
+        return fail(L"\"height\" must be a number, \"fill\" or { \"fill\": n }");
+    const std::wstring mv = JGetVal(obj, L"margin");
+    if (!mv.empty() && !ParseMargin2(mv, ch.margin)) return fail(L"\"margin\" values must be >= 0");
+    const std::wstring av = JGetVal(obj, L"align");
+    if (!av.empty()) {
+        if      (av == L"start")  ch.align = LayoutAlign::Start;
+        else if (av == L"center") ch.align = LayoutAlign::Center;
+        else if (av == L"end")    ch.align = LayoutAlign::End;
+        else return fail(L"item 'align' must be 'start', 'center', or 'end'");
+    }
+    if (inGrid) {
+        JLoadI(obj, L"colSpan", ch.colSpan);
+        JLoadI(obj, L"rowSpan", ch.rowSpan);
+        if (ch.colSpan < 1) ch.colSpan = 1;
+        if (ch.rowSpan < 1) ch.rowSpan = 1;
+        const std::wstring colStr = JGetVal(obj, L"col"), rowStr = JGetVal(obj, L"row");
+        ch.hasCol = !colStr.empty();
+        ch.hasRow = !rowStr.empty();
+        if (ch.hasCol) ch.col = (int)wcstol(colStr.c_str(), nullptr, 10);
+        if (ch.hasRow) ch.row = (int)wcstol(rowStr.c_str(), nullptr, 10);
+        if (ch.hasCol != ch.hasRow)
+            return fail(L"grid child needs both 'col' and 'row' or neither (no partial explicit placement)");
+        if (ch.hasCol && (ch.col < 0 || ch.row < 0)) return fail(L"grid child 'col' / 'row' must be >= 0");
+    }
+    if (!zone.empty()) ch.zoneId = zone;
+    if (container) {
+        auto sub = std::make_unique<ProfileLayout>();
+        if (!ParseContainerKeys2(obj, *sub, L"container", profileName, errs)) return false;
+        if (!ParseItems2(obj, *sub, L"container", profileName, errs, depth + 1, false)) return false;
+        ch.nested = std::move(sub);
+    }
+    return true;
+}
+
+// A container's "items" into pl.children, with the grid checks format 1 makes.
+static bool ParseItems2(const std::wstring& obj, ProfileLayout& pl, const std::wstring& what,
+                        const std::wstring& profileName, std::vector<std::wstring>& errs,
+                        int depth, bool stripItems)
+{
+    if (depth > kMaxLayoutDepth) {
+        wchar_t m[256];
+        swprintf_s(m, L"strip: nesting depth %d exceeds limit (%d)", depth, kMaxLayoutDepth);
+        EmitLayoutError(errs, profileName, m);
+        return false;
+    }
+    const std::wstring arr = JGetVal(obj, L"items");
+    if (arr.empty() || arr[0] != L'[') {
+        EmitLayoutError(errs, profileName, what + L" needs \"items\": [ ... ]");
+        return false;
+    }
+    for (const std::wstring& itemObj : JArrayElems(arr)) {
+        LayoutChild ch;
+        if (!ParseItem2(itemObj, pl.type, ch, profileName, errs, depth, stripItems)) return false;
+        if (pl.type == LayoutType::Grid) {
+            auto fail = [&](const wchar_t* msg) { EmitLayoutError(errs, profileName, msg); return false; };
+            if (ch.colSpan > pl.columns) return fail(L"grid child colSpan exceeds 'columns'");
+            if (ch.rowSpan > pl.rows)    return fail(L"grid child rowSpan exceeds 'rows'");
+            if (ch.hasCol && ch.col + ch.colSpan > pl.columns)
+                return fail(L"grid child explicit 'col' + colSpan exceeds 'columns'");
+            if (ch.hasCol && ch.row + ch.rowSpan > pl.rows)
+                return fail(L"grid child explicit 'row' + rowSpan exceeds 'rows'");
+        }
+        pl.children.push_back(std::move(ch));
+    }
+    return true;
+}
+
+// A widget item's settings onto the profile ("gap", and the brand's or clock's own).
+static void ReadWidgetSettings2(const std::wstring& obj, StripWidget w, DisplayProfile& p)
+{
+    const std::wstring gap = JGetVal(obj, L"gap");
+    const std::wstring color = JGetVal(obj, L"color");
+    if (w == StripWidget::Brand) {
+        BrandChromeDetails& b = p.brandChrome;
+        if (!gap.empty()) { p.hasBrandGap = true; JLoadF(obj, L"gap", p.brandGap); }
+        if (!color.empty()) { b.colorSet = true; b.color = ParseColorSpec(color); }
+        JLoadS(obj, L"text", b.text);
+        LoadPaddingLR(JGetVal(obj, L"padding"), b.padding);
+        LoadAlignmentField(obj, L"alignment", b.alignment);
+        const std::wstring img = JGetVal(obj, L"image");
+        if (!img.empty()) {
+            JLoadS(img, L"path",  b.image.path);
+            JLoadF(img, L"width", b.image.width);
+            LoadAlignmentField(img, L"alignment", b.image.alignment);
+        }
+    } else {
+        ClockChromeDetails& c = p.clockChrome;
+        if (!gap.empty()) { p.hasClockGap = true; JLoadF(obj, L"gap", p.clockGap); }
+        if (!color.empty()) { c.colorSet = true; c.color = ParseColorSpec(color); }
+        LoadPaddingLR(JGetVal(obj, L"padding"), c.padding);
+        LoadAlignmentField(obj, L"alignment", c.alignment);
+        if (!JGetVal(obj, L"hours").empty()) {
+            float h = 12.0f;
+            JLoadF(obj, L"hours", h);
+            c.hoursSet = true;
+            c.hours = (h >= 23.5f) ? 24 : 12;   // anything but 24 reads as 12
+        }
+        if (!JGetVal(obj, L"seconds").empty()) {
+            c.secondsSet = true;
+            JLoadB(obj, L"seconds", c.seconds);
+        }
+    }
+}
+
+static void CollectLeafZones(const ProfileLayout& pl, int& count)
+{
+    for (const LayoutChild& c : pl.children) {
+        if (c.nested) CollectLeafZones(*c.nested, count);
+        else if (!c.zoneId.empty()) ++count;
+    }
+}
+
+// The strip of a format 2 file into p.strip and p.layout. On any error the layout is FAILED
+// (its errors listed, the strip's text kept to be written back as it was) and the strip keeps
+// only the widget items it could read, so the brand and clock still draw.
+static void LoadStripFormat2(const std::wstring& src, DisplayProfile& p)
+{
+    p.strip = ProfileLayout{};
+    p.strip.type = LayoutType::Row;
+    p.layout = ProfileLayout{};
+    const std::wstring blk = JGetVal(src, L"strip");
+    LayoutChild contentItem;
+    contentItem.stripContent = true;
+    if (blk.empty()) {   // no strip: a manual layout with no brand or clock
+        p.strip.children.push_back(std::move(contentItem));
+        return;
+    }
+
+    std::vector<std::wstring> errs;
+    auto failAll = [&]() {
+        p.layout = ProfileLayout{};
+        p.layout.hadBlock     = true;
+        p.layout.validateOk   = false;
+        p.layout.type         = LayoutType::Unset;
+        p.layout.errors       = std::move(errs);
+        p.layout.failedSource = blk;
+        // Best effort: the widget items at the strip's top level, around the content item.
+        p.strip = ProfileLayout{};
+        p.strip.type = LayoutType::Row;
+        bool contentPlaced = false;
+        std::vector<std::wstring> ignored;
+        for (const std::wstring& itemObj : JArrayElems(JGetVal(blk, L"items"))) {
+            LayoutChild ch;
+            if (JGetVal(itemObj, L"widget").empty() ||
+                !ParseItem2(itemObj, LayoutType::Row, ch, p.name, ignored, 0, true)) {
+                if (!contentPlaced) { p.strip.children.push_back(std::move(contentItem)); contentPlaced = true; }
+                continue;
+            }
+            if (FindStripWidget(p, ch.widget)) continue;
+            ReadWidgetSettings2(itemObj, ch.widget, p);
+            (ch.widget == StripWidget::Brand ? p.brandChrome.side : p.clockChrome.side) =
+                contentPlaced ? WidgetSide::Right : WidgetSide::Left;
+            ch.h = AxisSize::Fill();
+            p.strip.children.push_back(std::move(ch));
+        }
+        if (!contentPlaced) p.strip.children.push_back(std::move(contentItem));
+    };
+
+    const std::wstring wv = JGetVal(blk, L"width"), hv = JGetVal(blk, L"height");
+    AxisSize sw, sh;
+    if ((!wv.empty() && !ParseSize2(wv, sw)) || (!hv.empty() && !ParseSize2(hv, sh))) {
+        EmitLayoutError(errs, p.name, L"strip width / height must be a number or \"fill\"");
+        failAll();
+        return;
+    }
+    p.containerWidth  = sw.IsFixed() ? sw.value : 0.0f;
+    p.containerHeight = sh.IsFixed() ? sh.value : 0.0f;
+
+    ProfileLayout all;
+    if (!ParseContainerKeys2(blk, all, L"strip", p.name, errs) ||
+        !ParseItems2(blk, all, L"strip", p.name, errs, 0, true)) {
+        failAll();
+        return;
+    }
+    if (all.type == LayoutType::Grid) {
+        EmitLayoutError(errs, p.name, L"the strip can't be a grid (put the grid in its items)");
+        failAll();
+        return;
+    }
+
+    // The widgets: at most one each, at the start or the end of the items.
+    const std::vector<std::wstring> itemObjs = JArrayElems(JGetVal(blk, L"items"));
+    const size_t n = all.children.size();
+    size_t lead = 0, trail = 0;
+    while (lead < n && all.children[lead].widget != StripWidget::None) ++lead;
+    while (trail < n - lead && all.children[n - 1 - trail].widget != StripWidget::None) ++trail;
+    bool brandSeen = false, clockSeen = false;
+    for (size_t i = 0; i < n; ++i) {
+        const StripWidget w = all.children[i].widget;
+        if (w == StripWidget::None) continue;
+        if (i >= lead && i < n - trail) {
+            EmitLayoutError(errs, p.name, WidgetNotAtEndMessage(w, L"in the middle of the strip"));
+            failAll();
+            return;
+        }
+        bool& seen = (w == StripWidget::Brand) ? brandSeen : clockSeen;
+        if (seen) {
+            EmitLayoutError(errs, p.name, L"the strip has the same widget twice");
+            failAll();
+            return;
+        }
+        seen = true;
+        ReadWidgetSettings2(itemObjs[i], w, p);
+        (w == StripWidget::Brand ? p.brandChrome.side : p.clockChrome.side) =
+            (i < lead) ? WidgetSide::Left : WidgetSide::Right;
+    }
+    const bool widgets = lead + trail > 0;
+
+    // The layout's own root and the content item that holds it.
+    ProfileLayout& S = p.strip;
+    S.type      = all.type;
+    S.rowGap    = all.rowGap;
+    S.columnGap = all.columnGap;
+    const size_t mid = n - lead - trail;
+    if (mid == 1 && all.children[lead].nested) {
+        LayoutChild& only = all.children[lead];
+        p.layout = std::move(*only.nested);
+        contentItem.w      = only.w;
+        contentItem.h      = only.h;
+        contentItem.margin = only.margin;
+        contentItem.align  = only.align;
+        S.padLeft = all.padLeft; S.padRight = all.padRight; S.padTop = all.padTop; S.padBottom = all.padBottom;
+    } else {
+        ProfileLayout& L = p.layout;
+        L.type      = all.type;
+        L.rowGap    = all.rowGap;
+        L.columnGap = all.columnGap;
+        ProfileLayout& padded = widgets ? S : L;   // the root takes the padding when alone
+        padded.padLeft = all.padLeft; padded.padRight = all.padRight;
+        padded.padTop  = all.padTop;  padded.padBottom = all.padBottom;
+        for (size_t i = lead; i < lead + mid; ++i) L.children.push_back(std::move(all.children[i]));
+    }
+    for (size_t i = 0; i < lead; ++i) S.children.push_back(std::move(all.children[i]));
+    S.children.push_back(std::move(contentItem));
+    for (size_t i = n - trail; i < n; ++i) S.children.push_back(std::move(all.children[i]));
+
+    // No zone in the strip while the layout has zones: manual (the zones keep their coords).
+    int leaves = 0;
+    CollectLeafZones(p.layout, leaves);
+    if (leaves == 0 && !p.zones.empty()) {
+        p.layout = ProfileLayout{};
+        return;
+    }
+
+    ProfileLayout& L = p.layout;
+    L.hadBlock = true;
+    std::vector<std::wstring> leafIds;
+    const bool leavesOk = CollectAndValidateLeaves(L, p.zones, p.name, leafIds, errs);
+    const bool gridsOk  = ValidateGridPlacements(L, p.name, errs);
+    bool closureOk = true;
+    if (leavesOk) {
+        for (const auto& z : p.zones) {
+            bool referenced = false;
+            for (const auto& id : leafIds) if (id == z.id) { referenced = true; break; }
+            wchar_t m[256];
+            if (!referenced) {
+                _snwprintf_s(m, _TRUNCATE, L"zone '%ls' is not in the strip (every zone needs a place)", z.id.c_str());
+                EmitLayoutError(errs, p.name, m);
+                closureOk = false;
+            }
+            if (z._hasAuthoredCoords) {
+                _snwprintf_s(m, _TRUNCATE, L"zone '%ls' has both layout-managed geometry and manual x/y/width/height",
+                             z.id.c_str());
+                EmitLayoutError(errs, p.name, m);
+                closureOk = false;
+            }
+        }
+    }
+    if (!leavesOk || !gridsOk || !closureOk) { failAll(); return; }
+    L.errors = std::move(errs);
+}
+
+// ─── Format 1 → the stored strip (once, on load) ───────────────────────────
+// A format 1 file keeps the brand and clock outside the layout tree: brand.width /
+// clock.width (0 = the template's), chrome.<w>.visible and its rect, brand_chrome.side /
+// clock_chrome.side. They become the strip's items, at their ends, brand outside when both
+// share an end, each Fixed at its width and Fill in height (a chrome rect's height and y: a
+// Fixed height and a top margin). Between them sits the content item, Fill, holding the
+// profile_layout root. A chrome rect's x becomes a margin on its outer side, so the item
+// lands where the rect is (the right end measured on the artboard: container_width, else the
+// window width from config.json). With no widget a row or column root gives the strip its
+// direction. The older brand shadow and clock fade keys become effects.regions.brand.shadow
+// and effects.regions.clock.fade when the layout has none, so the strip looks the same.
+static void MigrateFormat1Strip(DisplayProfile& p, const ChromeConfig& chrome,
+                                float brandWidthKey, float clockWidthKey)
+{
+    ProfileLayout& s = p.strip;
+    s = ProfileLayout{};
+    s.type = LayoutType::Row;
+
+    auto resolveW = [&](const ChromeRegion& r, float key, float templateW) {
+        float w;
+        if (chrome.present && !r.visible)      w = 0.0f;
+        else if (chrome.present && r.hasRect)  w = r.width;
+        else                                   w = (key > 0.0f) ? key : templateW;
+        return std::round(std::max(0.0f, w));   // widget edges are whole pixels
+    };
+    const float brandW  = resolveW(chrome.brand, brandWidthKey, g_cfg.layout.brand.width);
+    const float clockW  = resolveW(chrome.clock, clockWidthKey, g_cfg.layout.clock.width);
+    const bool  brandOn = brandW > 0.0f;
+    const bool  clockOn = clockW > 0.0f;
+    const bool  brandLeft = p.brandChrome.side == WidgetSide::Left;
+    const bool  clockLeft = p.clockChrome.side == WidgetSide::Left;
+    const float artW = (p.containerWidth > 0.0f) ? p.containerWidth : g_cfg.runtimeWindow.width;
+
+    auto widgetItem = [&](StripWidget k, float width, const ChromeRegion& r) {
+        LayoutChild c;
+        c.widget = k;
+        c.w      = AxisSize::Fixed(width);
+        c.h      = AxisSize::Fill();
+        if (chrome.present && r.hasRect) {
+            c.h = AxisSize::Fixed(std::max(0.0f, r.height));
+            c.margin.top = std::max(0.0f, r.y);
+        }
+        return c;
+    };
+    float leftReach = 0.0f;
+    auto addLeft = [&](StripWidget k, float width, const ChromeRegion& r) {
+        LayoutChild c = widgetItem(k, width, r);
+        if (chrome.present && r.hasRect) c.margin.left = std::max(0.0f, std::round(r.x) - leftReach);
+        leftReach += c.margin.left + width;
+        s.children.push_back(std::move(c));
+    };
+    if (brandOn && brandLeft) addLeft(StripWidget::Brand, brandW, chrome.brand);
+    if (clockOn && clockLeft) addLeft(StripWidget::Clock, clockW, chrome.clock);
+
+    LayoutChild content;
+    content.stripContent = true;   // w and h Fill
+    s.children.push_back(std::move(content));
+
+    float rightReach = 0.0f;
+    auto rightItem = [&](StripWidget k, float width, const ChromeRegion& r) {
+        LayoutChild c = widgetItem(k, width, r);
+        if (chrome.present && r.hasRect)
+            c.margin.right = std::max(0.0f, artW - rightReach - (std::round(r.x) + width));
+        rightReach += c.margin.right + width;
+        return c;
+    };
+    LayoutChild brandR, clockR;
+    if (brandOn && !brandLeft) brandR = rightItem(StripWidget::Brand, brandW, chrome.brand);
+    if (clockOn && !clockLeft) clockR = rightItem(StripWidget::Clock, clockW, chrome.clock);
+    if (clockOn && !clockLeft) s.children.push_back(std::move(clockR));
+    if (brandOn && !brandLeft) s.children.push_back(std::move(brandR));
+
+    if (!brandOn && !clockOn && IsLinearLayout(p.layout.type)) s.type = p.layout.type;
+    p.stripGroupedOnLoad = ClassifyLayout(p.layout) == LayoutStatus::Valid &&
+                           !LayoutCompile::RootJoinsStrip(p);
+
+    // The older shadow and fade keys, into effects.regions (only where the layout set none).
+    const bool brandKey = p.effects && p.effects->regionShadows.count(L"brand") &&
+                          p.effects->regionShadows.at(L"brand").explicitConfig;
+    const bool clockKey = p.effects && p.effects->regionFades.count(L"clock") &&
+                          p.effects->regionFades.at(L"clock").explicitConfig;
+    if ((brandOn && !brandKey) || (clockOn && !clockKey)) {
+        // A layout with no effects of its own drew with the template's; it keeps them.
+        if (!p.effects) p.effects = std::make_unique<EffectsConfig>(g_cfg.effects);
+        if (brandOn && !brandKey) {
+            const ChromeRegion& cb = chrome.brand;
+            const bool authored = chrome.present && cb.dropShadow_explicit;
+            RegionShadow sh;
+            sh.explicitConfig = true;
+            sh.width   = (authored && cb.dropShadow_width > 0.0f) ? cb.dropShadow_width : p.brandChrome.shadowWidth;
+            sh.alpha   = (authored && cb.dropShadow_alpha > 0.0f) ? cb.dropShadow_alpha
+                                                                  : LayoutCompile::kBrandShadowCarryAlpha;
+            sh.enabled = sh.width > 0.0f;
+            sh.side    = brandLeft ? ShadowSide::Right : ShadowSide::Left;   // toward the content
+            p.effects->regionShadows[L"brand"] = sh;
+        }
+        if (clockOn && !clockKey) {
+            const ChromeRegion& cc = chrome.clock;
+            const bool authored = chrome.present && cc.clockFade_explicit;
+            RegionFade f;
+            f.explicitConfig = true;
+            f.width   = (authored && cc.clockFade_width > 0.0f) ? cc.clockFade_width : p.clockChrome.fadeWidth;
+            f.enabled = f.width > 0.0f;
+            p.effects->regionFades[L"clock"] = f;
+        }
+    }
+    p.brandChrome.shadowWidth = BrandChromeDetails{}.shadowWidth;
+    p.clockChrome.fadeWidth   = ClockChromeDetails{}.fadeWidth;
+}
+
 AppConfig LoadAppConfig(const wchar_t* path)
 {
     AppConfig cfg;  // defaults from struct initializers
@@ -1296,7 +1877,6 @@ std::wstring FmtFloat3(float v) {
 //   • manual → no profile_layout JSON authored; profile uses manual coords
 // The dump's `mode:` field maps these three states 1:1; the overlay banner only triggers on
 // `failed` or when warnings exist.
-enum class LayoutStatus { Valid, Failed, Manual };
 static LayoutStatus ClassifyLayout(const ProfileLayout& l) {
     if (l.hadBlock && (!l.validateOk || l.type == LayoutType::Unset)) return LayoutStatus::Failed;
     if (l.hadBlock && l.validateOk && l.type != LayoutType::Unset)    return LayoutStatus::Valid;
@@ -1508,8 +2088,12 @@ static void DumpProfileToStream(std::wostringstream& os, DisplayProfile& p,
     // Debug rects — compile order. Each line is self-describing; "container"
     // and "leaf" tags split the two record kinds. Inner rect omitted when ==
     // outer (no padding), to keep diffs concentrated on what actually changed.
-    for (size_t i = 0; i < p.debugRects.size(); ++i) {
-        const auto& d = p.debugRects[i];
+    // A compiled layout prints the whole tree, rooted at the strip (its brand and clock
+    // leaves say widget=); manual and failed layouts print what the editor holds.
+    const std::vector<LayoutDebugRect>& rects =
+        (st == LayoutStatus::Valid) ? p.stripRects : p.debugRects;
+    for (size_t i = 0; i < rects.size(); ++i) {
+        const auto& d = rects[i];
         os << L"debug " << (int)i;
         if (d.isContainer) {
             os << L": container " << LayoutTypeStr(d.type)
@@ -1540,9 +2124,12 @@ static void DumpProfileToStream(std::wostringstream& os, DisplayProfile& p,
         } else {
             os << L": leaf"
                << L" d=" << d.depth
-               << L" parent=" << d.parentIdx
-               << L" zone=" << (d.zoneId.empty() ? L"?" : d.zoneId)
-               << L" outer=" << FmtFloat3(d.outerX) << L"," << FmtFloat3(d.outerY)
+               << L" parent=" << d.parentIdx;
+            if (d.widget != StripWidget::None)
+                os << L" widget=" << (d.widget == StripWidget::Brand ? L"brand" : L"clock");
+            else
+                os << L" zone=" << (d.zoneId.empty() ? L"?" : d.zoneId);
+            os << L" outer=" << FmtFloat3(d.outerX) << L"," << FmtFloat3(d.outerY)
                << L"," << FmtFloat3(d.outerW) << L"," << FmtFloat3(d.outerH);
             if (d.gridCol >= 0) {
                 os << L" cell=" << d.gridCol << L"," << d.gridRow
@@ -1721,17 +2308,12 @@ UserSettings LoadUserSettings(const wchar_t* path, bool* outFileExists)
     JLoadI(vpPosBlk,  L"y",      s.editor.viewport.position.y);
     JLoadI(vpSizeBlk, L"width",  s.editor.viewport.size.width);
     JLoadI(vpSizeBlk, L"height", s.editor.viewport.size.height);
-    // dock window user-state. Missing block (legacy settings.json predating this slice) →
-    // all-zero defaults; Editor_DockWindow_Open's size==(0,0) sentinel detects first-run
-    // and degrades cleanly to the centered 720x520 default.
-    auto dockBlk      = JGetVal(src,     L"dock");
-    auto dockPosBlk   = JGetVal(dockBlk, L"position");
-    auto dockSizeBlk  = JGetVal(dockBlk, L"size");
-    JLoadI(dockPosBlk,  L"x",         s.dock.position.x);
-    JLoadI(dockPosBlk,  L"y",         s.dock.position.y);
-    JLoadI(dockSizeBlk, L"width",     s.dock.size.width);
-    JLoadI(dockSizeBlk, L"height",    s.dock.size.height);
-    JLoadB(dockBlk,     L"maximized", s.dock.maximized);
+    // Inspector cards the user opened or closed: "cards_open": { "<key>": true|false }.
+    for (const auto& kv : JObjectEntries(JGetVal(edBlk, L"cards_open"))) {
+        if (kv.first.empty()) continue;
+        if (kv.second == L"true")  s.editor.cardsOpen[kv.first] = true;
+        if (kv.second == L"false") s.editor.cardsOpen[kv.first] = false;
+    }
     JLoadS(src,     L"profile",       s.profile);
     return s;
 }
@@ -1768,17 +2350,20 @@ void SaveUserSettings(const wchar_t* path, const UserSettings& s)
         <<                   ", \"y\": " << s.editor.viewport.position.y << " },\n";
     out << "      \"size\":     { \"width\": " << s.editor.viewport.size.width
         <<                    ", \"height\": " << s.editor.viewport.size.height << " }\n";
-    out << "    }\n";
-    out << "  },\n";
-    // dock window user-state. Emitted unconditionally so missing-block (legacy
-    // settings.json) round-trips into the new schema on first save. Mirrors the editor
-    // viewport block above.
-    out << "  \"dock\": {\n";
-    out << "    \"position\":  { \"x\": " << s.dock.position.x
-        <<                   ", \"y\": " << s.dock.position.y << " },\n";
-    out << "    \"size\":      { \"width\": " << s.dock.size.width
-        <<                    ", \"height\": " << s.dock.size.height << " },\n";
-    out << "    \"maximized\": " << (s.dock.maximized ? "true" : "false") << "\n";
+    out << "    },\n";
+    out << "    \"cards_open\": {";
+    {
+        bool first = true;
+        for (const auto& kv : s.editor.cardsOpen) {
+            std::string key;   // card keys are ASCII ("source", "effects.overlay")
+            for (wchar_t ch : kv.first)
+                if (ch >= 0x20 && ch < 0x7F && ch != L'"' && ch != L'\\') key += (char)ch;
+            out << (first ? " " : ", ") << "\"" << key << "\": "
+                << (kv.second ? "true" : "false");
+            first = false;
+        }
+        out << (first ? "}" : " }") << "\n";
+    }
     out << "  },\n";
     out << "  \"profile\": \"" << Utf8FromW(s.profile) << "\"\n";
     out << "}\n";
@@ -1909,22 +2494,19 @@ bool ProfileLayoutEqual(const ProfileLayout& a, const ProfileLayout& b);
 
 bool LayoutChildEqual(const LayoutChild& a, const LayoutChild& b) {
     if (a.zoneId    != b.zoneId)    return false;
-    if (a.size      != b.size)      return false;
-    if (a.flex      != b.flex)      return false;
-    if (a.hasSize   != b.hasSize)   return false;
-    if (a.hasFlex   != b.hasFlex)   return false;
+    if (a.w         != b.w)         return false;
+    if (a.h         != b.h)         return false;
+    if (a.margin    != b.margin)    return false;
     if (a.colSpan   != b.colSpan)   return false;
     if (a.rowSpan   != b.rowSpan)   return false;
-    if (a.width     != b.width)     return false;
-    if (a.height    != b.height)    return false;
-    if (a.hasWidth  != b.hasWidth)  return false;
-    if (a.hasHeight != b.hasHeight) return false;
     // B: x/y/hasX/hasY retired with LayoutChild's absolute positional fields.
     if (a.align     != b.align)     return false;
     if (a.col       != b.col)       return false;
     if (a.row       != b.row)       return false;
     if (a.hasCol    != b.hasCol)    return false;
     if (a.hasRow    != b.hasRow)    return false;
+    if (a.widget       != b.widget)       return false;
+    if (a.stripContent != b.stripContent) return false;
     if ((a.nested == nullptr) != (b.nested == nullptr)) return false;
     if (a.nested && b.nested && !ProfileLayoutEqual(*a.nested, *b.nested)) return false;
     return true;
@@ -1944,30 +2526,6 @@ bool ProfileLayoutEqual(const ProfileLayout& a, const ProfileLayout& b) {
     if (a.children.size() != b.children.size()) return false;
     for (size_t i = 0; i < a.children.size(); ++i)
         if (!LayoutChildEqual(a.children[i], b.children[i])) return false;
-    return true;
-}
-
-bool ChromeRegionEqual(const ChromeRegion& a, const ChromeRegion& b) {
-    if (a.hasRect             != b.hasRect)             return false;
-    if (a.x                   != b.x)                   return false;
-    if (a.y                   != b.y)                   return false;
-    if (a.width               != b.width)               return false;
-    if (a.height              != b.height)              return false;
-    if (a.visible             != b.visible)             return false;
-    if (a.hasBackground       != b.hasBackground)       return false;
-    if (a.hasBackground && !ColorSpecEqual(a.background, b.background)) return false;
-    if (a.dropShadow_explicit != b.dropShadow_explicit) return false;
-    if (a.dropShadow_width    != b.dropShadow_width)    return false;
-    if (a.dropShadow_alpha    != b.dropShadow_alpha)    return false;
-    if (a.clockFade_explicit  != b.clockFade_explicit)  return false;
-    if (a.clockFade_width     != b.clockFade_width)     return false;
-    return true;
-}
-
-bool ChromeConfigEqual(const ChromeConfig& a, const ChromeConfig& b) {
-    if (a.present != b.present) return false;
-    if (!ChromeRegionEqual(a.brand, b.brand)) return false;
-    if (!ChromeRegionEqual(a.clock, b.clock)) return false;
     return true;
 }
 
@@ -2017,14 +2575,22 @@ bool BrandImageEqual(const BrandImage& a, const BrandImage& b) {
 }
 bool BrandChromeDetailsEqual(const BrandChromeDetails& a, const BrandChromeDetails& b) {
     return BrandImageEqual(a.image, b.image)    &&
+           a.text        == b.text              &&
            PaddingLREqual(a.padding, b.padding) &&
            a.alignment   == b.alignment         &&
-           a.shadowWidth == b.shadowWidth;
+           a.shadowWidth == b.shadowWidth       &&
+           a.side        == b.side              &&
+           a.colorSet    == b.colorSet          &&
+           (!a.colorSet || ColorSpecEqual(a.color, b.color));
 }
 bool ClockChromeDetailsEqual(const ClockChromeDetails& a, const ClockChromeDetails& b) {
     return PaddingLREqual(a.padding, b.padding) &&
-           a.alignment == b.alignment           &&
-           a.fadeWidth == b.fadeWidth;
+           a.alignment  == b.alignment          &&
+           a.fadeWidth  == b.fadeWidth          &&
+           a.side       == b.side                &&
+           a.hoursSet   == b.hoursSet   && a.hours   == b.hours   &&
+           a.secondsSet == b.secondsSet && a.seconds == b.seconds &&
+           a.colorSet   == b.colorSet   && (!a.colorSet || ColorSpecEqual(a.color, b.color));
 }
 
 bool BadgeTextShadowEqual(const BadgeTextShadow& a, const BadgeTextShadow& b) {
@@ -2033,7 +2599,8 @@ bool BadgeTextShadowEqual(const BadgeTextShadow& a, const BadgeTextShadow& b) {
 }
 bool RegionBackgroundEqual(const RegionBackground& a, const RegionBackground& b) {
     return a.explicitConfig == b.explicitConfig && a.enabled == b.enabled &&
-           ColorSpecEqual(a.gradient, b.gradient);
+           ColorSpecEqual(a.gradient, b.gradient) &&
+           a.fadeEdge == b.fadeEdge && a.fadeWidth == b.fadeWidth;
 }
 bool RegionOverlayEqual(const RegionOverlay& a, const RegionOverlay& b) {
     return a.explicitConfig == b.explicitConfig && a.enabled == b.enabled &&
@@ -2045,6 +2612,10 @@ bool RegionOverlayEqual(const RegionOverlay& a, const RegionOverlay& b) {
 bool RegionShadowEqual(const RegionShadow& a, const RegionShadow& b) {
     return a.explicitConfig == b.explicitConfig && a.enabled == b.enabled &&
            a.side  == b.side  && a.width == b.width && a.alpha == b.alpha;
+}
+bool RegionFadeEqual(const RegionFade& a, const RegionFade& b) {
+    return a.explicitConfig == b.explicitConfig && a.enabled == b.enabled &&
+           a.side == b.side && a.sideSet == b.sideSet && a.width == b.width;
 }
 bool TransitionBlendEqual(const TransitionBlend& a, const TransitionBlend& b) {
     return a.explicitConfig == b.explicitConfig && a.enabled == b.enabled &&
@@ -2067,6 +2638,7 @@ bool EffectsConfigEqual(const EffectsConfig& a, const EffectsConfig& b) {
     if (!OrderedMapEqual(a.regionBackgrounds, b.regionBackgrounds, RegionBackgroundEqual))    return false;
     if (!OrderedMapEqual(a.regionOverlays,    b.regionOverlays,    RegionOverlayEqual))       return false;
     if (!OrderedMapEqual(a.regionShadows,     b.regionShadows,     RegionShadowEqual))        return false;
+    if (!OrderedMapEqual(a.regionFades,       b.regionFades,       RegionFadeEqual))          return false;
     if (!OrderedMapEqual(a.transitions,       b.transitions,       TransitionBlendEqual))     return false;
     return true;
 }
@@ -2302,150 +2874,6 @@ std::wstring SerializeZones(const std::vector<ZoneConfig>& zs,
     return out;
 }
 
-// LayoutChild + ProfileLayout — recursive. Each container's contents indent
-// by 2 spaces beyond its parent.
-std::wstring SerializeProfileLayoutInner(const ProfileLayout& pl, const std::wstring& indent);
-
-// SerializeLayoutChild now takes parentType so it can emit role-aware keys (row →
-// row_width/row_height; column → column_height/column_width; grid → cell_width/cell_height;
-// absolute → width/height/x/y unchanged). Internal storage stays main/cross-axis; the
-// emit-time mapping mirrors the parse-time mapping.
-std::wstring SerializeLayoutChild(const LayoutChild& ch,
-                                  LayoutType         parentType,
-                                  const std::wstring& indent) {
-    const LayoutChild def;
-    std::wstring out = L"{\n";
-    const std::wstring& I = indent;
-    bool first = true;
-    auto sep = [&]() { if (!first) out += L",\n"; first = false; };
-
-    if (!ch.zoneId.empty()) {
-        sep(); out += I + L"  \"zone\": " + EmitJStr(ch.zoneId);
-    }
-    if (ch.nested) {
-        sep(); out += I + L"  \"layout\": " + SerializeProfileLayoutInner(*ch.nested, I + L"  ");
-    }
-
-    // Role-aware key emission, mirroring the parse-time role-strict map.
-    if (parentType == LayoutType::Row) {
-        if (ch.hasSize)   { sep(); out += I + L"  \"row_width\": "  + EmitNumberF(ch.size);   }
-        if (ch.hasFlex)   { sep(); out += I + L"  \"flex\": "       + EmitNumberF(ch.flex);   }
-        if (ch.hasHeight) { sep(); out += I + L"  \"row_height\": " + EmitNumberF(ch.height); }
-    }
-    else if (parentType == LayoutType::Column) {
-        if (ch.hasSize)  { sep(); out += I + L"  \"column_height\": " + EmitNumberF(ch.size);  }
-        if (ch.hasFlex)  { sep(); out += I + L"  \"flex\": "          + EmitNumberF(ch.flex);  }
-        if (ch.hasWidth) { sep(); out += I + L"  \"column_width\": "  + EmitNumberF(ch.width); }
-    }
-    else if (parentType == LayoutType::Grid) {
-        if (ch.hasWidth)  { sep(); out += I + L"  \"cell_width\": "  + EmitNumberF(ch.width);  }
-        if (ch.hasHeight) { sep(); out += I + L"  \"cell_height\": " + EmitNumberF(ch.height); }
-        if (ch.colSpan != def.colSpan) { sep(); out += I + L"  \"colSpan\": " + EmitNumberI(ch.colSpan); }
-        if (ch.rowSpan != def.rowSpan) { sep(); out += I + L"  \"rowSpan\": " + EmitNumberI(ch.rowSpan); }
-        if (ch.hasCol) { sep(); out += I + L"  \"col\": " + EmitNumberI(ch.col); }
-        if (ch.hasRow) { sep(); out += I + L"  \"row\": " + EmitNumberI(ch.row); }
-    }
-    // B: absolute branch retired.
-
-    // align — common across all shapes.
-    if (ch.align != def.align) {
-        sep(); out += I + L"  \"align\": " + EmitJStr(LayoutAlignStr(ch.align));
-    }
-    out += L"\n" + I + L"}";
-    return out;
-}
-
-std::wstring SerializeProfileLayoutInner(const ProfileLayout& pl, const std::wstring& indent) {
-    const ProfileLayout def;
-    std::wstring out = L"{\n";
-    const std::wstring& I = indent;
-
-    out += I + L"  \"type\": " + EmitJStr(LayoutTypeJStr(pl.type));
-
-    // Emit shorthand "gap" when rowGap==columnGap; emit separate keys when they differ.
-    // Preserves byte-identical round-trip for legacy single-gap profiles (which all have
-    // implicit rowGap==columnGap after the parser shim) AND emits the new shape only when
-    // the data genuinely requires it.
-    if (pl.rowGap == pl.columnGap) {
-        if (pl.rowGap != def.rowGap) {
-            out += L",\n" + I + L"  \"gap\": " + EmitNumberI(pl.rowGap);
-        }
-    } else {
-        out += L",\n" + I + L"  \"rowGap\": "    + EmitNumberI(pl.rowGap);
-        out += L",\n" + I + L"  \"columnGap\": " + EmitNumberI(pl.columnGap);
-    }
-    // Padding: emit as object form whenever any side is non-zero. Always
-    // emit per-side keys (the validator accepts both compact and per-side;
-    // per-side is unambiguous).
-    if (pl.padLeft  != def.padLeft  || pl.padRight != def.padRight ||
-        pl.padTop   != def.padTop   || pl.padBottom != def.padBottom) {
-        out += L",\n" + I + L"  \"padding\": { "
-             + L"\"left\": "   + EmitNumberI(pl.padLeft)   + L", "
-             + L"\"right\": "  + EmitNumberI(pl.padRight)  + L", "
-             + L"\"top\": "    + EmitNumberI(pl.padTop)    + L", "
-             + L"\"bottom\": " + EmitNumberI(pl.padBottom)
-             + L" }";
-    }
-    if (pl.type == LayoutType::Grid) {
-        out += L",\n" + I + L"  \"columns\": " + EmitNumberI(pl.columns);
-        out += L",\n" + I + L"  \"rows\": "    + EmitNumberI(pl.rows);
-    }
-
-    out += L",\n" + I + L"  \"children\": [";
-    if (pl.children.empty()) {
-        out += L"]";
-    } else {
-        out += L"\n";
-        for (size_t i = 0; i < pl.children.size(); ++i) {
-            out += I + L"    " + SerializeLayoutChild(pl.children[i], pl.type, I + L"    ");
-            if (i + 1 < pl.children.size()) out += L",";
-            out += L"\n";
-        }
-        out += I + L"  ]";
-    }
-    out += L"\n" + I + L"}";
-    return out;
-}
-
-std::wstring SerializeChromeRegion(const ChromeRegion& r, const std::wstring& indent) {
-    const ChromeRegion def;
-    std::wstring out = L"{ ";
-    bool first = true;
-    auto sep = [&]() { if (!first) out += L", "; first = false; };
-
-    if (r.hasRect) {
-        sep(); out += L"\"x\": "      + EmitNumberF(r.x);
-        sep(); out += L"\"y\": "      + EmitNumberF(r.y);
-        sep(); out += L"\"width\": "  + EmitNumberF(r.width);
-        sep(); out += L"\"height\": " + EmitNumberF(r.height);
-    }
-    if (r.visible != def.visible) {
-        sep(); out += L"\"visible\": " + EmitBool(r.visible);
-    }
-    if (r.hasBackground) {
-        sep(); out += L"\"background\": " + EmitJStr(EmitColorSpecValue(r.background));
-    }
-    if (r.dropShadow_explicit) {
-        sep(); out += L"\"drop_shadow\": { \"width\": " + EmitNumberF(r.dropShadow_width)
-             + L", \"alpha\": " + EmitNumberF(r.dropShadow_alpha) + L" }";
-    }
-    if (r.clockFade_explicit) {
-        sep(); out += L"\"fade\": { \"width\": " + EmitNumberF(r.clockFade_width) + L" }";
-    }
-    out += L" }";
-    (void)indent;
-    return out;
-}
-
-std::wstring SerializeChromeConfig(const ChromeConfig& c, const std::wstring& indent) {
-    std::wstring out = L"{\n";
-    out += indent + L"  \"brand\": " + SerializeChromeRegion(c.brand, indent + L"  ");
-    out += L",\n";
-    out += indent + L"  \"clock\": " + SerializeChromeRegion(c.clock, indent + L"  ");
-    out += L"\n" + indent + L"}";
-    return out;
-}
-
 // ── per-profile section serializers ───────────────────────────
 // Field names mirror the per-profile file schema (LoadTypography / LoadEffectsConfig /
 // LoadAnimationConfig zones / brand_chrome / clock_chrome reads in LoadProfileFromFile) so
@@ -2481,6 +2909,21 @@ namespace {  // reopen anon ns for ShadowSideStr et al.
 
 const wchar_t* ShadowSideStr(ShadowSide s) {
     return s == ShadowSide::Left ? L"left" : L"right";
+}
+const wchar_t* FadeSideStr(FadeSide s) {
+    switch (s) {
+        case FadeSide::Left: return L"left";
+        case FadeSide::Both: return L"both";
+        default:             return L"right";
+    }
+}
+const wchar_t* BgFadeEdgeStr(BgFadeEdge e) {
+    switch (e) {
+        case BgFadeEdge::Left:  return L"left";
+        case BgFadeEdge::Right: return L"right";
+        case BgFadeEdge::Both:  return L"both";
+        default:                return L"off";
+    }
 }
 
 std::wstring SerializeFontRole(const FontRole& r) {
@@ -2539,28 +2982,6 @@ std::wstring SerializeBrandImage(const BrandImage& b) {
     out += L" }";
     return out;
 }
-std::wstring SerializeBrandChromeDetails(const BrandChromeDetails& b, const std::wstring& indent) {
-    std::wstring out = L"{\n";
-    const std::wstring& I = indent;
-    out += I + L"  \"image\":        " + SerializeBrandImage(b.image) + L",\n";
-    out += I + L"  \"padding\":      { \"left\": "  + EmitNumberF(b.padding.left)
-         + L", \"right\": " + EmitNumberF(b.padding.right) + L" },\n";
-    out += I + L"  \"alignment\":    " + EmitJStr(AlignStr(b.alignment)) + L",\n";
-    out += I + L"  \"shadow_width\": " + EmitNumberF(b.shadowWidth) + L"\n";
-    out += I + L"}";
-    return out;
-}
-std::wstring SerializeClockChromeDetails(const ClockChromeDetails& c, const std::wstring& indent) {
-    std::wstring out = L"{\n";
-    const std::wstring& I = indent;
-    out += I + L"  \"padding\":    { \"left\": "  + EmitNumberF(c.padding.left)
-         + L", \"right\": " + EmitNumberF(c.padding.right) + L" },\n";
-    out += I + L"  \"alignment\":  " + EmitJStr(AlignStr(c.alignment)) + L",\n";
-    out += I + L"  \"fade_width\": " + EmitNumberF(c.fadeWidth) + L"\n";
-    out += I + L"}";
-    return out;
-}
-
 std::wstring SerializeBadgeTextShadow(const BadgeTextShadow& b) {
     std::wstring out = L"{ ";
     out += L"\"offset\": { \"x\": " + EmitNumberF(b.offset.x)
@@ -2574,6 +2995,10 @@ std::wstring SerializeRegionBackground(const RegionBackground& r) {
     std::wstring out = L"{ ";
     out += L"\"enabled\": "  + EmitBool(r.enabled);
     out += L", \"gradient\": " + EmitJStr(EmitColorSpecValue(r.gradient));
+    if (r.fadeEdge != BgFadeEdge::Off) {   // an edge fade that is off is never written
+        out += L", \"fade\": { \"edge\": " + EmitJStr(BgFadeEdgeStr(r.fadeEdge));
+        out += L", \"width\": " + EmitNumberF(r.fadeWidth) + L" }";
+    }
     out += L" }";
     return out;
 }
@@ -2596,6 +3021,15 @@ std::wstring SerializeRegionShadow(const RegionShadow& r) {
     out += L" }";
     return out;
 }
+// side only when the file had one, so a widget fade ({enabled, width}) saves as it was read.
+std::wstring SerializeRegionFade(const RegionFade& r) {
+    std::wstring out = L"{ ";
+    out += L"\"enabled\": "  + EmitBool(r.enabled);
+    if (r.sideSet) out += L", \"side\": " + EmitJStr(FadeSideStr(r.side));
+    out += L", \"width\": "  + EmitNumberF(r.width);
+    out += L" }";
+    return out;
+}
 std::wstring SerializeTransitionBlend(const TransitionBlend& t) {
     std::wstring out = L"{ ";
     out += L"\"enabled\": " + EmitBool(t.enabled);
@@ -2607,6 +3041,108 @@ std::wstring SerializeTransitionBlend(const TransitionBlend& t) {
     out += L" }";
     return out;
 }
+// One region's body in effects.regions: the background / overlay / shadow blocks that are
+// explicitConfig, one per line, closed at `indent` (the indent of the line holding the id).
+// Shared by the file writer and SerializeZoneSource so both print the same text.
+std::wstring SerializeRegionEffectsEntry(const EffectsConfig& e, const std::wstring& id,
+                                         const std::wstring& indent) {
+    std::wstring out = L"{";
+    bool sfirst = true;
+    auto bgIt = e.regionBackgrounds.find(id);
+    if (bgIt != e.regionBackgrounds.end() && bgIt->second.explicitConfig) {
+        if (!sfirst) out += L",";
+        sfirst = false;
+        out += L"\n" + indent + L"  \"background\": " + SerializeRegionBackground(bgIt->second);
+    }
+    auto ovIt = e.regionOverlays.find(id);
+    if (ovIt != e.regionOverlays.end() && ovIt->second.explicitConfig) {
+        if (!sfirst) out += L",";
+        sfirst = false;
+        out += L"\n" + indent + L"  \"overlay\": " + SerializeRegionOverlay(ovIt->second);
+    }
+    auto shIt = e.regionShadows.find(id);
+    if (shIt != e.regionShadows.end() && shIt->second.explicitConfig) {
+        if (!sfirst) out += L",";
+        sfirst = false;
+        out += L"\n" + indent + L"  \"shadow\": " + SerializeRegionShadow(shIt->second);
+    }
+    auto fdIt = e.regionFades.find(id);
+    if (fdIt != e.regionFades.end() && fdIt->second.explicitConfig) {
+        if (!sfirst) out += L",";
+        sfirst = false;
+        out += L"\n" + indent + L"  \"fade\": " + SerializeRegionFade(fdIt->second);
+    }
+    out += L"\n" + indent + L"}";
+    return out;
+}
+
+// True when any of the region maps holds an explicitConfig entry for `id`.
+bool HasRegionEffects(const EffectsConfig& e, const std::wstring& id) {
+    auto bgIt = e.regionBackgrounds.find(id);
+    if (bgIt != e.regionBackgrounds.end() && bgIt->second.explicitConfig) return true;
+    auto ovIt = e.regionOverlays.find(id);
+    if (ovIt != e.regionOverlays.end() && ovIt->second.explicitConfig) return true;
+    auto shIt = e.regionShadows.find(id);
+    if (shIt != e.regionShadows.end() && shIt->second.explicitConfig) return true;
+    auto fdIt = e.regionFades.find(id);
+    return fdIt != e.regionFades.end() && fdIt->second.explicitConfig;
+}
+
+// ─── What a layout file keeps of its effects ──────────────────────────────
+// The writer leaves out two kinds of entry (EffectsForFile):
+//   - a widget's own (effects.regions.brand / .clock) when that widget is not on the strip:
+//     a widget off the strip has no settings. Kept when a zone uses the name, or when the
+//     strip couldn't be read (its widgets are then unknown).
+//   - a shadow or fade that is off and otherwise at its defaults: it draws nothing. One that
+//     is off but was changed (side, width, alpha) is kept, so turning it back on brings back
+//     the user's values. Backgrounds and overlays are always kept: even off, a zone's entry
+//     still counts in the seamless clipping passes (Render).
+static bool ShadowIsDefaultOff(const RegionShadow& s)
+{
+    const RegionShadow d;
+    return !s.enabled && s.side == d.side && s.width == d.width && s.alpha == d.alpha;
+}
+static bool FadeIsDefaultOff(const RegionFade& f)
+{
+    const RegionFade d;
+    return !f.enabled && (!f.sideSet || f.side == d.side) && f.width == d.width;
+}
+// Drops each entry isDefaultOff says draws nothing, unless a zone looks it up by role and
+// has an entry under its id too: effects bind role first, so the entry, even off, hides
+// the id's.
+template <class Effect>
+static void DropDefaultOff(std::map<std::wstring, Effect>& m, const std::vector<ZoneConfig>& zones,
+                           bool (*isDefaultOff)(const Effect&))
+{
+    for (auto it = m.begin(); it != m.end(); ) {
+        bool drop = it->second.explicitConfig && isDefaultOff(it->second);
+        for (const ZoneConfig& z : zones) {
+            if (drop && z.role == it->first && z.id != z.role && m.count(z.id)) drop = false;
+        }
+        it = drop ? m.erase(it) : std::next(it);
+    }
+}
+
+static EffectsConfig EffectsForFile(const DisplayProfile& p)
+{
+    EffectsConfig fx = p.effects ? *p.effects : EffectsConfig{};
+    auto dropWidget = [&](StripWidget w, const wchar_t* key) {
+        if (!p.layout.failedSource.empty() || FindStripWidget(p, w)) return;
+        for (const ZoneConfig& z : p.zones) {
+            if (z.role == key || z.id == key) return;
+        }
+        fx.regionBackgrounds.erase(key);
+        fx.regionOverlays.erase(key);
+        fx.regionShadows.erase(key);
+        fx.regionFades.erase(key);
+    };
+    dropWidget(StripWidget::Brand, L"brand");   // the widgets' keys in effects.regions
+    dropWidget(StripWidget::Clock, L"clock");
+    DropDefaultOff(fx.regionShadows, p.zones, &ShadowIsDefaultOff);
+    DropDefaultOff(fx.regionFades,   p.zones, &FadeIsDefaultOff);
+    return fx;
+}
+
 std::wstring SerializeEffectsConfig(const EffectsConfig& e, const std::wstring& indent) {
     std::wstring out = L"{\n";
     const std::wstring& I = indent;
@@ -2622,33 +3158,15 @@ std::wstring SerializeEffectsConfig(const EffectsConfig& e, const std::wstring& 
     for (const auto& kv : e.regionBackgrounds) if (kv.second.explicitConfig) regionKeys[kv.first] = 1;
     for (const auto& kv : e.regionOverlays)    if (kv.second.explicitConfig) regionKeys[kv.first] = 1;
     for (const auto& kv : e.regionShadows)     if (kv.second.explicitConfig) regionKeys[kv.first] = 1;
+    for (const auto& kv : e.regionFades)       if (kv.second.explicitConfig) regionKeys[kv.first] = 1;
     if (!regionKeys.empty()) {
         out += L",\n" + I + L"  \"regions\": {\n";
         bool firstReg = true;
         for (const auto& [id, _] : regionKeys) {
             if (!firstReg) out += L",\n";
             firstReg = false;
-            out += I + L"    " + EmitJStr(id) + L": {";
-            bool sfirst = true;
-            auto bgIt = e.regionBackgrounds.find(id);
-            if (bgIt != e.regionBackgrounds.end() && bgIt->second.explicitConfig) {
-                if (!sfirst) out += L",";
-                sfirst = false;
-                out += L"\n" + I + L"      \"background\": " + SerializeRegionBackground(bgIt->second);
-            }
-            auto ovIt = e.regionOverlays.find(id);
-            if (ovIt != e.regionOverlays.end() && ovIt->second.explicitConfig) {
-                if (!sfirst) out += L",";
-                sfirst = false;
-                out += L"\n" + I + L"      \"overlay\": " + SerializeRegionOverlay(ovIt->second);
-            }
-            auto shIt = e.regionShadows.find(id);
-            if (shIt != e.regionShadows.end() && shIt->second.explicitConfig) {
-                if (!sfirst) out += L",";
-                sfirst = false;
-                out += L"\n" + I + L"      \"shadow\": " + SerializeRegionShadow(shIt->second);
-            }
-            out += L"\n" + I + L"    }";
+            out += I + L"    " + EmitJStr(id) + L": "
+                 + SerializeRegionEffectsEntry(e, id, I + L"    ");
         }
         out += L"\n" + I + L"  }";
     }
@@ -2671,7 +3189,467 @@ std::wstring SerializeEffectsConfig(const EffectsConfig& e, const std::wstring& 
     return out;
 }
 
+// ─── Reading layout for the source card ───────────────────────
+// Re-indents compact JSON so each key sits on its own line. Key order and scalar text are
+// kept exactly as written. Anything it can't read (comments, a stray token, deep nesting)
+// makes it return the input unchanged. Never throws.
+
+// An array of scalars stays on one line while its one-line form is at most this long.
+constexpr size_t kSourceInlineArrayMaxChars = 32;
+// Nesting deeper than this is treated as unreadable.
+constexpr int kSourceMaxDepth = 64;
+// Spaces per nesting level.
+constexpr size_t kSourceIndentStep = 2;
+
+struct SourceNode {
+    enum Kind { Scalar, Object, Array } kind = Scalar;
+    std::wstring text;                     // scalar text as written (strings keep quotes)
+    std::vector<std::wstring> keys;        // object keys as written, quotes included
+    std::vector<SourceNode> items;         // object values or array items
+};
+
+class SourceReader {
+public:
+    explicit SourceReader(const std::wstring& s) : s_(s) {}
+
+    bool ReadDocument(SourceNode& out) {
+        if (!ReadValue(out, 0)) return false;
+        SkipSpace();
+        return pos_ == s_.size();
+    }
+
+private:
+    const std::wstring& s_;
+    size_t pos_ = 0;
+
+    void SkipSpace() {
+        while (pos_ < s_.size() && (s_[pos_] == L' ' || s_[pos_] == L'\t'
+                                    || s_[pos_] == L'\n' || s_[pos_] == L'\r')) ++pos_;
+    }
+
+    bool ReadString(std::wstring& out) {
+        if (pos_ >= s_.size() || s_[pos_] != L'"') return false;
+        const size_t start = pos_++;
+        while (pos_ < s_.size()) {
+            const wchar_t c = s_[pos_];
+            if (c == L'\\') { pos_ += 2; continue; }
+            if (c == L'\n' || c == L'\r') return false;
+            ++pos_;
+            if (c == L'"') { out.assign(s_, start, pos_ - start); return true; }
+        }
+        return false;
+    }
+
+    bool ReadBare(std::wstring& out) {
+        const size_t start = pos_;
+        while (pos_ < s_.size()) {
+            const wchar_t c = s_[pos_];
+            const bool numeric = (c >= L'0' && c <= L'9') || c == L'-' || c == L'+'
+                              || c == L'.' || c == L'e' || c == L'E';
+            const bool letter  = (c >= L'a' && c <= L'z');
+            if (!numeric && !letter) break;
+            ++pos_;
+        }
+        if (pos_ == start) return false;
+        out.assign(s_, start, pos_ - start);
+        if (out == L"true" || out == L"false" || out == L"null") return true;
+        const wchar_t f = out[0];
+        if (!((f >= L'0' && f <= L'9') || f == L'-')) return false;
+        for (wchar_t c : out) if (c >= L'a' && c <= L'z' && c != L'e') return false;
+        return true;
+    }
+
+    bool ReadValue(SourceNode& out, int depth) {
+        if (depth > kSourceMaxDepth) return false;
+        SkipSpace();
+        if (pos_ >= s_.size()) return false;
+        const wchar_t c = s_[pos_];
+        if (c == L'{') {
+            ++pos_;
+            out.kind = SourceNode::Object;
+            SkipSpace();
+            if (pos_ < s_.size() && s_[pos_] == L'}') { ++pos_; return true; }
+            for (;;) {
+                SkipSpace();
+                std::wstring key;
+                if (!ReadString(key)) return false;
+                SkipSpace();
+                if (pos_ >= s_.size() || s_[pos_] != L':') return false;
+                ++pos_;
+                SourceNode v;
+                if (!ReadValue(v, depth + 1)) return false;
+                out.keys.push_back(std::move(key));
+                out.items.push_back(std::move(v));
+                SkipSpace();
+                if (pos_ >= s_.size()) return false;
+                if (s_[pos_] == L',') { ++pos_; continue; }
+                if (s_[pos_] == L'}') { ++pos_; return true; }
+                return false;
+            }
+        }
+        if (c == L'[') {
+            ++pos_;
+            out.kind = SourceNode::Array;
+            SkipSpace();
+            if (pos_ < s_.size() && s_[pos_] == L']') { ++pos_; return true; }
+            for (;;) {
+                SourceNode v;
+                if (!ReadValue(v, depth + 1)) return false;
+                out.items.push_back(std::move(v));
+                SkipSpace();
+                if (pos_ >= s_.size()) return false;
+                if (s_[pos_] == L',') { ++pos_; continue; }
+                if (s_[pos_] == L']') { ++pos_; return true; }
+                return false;
+            }
+        }
+        out.kind = SourceNode::Scalar;
+        if (c == L'"') return ReadString(out.text);
+        return ReadBare(out.text);
+    }
+};
+
+void WriteSourceNode(const SourceNode& n, size_t indent, std::wstring& out) {
+    if (n.kind == SourceNode::Scalar) { out += n.text; return; }
+    const bool isObject = (n.kind == SourceNode::Object);
+    if (n.items.empty()) { out += isObject ? L"{}" : L"[]"; return; }
+
+    if (!isObject) {
+        // Short arrays of scalars stay on one line.
+        bool allScalar = true;
+        for (const auto& it : n.items) if (it.kind != SourceNode::Scalar) { allScalar = false; break; }
+        if (allScalar) {
+            std::wstring line = L"[";
+            for (size_t i = 0; i < n.items.size(); ++i) {
+                if (i) line += L", ";
+                line += n.items[i].text;
+            }
+            line += L"]";
+            if (line.size() <= kSourceInlineArrayMaxChars) { out += line; return; }
+        }
+    }
+
+    const std::wstring pad(indent + kSourceIndentStep, L' ');
+    out += isObject ? L"{\n" : L"[\n";
+    for (size_t i = 0; i < n.items.size(); ++i) {
+        out += pad;
+        if (isObject) out += n.keys[i] + L": ";
+        WriteSourceNode(n.items[i], indent + kSourceIndentStep, out);
+        if (i + 1 < n.items.size()) out += L",";
+        out += L"\n";
+    }
+    out += std::wstring(indent, L' ');
+    out += isObject ? L"}" : L"]";
+}
+
+std::wstring FormatSourceForReading(const std::wstring& compact) {
+    SourceNode root;
+    SourceReader reader(compact);
+    if (!reader.ReadDocument(root)) return compact;
+    std::wstring out;
+    out.reserve(compact.size() * 2);
+    WriteSourceNode(root, 0, out);
+    out += L"\n";
+    return out;
+}
+
+// The sections of one selection's source, in order. Bodies are filled only when asked for.
+struct ZoneSourceSection {
+    const wchar_t* name;
+    std::wstring   body;   // `"key": value`, at the file writer's indent
+};
+
 }  // anonymous namespace
+
+// ─── Format 2 writer ─────────────────────────────────────────────────────────
+// Builds the document as compact JSON, then lays it out for reading (WriteFileNode).
+
+// "width" / "height" value: a number (Fixed), "fill", or { "fill": n }.
+static std::wstring EmitSize2(const AxisSize& a)
+{
+    if (a.IsFixed()) return EmitNumberF(a.value);
+    if (a.value == 1.0f) return L"\"fill\"";
+    return L"{ \"fill\": " + EmitNumberF(a.value) + L" }";
+}
+
+// An item's own keys after its kind: width / height (each only when not "fill", the
+// default), margin (only its non-zero sides), align, and a grid item's placement.
+static void EmitItemKeys2(std::wstring& o, const LayoutChild& c, LayoutType parentType)
+{
+    const LayoutChild def;
+    if (c.w != AxisSize::Fill()) o += L", \"width\": "  + EmitSize2(c.w);
+    if (c.h != AxisSize::Fill()) o += L", \"height\": " + EmitSize2(c.h);
+    if (c.margin != LayoutMargin{}) {
+        std::wstring m;
+        auto side = [&](const wchar_t* k, float v) {
+            if (v == 0.0f) return;
+            if (!m.empty()) m += L", ";
+            m += std::wstring(L"\"") + k + L"\": " + EmitNumberF(v);
+        };
+        side(L"left", c.margin.left);
+        side(L"right", c.margin.right);
+        side(L"top", c.margin.top);
+        side(L"bottom", c.margin.bottom);
+        o += L", \"margin\": { " + m + L" }";
+    }
+    if (c.align != def.align) o += L", \"align\": " + EmitJStr(LayoutAlignStr(c.align));
+    if (parentType == LayoutType::Grid) {
+        if (c.hasCol) o += L", \"col\": " + EmitNumberI(c.col);
+        if (c.hasRow) o += L", \"row\": " + EmitNumberI(c.row);
+        if (c.colSpan != def.colSpan) o += L", \"colSpan\": " + EmitNumberI(c.colSpan);
+        if (c.rowSpan != def.rowSpan) o += L", \"rowSpan\": " + EmitNumberI(c.rowSpan);
+    }
+}
+
+static std::wstring EmitGapPadding2(int rowGap, int columnGap, int padL, int padR, int padT, int padB)
+{
+    std::wstring o;
+    if (rowGap == columnGap) {
+        if (rowGap != 0) o += L", \"gap\": " + EmitNumberI(rowGap);
+    } else {
+        o += L", \"rowGap\": " + EmitNumberI(rowGap) + L", \"columnGap\": " + EmitNumberI(columnGap);
+    }
+    if (padL == padR && padL == padT && padL == padB) {
+        if (padL != 0) o += L", \"padding\": " + EmitNumberI(padL);
+    } else {
+        o += L", \"padding\": { \"left\": " + EmitNumberI(padL) + L", \"right\": " + EmitNumberI(padR)
+           + L", \"top\": " + EmitNumberI(padT) + L", \"bottom\": " + EmitNumberI(padB) + L" }";
+    }
+    return o;
+}
+
+static std::wstring SerializeItem2(const LayoutChild& c, LayoutType parentType);
+
+// A container item: `pl` is the container, `asItem` the item whose sizes it carries.
+static std::wstring SerializeContainer2(const ProfileLayout& pl, const LayoutChild& asItem,
+                                        LayoutType parentType)
+{
+    std::wstring o = L"{ ";
+    if (pl.type == LayoutType::Grid)
+        o += L"\"columns\": " + EmitNumberI(pl.columns) + L", \"rows\": " + EmitNumberI(pl.rows);
+    else
+        o += L"\"direction\": " + EmitJStr(pl.type == LayoutType::Column ? L"stacked" : L"across");
+    o += EmitGapPadding2(pl.rowGap, pl.columnGap, pl.padLeft, pl.padRight, pl.padTop, pl.padBottom);
+    EmitItemKeys2(o, asItem, parentType);
+    o += L", \"items\": [";
+    for (size_t i = 0; i < pl.children.size(); ++i) {
+        if (i) o += L", ";
+        o += SerializeItem2(pl.children[i], pl.type);
+    }
+    o += L"] }";
+    return o;
+}
+
+static std::wstring SerializeItem2(const LayoutChild& c, LayoutType parentType)
+{
+    if (c.nested) return SerializeContainer2(*c.nested, c, parentType);
+    std::wstring o = L"{ \"zone\": " + EmitJStr(c.zoneId);
+    EmitItemKeys2(o, c, parentType);
+    return o + L" }";
+}
+
+// A brand or clock item: its place in the strip, then its settings (each only when it
+// differs from the default).
+static std::wstring SerializeWidgetItem2(const LayoutChild& c, const DisplayProfile& p,
+                                         LayoutType parentType)
+{
+    const bool brand = c.widget == StripWidget::Brand;
+    std::wstring o = L"{ \"widget\": " + EmitJStr(brand ? L"brand" : L"clock");
+    EmitItemKeys2(o, c, parentType);
+    auto padding = [&](const PaddingLR& pad, const PaddingLR& def) {
+        if (pad.left != def.left || pad.right != def.right)
+            o += L", \"padding\": { \"left\": " + EmitNumberF(pad.left) + L", \"right\": "
+               + EmitNumberF(pad.right) + L" }";
+    };
+    if (brand) {
+        const BrandChromeDetails& b = p.brandChrome;
+        const BrandChromeDetails def;
+        if (p.hasBrandGap) o += L", \"gap\": " + EmitNumberF(p.brandGap);
+        if (!b.text.empty()) o += L", \"text\": " + EmitJStr(b.text);
+        if (!b.image.path.empty() || b.image.width > 0.0f || b.image.alignment != def.image.alignment)
+            o += L", \"image\": " + SerializeBrandImage(b.image);
+        padding(b.padding, def.padding);
+        if (b.alignment != def.alignment) o += L", \"alignment\": " + EmitJStr(AlignStr(b.alignment));
+        if (b.colorSet) o += L", \"color\": " + EmitJStr(EmitColorSpecValue(b.color));
+    } else {
+        const ClockChromeDetails& k = p.clockChrome;
+        const ClockChromeDetails def;
+        if (p.hasClockGap) o += L", \"gap\": " + EmitNumberF(p.clockGap);
+        if (k.hoursSet)   o += L", \"hours\": " + std::to_wstring(k.hours);
+        if (k.secondsSet) o += L", \"seconds\": " + EmitBool(k.seconds);
+        padding(k.padding, def.padding);
+        if (k.alignment != def.alignment) o += L", \"alignment\": " + EmitJStr(AlignStr(k.alignment));
+        if (k.colorSet) o += L", \"color\": " + EmitJStr(EmitColorSpecValue(k.color));
+    }
+    return o + L" }";
+}
+
+// The strip. The layout's own root is written as the strip's own items when it joins the
+// strip (LayoutCompile::RootJoinsStrip), unless that would read back differently: its only
+// item a container (read back as the root), or no items with a widget after them (read back
+// before them). Otherwise it is one container item, with the content item's sizes. A manual
+// layout writes no zone (an empty container keeps a widget after it in place).
+static std::wstring SerializeStrip2(const DisplayProfile& p)
+{
+    if (!p.layout.failedSource.empty()) return p.layout.failedSource;
+    const ProfileLayout& S = p.strip;
+    const ProfileLayout& L = p.layout;
+    const int ci = StripContentIndex(p);
+    std::vector<const LayoutChild*> before, after;
+    for (size_t i = 0; i < S.children.size(); ++i) {
+        const LayoutChild& c = S.children[i];
+        if (c.widget == StripWidget::None) continue;
+        ((ci < 0 || (int)i < ci) ? before : after).push_back(&c);
+    }
+    const bool manual = L.type == LayoutType::Unset;
+    bool flat = !manual && ci >= 0 && LayoutCompile::RootJoinsStrip(p);
+    if (flat && L.children.size() == 1 && L.children[0].nested) flat = false;
+    if (flat && L.children.empty() && !after.empty()) flat = false;
+
+    const LayoutType type = flat ? L.type : S.type;
+    std::wstring o = L"{ \"width\": ";
+    o += p.containerWidth  > 0.0f ? EmitNumberF(p.containerWidth)  : std::wstring(L"\"fill\"");
+    o += L", \"height\": ";
+    o += p.containerHeight > 0.0f ? EmitNumberF(p.containerHeight) : std::wstring(L"\"fill\"");
+    o += L", \"direction\": " + EmitJStr(type == LayoutType::Column ? L"stacked" : L"across");
+    if (flat)
+        o += EmitGapPadding2(L.rowGap, L.columnGap, S.padLeft + L.padLeft, S.padRight + L.padRight,
+                             S.padTop + L.padTop, S.padBottom + L.padBottom);
+    else
+        o += EmitGapPadding2(S.rowGap, S.columnGap, S.padLeft, S.padRight, S.padTop, S.padBottom);
+
+    std::vector<std::wstring> items;
+    for (const LayoutChild* c : before) items.push_back(SerializeWidgetItem2(*c, p, type));
+    if (manual) {
+        if (!after.empty()) items.push_back(L"{ \"direction\": \"across\", \"items\": [] }");
+    } else if (flat) {
+        for (const LayoutChild& c : L.children) items.push_back(SerializeItem2(c, type));
+    } else if (ci >= 0) {
+        items.push_back(SerializeContainer2(L, S.children[(size_t)ci], type));
+    }
+    for (const LayoutChild* c : after) items.push_back(SerializeWidgetItem2(*c, p, type));
+    o += L", \"items\": [";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) o += L", ";
+        o += items[i];
+    }
+    return o + L"] }";
+}
+
+// ─── Source for one selection ─────────────────────────────────
+// The inspector's source card. Every piece comes from the same emit helpers the file writer
+// uses, then it is re-indented for reading (FormatSourceForReading), one setting per line.
+static std::vector<ZoneSourceSection> BuildZoneSourceSections(const DisplayProfile& p,
+                                                              int debugRectIdx, bool withBodies)
+{
+    std::vector<ZoneSourceSection> sections;
+    if (debugRectIdx < 0 || debugRectIdx >= (int)p.debugRects.size()) return sections;
+    const LayoutDebugRect& d = p.debugRects[(size_t)debugRectIdx];
+    const std::wstring inner = L"  ";
+
+    // Leaf: its zone entry. The file writer pairs each zone with itself as the canonical,
+    // so SerializeZone(z, &z) is the exact line it writes.
+    const ZoneConfig* zone = nullptr;
+    if (!d.isContainer && !d.zoneId.empty()) {
+        for (const auto& z : p.zones) if (z.id == d.zoneId) { zone = &z; break; }
+        if (!zone) {
+            for (const auto& z : p.zones) if (z.role == d.zoneId) { zone = &z; break; }
+        }
+        if (zone) {
+            ZoneSourceSection s{ L"zones", {} };
+            if (withBodies) {
+                s.body = L"\"zones\": [\n" + inner + L"  " + SerializeZone(*zone, zone)
+                       + L"\n" + inner + L"]";
+            }
+            sections.push_back(std::move(s));
+        }
+    }
+
+    // Layout: the item's own entry, or the whole strip for the root. The root uses the
+    // file's key so it can be pasted back as is.
+    if (d.editChild) {
+        LayoutType parentType = LayoutType::Unset;
+        if (d.editParent) {
+            parentType = d.editParent->type;
+        } else if (d.parentIdx >= 0 && d.parentIdx < (int)p.debugRects.size()) {
+            parentType = p.debugRects[(size_t)d.parentIdx].type;
+        }
+        ZoneSourceSection s{ L"layout", {} };
+        if (withBodies) {
+            s.body = L"\"layout\": " + SerializeItem2(*d.editChild, parentType);
+        }
+        sections.push_back(std::move(s));
+    } else if (!p.layout.failedSource.empty()) {
+        // Kept as written, minus carriage returns so the card's lines stay LF only. A
+        // format 1 file's block is its profile_layout.
+        const wchar_t* key = p.format1Source.empty() ? L"strip" : L"profile_layout";
+        ZoneSourceSection s{ key, {} };
+        if (withBodies) {
+            std::wstring src = p.layout.failedSource;
+            src.erase(std::remove(src.begin(), src.end(), L'\r'), src.end());
+            s.body = L"\"" + std::wstring(key) + L"\": " + src;
+        }
+        sections.push_back(std::move(s));
+    } else if (p.layout.hadBlock) {
+        ZoneSourceSection s{ L"strip", {} };
+        if (withBodies) {
+            s.body = L"\"strip\": " + SerializeStrip2(p);
+        }
+        sections.push_back(std::move(s));
+    }
+
+    // Effects: the renderer looks a zone up by role, then by id, so both keys can apply.
+    // std::map keeps them in the file's order. What the file holds (EffectsForFile), so the
+    // card shows what Save writes.
+    if (zone && p.effects) {
+        const EffectsConfig fileFx = EffectsForFile(p);
+        std::map<std::wstring, char> keys;
+        if (!zone->role.empty() && HasRegionEffects(fileFx, zone->role)) keys[zone->role] = 1;
+        if (!zone->id.empty()   && HasRegionEffects(fileFx, zone->id))   keys[zone->id]   = 1;
+        if (!keys.empty()) {
+            ZoneSourceSection s{ L"effects", {} };
+            if (withBodies) {
+                std::wstring fx = L"\"effects\": {\n" + inner + L"  \"regions\": {\n";
+                bool first = true;
+                for (const auto& [id, _] : keys) {
+                    if (!first) fx += L",\n";
+                    first = false;
+                    fx += inner + L"    " + EmitJStr(id) + L": "
+                        + SerializeRegionEffectsEntry(fileFx, id, inner + L"    ");
+                }
+                fx += L"\n" + inner + L"  }\n" + inner + L"}";
+                s.body = std::move(fx);
+            }
+            sections.push_back(std::move(s));
+        }
+    }
+    return sections;
+}
+
+std::wstring SerializeZoneSource(const DisplayProfile& p, int debugRectIdx)
+{
+    const std::vector<ZoneSourceSection> sections = BuildZoneSourceSections(p, debugRectIdx, true);
+    if (sections.empty()) return L"{}\n";
+    std::wstring out = L"{\n";
+    for (size_t i = 0; i < sections.size(); ++i) {
+        out += L"  " + sections[i].body;
+        if (i + 1 < sections.size()) out += L",";
+        out += L"\n";
+    }
+    out += L"}\n";
+    return FormatSourceForReading(out);
+}
+
+std::wstring SummarizeZoneSource(const DisplayProfile& p, int debugRectIdx)
+{
+    const std::vector<ZoneSourceSection> sections = BuildZoneSourceSections(p, debugRectIdx, false);
+    std::wstring out;
+    for (size_t i = 0; i < sections.size(); ++i) {
+        if (i) out += L" · ";
+        out += sections[i].name;
+    }
+    return out;
+}
 
 // ─── Resolved-profile dump ─────────────────────────────────────
 // GLAZELINE_PROFILE_DUMP_LOG. Was the byte-identical-dump anchor redesign arc (override
@@ -2727,15 +3705,21 @@ static void PD_DumpLayoutSubtree(std::wostringstream& os, const std::wstring& pr
         const LayoutChild& c = pl.children[i];
         wchar_t idxBuf[16]; swprintf_s(idxBuf, L"[%zu]", i);
         const std::wstring cp = prefix + L".children" + idxBuf;
-        os << cp << L".zone = "       << c.zoneId                          << L"\n";
-        os << cp << L".size = "       << FmtFloat3(c.size)                 << L"\n";
-        os << cp << L".has_size = "   << PD_BoolStr(c.hasSize)             << L"\n";
-        os << cp << L".flex = "       << FmtFloat3(c.flex)                 << L"\n";
-        os << cp << L".has_flex = "   << PD_BoolStr(c.hasFlex)             << L"\n";
-        os << cp << L".width = "      << FmtFloat3(c.width)                << L"\n";
-        os << cp << L".has_width = "  << PD_BoolStr(c.hasWidth)            << L"\n";
-        os << cp << L".height = "     << FmtFloat3(c.height)               << L"\n";
-        os << cp << L".has_height = " << PD_BoolStr(c.hasHeight)           << L"\n";
+        // In the file's terms (by the parent's direction), as the dump has always read.
+        const bool  hasSize   = MainIsFixed(c, pl.type);
+        const bool  hasFlex   = MainIsFill(c, pl.type);
+        const bool  hasWidth  = CrossWidthFixed(c, pl.type);
+        const bool  hasHeight = CrossHeightFixed(c, pl.type);
+        const float mainV     = MainSize(c, pl.type).value;
+        os << cp << L".zone = "       << c.zoneId                                   << L"\n";
+        os << cp << L".size = "       << FmtFloat3(hasSize ? mainV : 0.0f)          << L"\n";
+        os << cp << L".has_size = "   << PD_BoolStr(hasSize)                        << L"\n";
+        os << cp << L".flex = "       << FmtFloat3(hasFlex ? mainV : 0.0f)          << L"\n";
+        os << cp << L".has_flex = "   << PD_BoolStr(hasFlex)                        << L"\n";
+        os << cp << L".width = "      << FmtFloat3(hasWidth ? c.w.value : 0.0f)     << L"\n";
+        os << cp << L".has_width = "  << PD_BoolStr(hasWidth)                       << L"\n";
+        os << cp << L".height = "     << FmtFloat3(hasHeight ? c.h.value : 0.0f)    << L"\n";
+        os << cp << L".has_height = " << PD_BoolStr(hasHeight)                      << L"\n";
         os << cp << L".col = "        << c.col                             << L"\n";
         os << cp << L".has_col = "    << PD_BoolStr(c.hasCol)              << L"\n";
         os << cp << L".row = "        << c.row                             << L"\n";
@@ -2743,6 +3727,12 @@ static void PD_DumpLayoutSubtree(std::wostringstream& os, const std::wstring& pr
         os << cp << L".col_span = "   << c.colSpan                         << L"\n";
         os << cp << L".row_span = "   << c.rowSpan                         << L"\n";
         os << cp << L".align = "      << LayoutAlignStr(c.align)           << L"\n";
+        if (c.margin != LayoutMargin{})
+            os << cp << L".margin = " << FmtFloat3(c.margin.left) << L"," << FmtFloat3(c.margin.top) << L","
+               << FmtFloat3(c.margin.right) << L"," << FmtFloat3(c.margin.bottom) << L"\n";
+        if (c.widget != StripWidget::None)
+            os << cp << L".widget = " << (c.widget == StripWidget::Brand ? L"brand" : L"clock") << L"\n";
+        if (c.stripContent) os << cp << L".content = true\n";
         if (c.nested) {
             os << cp << L".nested = present\n";
             PD_DumpLayoutSubtree(os, cp + L".nested", *c.nested);
@@ -2760,8 +3750,8 @@ static void PD_DumpResolvedProfile(std::wostringstream& os, DisplayProfile& p,
     os << L"name = " << p.name << L"\n";
     os << L"container_width = "  << FmtFloat3(p.containerWidth)  << L"\n";
     os << L"container_height = " << FmtFloat3(p.containerHeight) << L"\n";
-    os << L"brand_width = "   << FmtFloat3(p.brandWidth)   << L"\n";
-    os << L"clock_width = "   << FmtFloat3(p.clockWidth)   << L"\n";
+    os << L"brand_width = "   << FmtFloat3(LayoutCompile::StripWidgetWidth(p, StripWidget::Brand)) << L"\n";
+    os << L"clock_width = "   << FmtFloat3(LayoutCompile::StripWidgetWidth(p, StripWidget::Clock)) << L"\n";
 
     // Typography (per-profile post-30.8).
     os << L"typography.family = " << p.typography.family << L"\n";
@@ -2783,33 +3773,27 @@ static void PD_DumpResolvedProfile(std::wostringstream& os, DisplayProfile& p,
     os << L"brand_chrome.image.path = "     << p.brandChrome.image.path                << L"\n";
     os << L"brand_chrome.image.width = "    << FmtFloat3(p.brandChrome.image.width)    << L"\n";
     os << L"brand_chrome.image.alignment = "<< AlignStr(p.brandChrome.image.alignment) << L"\n";
+    // Only when set, so dumps of layouts without it stay byte-identical.
+    if (!p.brandChrome.text.empty())
+        os << L"brand_chrome.text = "        << p.brandChrome.text                       << L"\n";
 
     // Clock chrome details (per-profile).
     os << L"clock_chrome.alignment = "      << AlignStr(p.clockChrome.alignment)       << L"\n";
     os << L"clock_chrome.padding.left = "   << FmtFloat3(p.clockChrome.padding.left)   << L"\n";
     os << L"clock_chrome.padding.right = "  << FmtFloat3(p.clockChrome.padding.right)  << L"\n";
     os << L"clock_chrome.fade_width = "     << FmtFloat3(p.clockChrome.fadeWidth)      << L"\n";
+    // Printed only when set, so dumps of layouts without them are unchanged.
+    os << L"brand_chrome.side = " << (p.brandChrome.side == WidgetSide::Right ? L"right" : L"left") << L"\n";
+    os << L"clock_chrome.side = " << (p.clockChrome.side == WidgetSide::Left ? L"left" : L"right") << L"\n";
+    if (p.clockChrome.hoursSet)   os << L"clock_chrome.hours = "   << p.clockChrome.hours << L"\n";
+    if (p.clockChrome.secondsSet) os << L"clock_chrome.seconds = " << (p.clockChrome.seconds ? L"true" : L"false") << L"\n";
+    if (p.brandChrome.colorSet) os << L"brand.color = " << EmitColorSpecValue(p.brandChrome.color) << L"\n";
+    if (p.clockChrome.colorSet) os << L"clock.color = " << EmitColorSpecValue(p.clockChrome.color) << L"\n";
+    if (p.hasBrandGap) os << L"brand.margin_right = " << FmtFloat3(p.brandGap) << L"\n";
+    if (p.hasClockGap) os << L"clock.margin_left = "  << FmtFloat3(p.clockGap) << L"\n";
 
-    // Declarative chrome regions.
-    os << L"chrome.present = " << PD_BoolStr(p.chrome.present) << L"\n";
-    if (p.chrome.present) {
-        auto emitRegion = [&](const wchar_t* k, const ChromeRegion& r) {
-            os << L"chrome." << k << L".has_rect = " << PD_BoolStr(r.hasRect) << L"\n";
-            os << L"chrome." << k << L".rect = "
-               << FmtFloat3(r.x) << L"," << FmtFloat3(r.y) << L","
-               << FmtFloat3(r.width) << L"," << FmtFloat3(r.height) << L"\n";
-            os << L"chrome." << k << L".visible = "       << PD_BoolStr(r.visible)       << L"\n";
-            os << L"chrome." << k << L".has_background = "<< PD_BoolStr(r.hasBackground) << L"\n";
-            if (r.hasBackground) PD_EmitColorSpecLine(os, std::wstring(L"chrome.") + k + L".background", r.background);
-            os << L"chrome." << k << L".drop_shadow_explicit = " << PD_BoolStr(r.dropShadow_explicit) << L"\n";
-            os << L"chrome." << k << L".drop_shadow_width = "    << FmtFloat3(r.dropShadow_width)     << L"\n";
-            os << L"chrome." << k << L".drop_shadow_alpha = "    << FmtFloat3(r.dropShadow_alpha)     << L"\n";
-            os << L"chrome." << k << L".clock_fade_explicit = "  << PD_BoolStr(r.clockFade_explicit)  << L"\n";
-            os << L"chrome." << k << L".clock_fade_width = "     << FmtFloat3(r.clockFade_width)      << L"\n";
-        };
-        emitRegion(L"brand", p.chrome.brand);
-        emitRegion(L"clock", p.chrome.clock);
-    }
+    // The stored strip (its widget and content items).
+    PD_DumpLayoutSubtree(os, L"strip", p.strip);
 
     // Zones — sorted by id (matches DumpProfileToStream convention; render
     // order is separately captured via debug_rects below).
@@ -2904,6 +3888,10 @@ static void PD_DumpResolvedProfile(std::wostringstream& os, DisplayProfile& p,
             os << k << L".explicit = " << PD_BoolStr(rb.explicitConfig) << L"\n";
             os << k << L".enabled = "  << PD_BoolStr(rb.enabled)        << L"\n";
             PD_EmitColorSpecLine(os, k + L".gradient", rb.gradient);
+            if (rb.fadeEdge != BgFadeEdge::Off) {   // only when set: older dumps stay the same
+                os << k << L".fade_edge = "  << BgFadeEdgeStr(rb.fadeEdge) << L"\n";
+                os << k << L".fade_width = " << FmtFloat3(rb.fadeWidth)    << L"\n";
+            }
         }
         os << L"effects.region_overlays.count = " << fx.regionOverlays.size() << L"\n";
         for (const auto& [name, ro] : fx.regionOverlays) {
@@ -2923,6 +3911,18 @@ static void PD_DumpResolvedProfile(std::wostringstream& os, DisplayProfile& p,
             os << k << L".side = "     << ShadowSideStr(rs.side)        << L"\n";
             os << k << L".width = "    << FmtFloat3(rs.width)           << L"\n";
             os << k << L".alpha = "    << FmtFloat3(rs.alpha)           << L"\n";
+        }
+        // Printed only when any are set, so dumps of layouts without fades are unchanged.
+        if (!fx.regionFades.empty()) {
+            os << L"effects.region_fades.count = " << fx.regionFades.size() << L"\n";
+            for (const auto& [name, rf] : fx.regionFades) {
+                const std::wstring k = L"effects.region_fade[" + name + L"]";
+                os << k << L".explicit = " << PD_BoolStr(rf.explicitConfig) << L"\n";
+                os << k << L".enabled = "  << PD_BoolStr(rf.enabled)        << L"\n";
+                os << k << L".side = "     << FadeSideStr(rf.side)          << L"\n";
+                os << k << L".side_set = " << PD_BoolStr(rf.sideSet)        << L"\n";
+                os << k << L".width = "    << FmtFloat3(rf.width)           << L"\n";
+            }
         }
         os << L"effects.transitions.count = " << fx.transitions.size() << L"\n";
         for (const auto& [name, tb] : fx.transitions) {
@@ -3004,11 +4004,11 @@ bool DumpAllResolvedProfilesToDir(const std::wstring& dir, float winW, float win
 bool ProfilesSectionsAllEqual(const DisplayProfile& a, const DisplayProfile& b) {
     if (a.containerWidth  != b.containerWidth)  return false;
     if (a.containerHeight != b.containerHeight) return false;
-    if (a.brandWidth   != b.brandWidth)   return false;
-    if (a.clockWidth   != b.clockWidth)   return false;
+    if (a.hasBrandGap != b.hasBrandGap || a.brandGap != b.brandGap) return false;
+    if (a.hasClockGap != b.hasClockGap || a.clockGap != b.clockGap) return false;
     if (!ZonesEqual(a.zones, b.zones))    return false;
     if (!ProfileLayoutEqual(a.layout, b.layout)) return false;
-    if (!ChromeConfigEqual(a.chrome, b.chrome))  return false;
+    if (!ProfileLayoutEqual(a.strip, b.strip))   return false;
 
     // per-profile typography / effects / animation overrides / brand+clock chrome.
     // unique_ptr-held sections (effects, animationOverrides) compare both presence and
@@ -3068,44 +4068,84 @@ std::wstring DeriveProfileSlug(const std::wstring& name) {
     return s;
 }
 
-// Per-profile full-document serializer. Reuses the section emit primitives
-// (SerializeZones/SerializeProfileLayoutInner/SerializeChromeConfig/...) at
-// 0-space outer base so the file's root is `{` with 2-space field indent.
+// ─── Laying the file out ──────────────────────────────────────────────────
+// An object or array goes on one line when it holds nothing deeper than plain values and
+// one level of objects / arrays of plain values, and the line fits; anything else gets one
+// entry per line. Scalars keep their text.
+constexpr size_t kFileIndentStep = 2;     // spaces per nesting level
+constexpr size_t kFileLineMax    = 100;   // longest line an object or array is kept on
+constexpr int    kFileInlineDepth = 2;    // containers inside containers kept on one line
+
+static int SourceNodeDepth(const SourceNode& n)
+{
+    if (n.kind == SourceNode::Scalar) return 0;
+    int deepest = 0;
+    for (const auto& it : n.items) deepest = std::max(deepest, SourceNodeDepth(it));
+    return deepest + 1;
+}
+
+static void WriteNodeOneLine(const SourceNode& n, std::wstring& out)
+{
+    if (n.kind == SourceNode::Scalar) { out += n.text; return; }
+    const bool isObject = n.kind == SourceNode::Object;
+    if (n.items.empty()) { out += isObject ? L"{}" : L"[]"; return; }
+    out += isObject ? L"{ " : L"[";
+    for (size_t i = 0; i < n.items.size(); ++i) {
+        if (i) out += L", ";
+        if (isObject) out += n.keys[i] + L": ";
+        WriteNodeOneLine(n.items[i], out);
+    }
+    out += isObject ? L" }" : L"]";
+}
+
+// `lead` = the characters already on this line before the value (indent, key).
+static void WriteFileNode(const SourceNode& n, size_t indent, size_t lead, std::wstring& out)
+{
+    if (n.kind == SourceNode::Scalar) { out += n.text; return; }
+    const bool isObject = n.kind == SourceNode::Object;
+    if (n.items.empty()) { out += isObject ? L"{}" : L"[]"; return; }
+    if (indent > 0 && SourceNodeDepth(n) <= kFileInlineDepth) {
+        std::wstring line;
+        WriteNodeOneLine(n, line);
+        if (lead + line.size() + 1 <= kFileLineMax) { out += line; return; }   // +1: a comma
+    }
+    const std::wstring pad(indent + kFileIndentStep, L' ');
+    out += isObject ? L"{\n" : L"[\n";
+    for (size_t i = 0; i < n.items.size(); ++i) {
+        out += pad;
+        size_t itemLead = pad.size();
+        if (isObject) { out += n.keys[i] + L": "; itemLead += n.keys[i].size() + 2; }
+        WriteFileNode(n.items[i], indent + kFileIndentStep, itemLead, out);
+        if (i + 1 < n.items.size()) out += L",";
+        out += L"\n";
+    }
+    out += std::wstring(indent, L' ');
+    out += isObject ? L"}" : L"]";
+}
+
 std::wstring SerializeProfileToFile(const DisplayProfile& current)
 {
-    const std::wstring inner = L"  ";  // 2-space inner indent
-    std::wstring out;
-    out += L"{\n";
-    out += L"  \"name\": "             + EmitJStr(current.name) + L",\n";
-    out += L"  \"container_width\": "  + EmitNumberF(current.containerWidth)  + L",\n";
-    out += L"  \"container_height\": " + EmitNumberF(current.containerHeight) + L",\n";
-    out += L"  \"brand\": { \"width\": " + EmitNumberF(current.brandWidth) + L" },\n";
-    out += L"  \"clock\": { \"width\": " + EmitNumberF(current.clockWidth) + L" },\n";
-    out += L"  \"zones\": "  + SerializeZones(current.zones, current.zones, inner) + L",\n";
-    // Absent stays absent, and a block that didn't parse goes back as written.
-    if (!current.layout.failedSource.empty()) {
-        out += L"  \"profile_layout\": " + current.layout.failedSource + L",\n";
-    } else if (current.layout.hadBlock) {
-        out += L"  \"profile_layout\": " +
-               SerializeProfileLayoutInner(current.layout, inner) + L",\n";
-    }
-    if (current.chrome.present) {
-        out += L"  \"chrome\": " + SerializeChromeConfig(current.chrome, inner) + L",\n";
-    }
-    out += L"  \"typography\": " + SerializeTypography(current.typography, inner) + L",\n";
-    {
-        EffectsConfig defaultFx;
-        const EffectsConfig& fx = current.effects ? *current.effects : defaultFx;
-        out += L"  \"effects\": " + SerializeEffectsConfig(fx, inner) + L",\n";
-    }
+    if (!current.format1Source.empty()) return current.format1Source;
+    std::wstring doc = L"{ \"format\": " + EmitNumberI(kLayoutFormat2);
+    doc += L", \"name\": "  + EmitJStr(current.name);
+    doc += L", \"strip\": " + SerializeStrip2(current);
+    doc += L", \"zones\": " + SerializeZones(current.zones, current.zones, L"");
+    doc += L", \"typography\": " + SerializeTypography(current.typography, L"");
+    doc += L", \"effects\": " + SerializeEffectsConfig(EffectsForFile(current), L"");
     {
         std::map<std::wstring, AnimationOverride> defaultM;
         const auto& m = current.animationOverrides ? *current.animationOverrides : defaultM;
-        out += L"  \"animation_overrides\": " + SerializeAnimationOverrideMap(m, inner) + L",\n";
+        doc += L", \"animation_overrides\": " + SerializeAnimationOverrideMap(m, L"");
     }
-    out += L"  \"brand_chrome\": " + SerializeBrandChromeDetails(current.brandChrome, inner) + L",\n";
-    out += L"  \"clock_chrome\": " + SerializeClockChromeDetails(current.clockChrome, inner) + L"\n";
-    out += L"}\n";
+    doc += L" }";
+
+    SourceNode root;
+    SourceReader reader(doc);
+    if (!reader.ReadDocument(root)) return doc + L"\n";   // a failed strip that isn't JSON
+    std::wstring out;
+    out.reserve(doc.size() * 2);
+    WriteFileNode(root, 0, 0, out);
+    out += L"\n";
     return out;
 }
 
@@ -3181,17 +4221,20 @@ bool LoadProfileFromFile(const wchar_t* path, DisplayProfile& out)
     std::wstring src((size_t)wlen - 1, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), -1, &src[0], wlen);
 
+    // "format": absent = 1 (every file before format 2). A later format is not read.
+    const std::wstring formatStr = JGetVal(src, L"format");
+    const int format = formatStr.empty() ? kLayoutFormat1 : (int)wcstol(formatStr.c_str(), nullptr, 10);
+    if (format != kLayoutFormat1 && format != kLayoutFormat2) {
+        wchar_t buf[512];
+        _snwprintf_s(buf, _TRUNCATE, L"[glazeline] LoadProfileFromFile: '%ls' is layout format %ls, "
+                                     L"which this build can't open\n", path, formatStr.c_str());
+        OutputDebugStringW(buf);
+        return false;
+    }
+
     out.name = JGetVal(src, L"name");
     out.sourcePath = path;
-    JLoadF(src, L"container_width",  out.containerWidth);
-    JLoadF(src, L"container_height", out.containerHeight);
-    JLoadF(JGetVal(src, L"brand"), L"width", out.brandWidth);
-    JLoadF(JGetVal(src, L"clock"), L"width", out.clockWidth);
-
     out.zones  = ParseZoneOverrides(JGetVal(src, L"zones"));
-    out.layout = ParseProfileLayout(JGetVal(src, L"profile_layout"),
-                                     out.zones, out.name);
-    ParseChromeConfig(JGetVal(src, L"chrome"), out.chrome);
 
     // Per-profile sections (post-30.8). Each parses unconditionally — the file should be
     // self-contained per the 32.5 settled model. Absent sections leave struct defaults
@@ -3218,11 +4261,40 @@ bool LoadProfileFromFile(const wchar_t* path, DisplayProfile& out)
         }
     }
 
+    if (format == kLayoutFormat2) {
+        LoadStripFormat2(src, out);
+        return !out.name.empty();
+    }
+
+    // Format 1: the widget keys, read here and turned into the strip's items.
+    JLoadF(src, L"container_width",  out.containerWidth);
+    JLoadF(src, L"container_height", out.containerHeight);
+    float brandWidthKey = 0.0f, clockWidthKey = 0.0f;
+    JLoadF(JGetVal(src, L"brand"), L"width", brandWidthKey);
+    JLoadF(JGetVal(src, L"clock"), L"width", clockWidthKey);
+    {
+        const std::wstring bb = JGetVal(src, L"brand"), cb = JGetVal(src, L"clock");
+        if (!JGetVal(bb, L"margin_right").empty()) { out.hasBrandGap = true; JLoadF(bb, L"margin_right", out.brandGap); }
+        if (!JGetVal(cb, L"margin_left").empty())  { out.hasClockGap = true; JLoadF(cb, L"margin_left",  out.clockGap); }
+    }
+    out.layout = ParseProfileLayout(JGetVal(src, L"profile_layout"), out.zones, out.name);
+    ChromeConfig chrome;
+    ParseChromeConfig(JGetVal(src, L"chrome"), chrome);
+
     auto bcBlk = JGetVal(src, L"brand_chrome");
     if (!bcBlk.empty()) {
         LoadPaddingLR    (JGetVal(bcBlk, L"padding"),   out.brandChrome.padding);
         LoadAlignmentField(bcBlk, L"alignment", out.brandChrome.alignment);
         JLoadF(bcBlk, L"shadow_width", out.brandChrome.shadowWidth);
+        JLoadS(bcBlk, L"text", out.brandChrome.text);
+        const std::wstring color = JGetVal(bcBlk, L"color");
+        if (!color.empty()) { out.brandChrome.colorSet = true; out.brandChrome.color = ParseColorSpec(color); }
+        {
+            std::wstring side;
+            JLoadS(bcBlk, L"side", side);
+            if (side == L"left" || side == L"right")
+                out.brandChrome.side = (side == L"right") ? WidgetSide::Right : WidgetSide::Left;
+        }
         auto imgBlk = JGetVal(bcBlk, L"image");
         if (!imgBlk.empty()) {
             JLoadS(imgBlk, L"path",  out.brandChrome.image.path);
@@ -3235,8 +4307,29 @@ bool LoadProfileFromFile(const wchar_t* path, DisplayProfile& out)
         LoadPaddingLR     (JGetVal(ccBlk, L"padding"),   out.clockChrome.padding);
         LoadAlignmentField(ccBlk, L"alignment", out.clockChrome.alignment);
         JLoadF(ccBlk, L"fade_width", out.clockChrome.fadeWidth);
+        const std::wstring color = JGetVal(ccBlk, L"color");
+        if (!color.empty()) { out.clockChrome.colorSet = true; out.clockChrome.color = ParseColorSpec(color); }
+        std::wstring side;
+        JLoadS(ccBlk, L"side", side);
+        if (side == L"left" || side == L"right")
+            out.clockChrome.side = (side == L"left") ? WidgetSide::Left : WidgetSide::Right;
+        if (!JGetVal(ccBlk, L"hours").empty()) {
+            float h = 12.0f;
+            JLoadF(ccBlk, L"hours", h);
+            out.clockChrome.hoursSet = true;
+            out.clockChrome.hours = (h >= 23.5f) ? 24 : 12;   // anything but 24 reads as 12
+        }
+        if (!JGetVal(ccBlk, L"seconds").empty()) {
+            out.clockChrome.secondsSet = true;
+            JLoadB(ccBlk, L"seconds", out.clockChrome.seconds);
+        }
     }
 
+    MigrateFormat1Strip(out, chrome, brandWidthKey, clockWidthKey);
+    // A profile_layout that didn't parse can't be written in format 2: the layout is
+    // read-only (IsLayoutReadOnly) and Save never writes it. SerializeProfileToFile still
+    // returns the text as read, so nothing that writes it can lose it.
+    if (!out.layout.failedSource.empty()) out.format1Source = src;
     return !out.name.empty();
 }
 
@@ -3333,6 +4426,34 @@ bool LoadProfileTemplate(const wchar_t* path, AppConfig& cfg)
     std::wstring src((size_t)wlen - 1, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), -1, &src[0], wlen);
 
+    // Format 2: a layout file like any other; its brand and clock items and their effects
+    // give the template's widths, settings, shadow and fade.
+    if (!JGetVal(src, L"format").empty()) {
+        DisplayProfile t;
+        if (!LoadProfileFromFile(path, t)) return false;
+        if (const LayoutChild* b = FindStripWidget(t, StripWidget::Brand); b && b->w.IsFixed())
+            cfg.layout.brand.width = b->w.value;
+        if (const LayoutChild* c = FindStripWidget(t, StripWidget::Clock); c && c->w.IsFixed())
+            cfg.layout.clock.width = c->w.value;
+        cfg.layout.brand.padding   = t.brandChrome.padding;
+        cfg.layout.brand.alignment = t.brandChrome.alignment;
+        cfg.layout.brand.image     = t.brandChrome.image;
+        cfg.layout.clock.padding   = t.clockChrome.padding;
+        cfg.layout.clock.alignment = t.clockChrome.alignment;
+        cfg.typography = t.typography;
+        if (t.effects) {
+            cfg.effects = *t.effects;
+            const auto sh = cfg.effects.regionShadows.find(L"brand");
+            if (sh != cfg.effects.regionShadows.end() && sh->second.explicitConfig)
+                cfg.layout.brand.shadowWidth = sh->second.enabled ? sh->second.width : 0.0f;
+            const auto fd = cfg.effects.regionFades.find(L"clock");
+            if (fd != cfg.effects.regionFades.end() && fd->second.explicitConfig)
+                cfg.layout.clock.fadeWidth = fd->second.enabled ? fd->second.width : 0.0f;
+        }
+        LoadAnimationConfig(JGetVal(src, L"animation"), cfg.animation);
+        return true;
+    }
+
     // Brand/clock cosmetic detail keys live in the cfg.layout.brand/.clock structs (same
     // shape as the pre-32.5 new_profile_template block).
     {
@@ -3363,10 +4484,25 @@ bool LoadProfileTemplate(const wchar_t* path, AppConfig& cfg)
     return true;
 }
 
+// ─── Brand / clock text color ─────────────────────────────────────────────────
+ColorSpec g_brandTextShared;
+ColorSpec g_clockTextShared;
+
+const ColorSpec& BrandTextColorFor(const BrandChromeDetails& b) {
+    return b.colorSet ? b.color : g_brandTextShared;
+}
+const ColorSpec& ClockTextColorFor(const ClockChromeDetails& c) {
+    return c.colorSet ? c.color : g_clockTextShared;
+}
+void ResolveActiveWidgetTextColors() {
+    g_brandText = BrandTextColorFor(ActiveBrandChrome());
+    g_clockText = ClockTextColorFor(ActiveClockChrome());
+}
+
 // ─── Color loader ─────────────────────────────────────────────────────────────
 // Parses assets/colors.json. Top-level sections:
-//   "brand"   → background, color
-//   "clock"   → background, color
+//   "brand"   → background, color (text, for layouts without their own brand.color)
+//   "clock"   → background, color (text, for layouts without their own clock.color)
 //   "column"  → background, color
 //   "shadow"  → background (gradient; opacity multiplier lives in config.json)
 //   "badges"  → named badge palette entries (each: background, color)
@@ -3387,6 +4523,8 @@ std::map<std::wstring, BadgeStyle> LoadColors(const wchar_t* path)
     g_brandText  = ColorSpec{COL_WHITE, {}, 90.0f, false};
     g_clockText  = ColorSpec{COL_WHITE, {}, 90.0f, false};
     g_colText    = ColorSpec{COL_WHITE, {}, 90.0f, false};
+    g_brandTextShared = g_brandText;
+    g_clockTextShared = g_clockText;
 
     std::map<std::wstring, BadgeStyle> result;
     std::ifstream file(path);
@@ -3416,6 +4554,10 @@ std::map<std::wstring, BadgeStyle> LoadColors(const wchar_t* path)
         if (!bg.empty()) g_clockBg   = ParseColorSpec(bg);
         if (!tx.empty()) g_clockText = ParseColorSpec(tx);
     }
+    // The text colors for layouts that set none. g_brandText / g_clockText are then the
+    // active layout's (ResolveActiveWidgetTextColors).
+    g_brandTextShared = g_brandText;
+    g_clockTextShared = g_clockText;
 
     // Column section
     std::wstring colBlk = JGetVal(src, L"column");

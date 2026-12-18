@@ -54,7 +54,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
 
     # Same select path as delete_zone: column container-rect → click
     # inside side_alerts.
@@ -69,20 +68,19 @@ try {
         Write-Host "  SETUP FAIL"
         $results += $false
     } else {
-        Click-At -Hwnd $ctx.Hwnd -X ($col.X + 30) -Y ($col.Y + 10)
-        Start-Sleep -Milliseconds 150
+        # The middle of side_alerts: clear of the brand, which sits over the strip's left edge.
+        Select-Zone -Hwnd $ctx.Hwnd -TracePath $tracePath -Zone "side_alerts" | Out-Null
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_DELETE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         $v1 = Expect-Trace $tracePath "delete kind=leaf id='side_alerts'" "V1"
         $results += $v1
 
         # Ctrl+Z restores; Ctrl+S writes the restored state.
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_UNDO, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 250
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {

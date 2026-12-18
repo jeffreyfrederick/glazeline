@@ -19,6 +19,9 @@
 #     pre-fix bug).
 # ──────────────────────────────────────────────────────────────────────
 
+# (The layout dump is rooted at the strip: strip 0, brand 1, this layout's root 2 as a group,
+# since its gap stays its own; so the nested column is debug 3 and the grid debug 7.)
+
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "_helpers.ps1")
 
@@ -50,7 +53,6 @@ $ctx = Boot-Editor -ProfileName "Nested Sidebar + Dashboard" -TracePath $tracePa
 $results = @()
 
 try {
-    Start-Sleep -Milliseconds 200
     # Select the GRID container (debug 5) via tab-click.
     $tabPat = 'tab-rect idx=5 depth=\d+ isContainer=1 parentIdx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)'
     $tab = $null
@@ -64,12 +66,11 @@ try {
         $results += $false
     } else {
         Click-At -Hwnd $ctx.Hwnd -X ($tab.X + [int]($tab.W/2)) -Y ($tab.Y + [int]($tab.H/2))
-        Start-Sleep -Milliseconds 150
+        Sync-Editor -Hwnd $ctx.Hwnd
 
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_ADD,  [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 300
         [SmokeP]::PostMessageW($ctx.Hwnd, $WM_COMMAND, [IntPtr]$CMD_SAVE, [IntPtr]0) | Out-Null
-        Start-Sleep -Milliseconds 400
+        Sync-Editor -Hwnd $ctx.Hwnd
     }
 }
 finally {
@@ -82,21 +83,21 @@ try {
     $dump = Take-StructuralDump -Label "post"
 
     # V1: Grid grew from 2x2 to 2x3.
-    $v1 = $dump -match 'container grid d=1 parent=0 outer=[^\n]+grid=2x3 gap=6'
+    $v1 = $dump -match 'container grid d=2 parent=2 outer=[^\n]+grid=2x3 gap=6'
     if ($v1) { Write-Host "  V1 PASS  Grid auto-grew to 2x3 (was 2x2)" }
     else     { Write-Host "  V1 FAIL  Grid did not auto-grow (expected grid=2x3)" }
     $results += $v1
 
     # V2: new leaf parented to the grid (parent=5).
-    $v2 = $dump -match 'leaf d=1 parent=5 zone=new_zone_1'
-    if ($v2) { Write-Host "  V2 PASS  new_zone_1 is parented to Grid1 (parent=5)" }
-    else     { Write-Host "  V2 FAIL  new_zone_1 not under parent=5" }
+    $v2 = $dump -match 'leaf d=2 parent=7 zone=zone 1'
+    if ($v2) { Write-Host "  V2 PASS  zone 1 is parented to Grid1 (parent=5)" }
+    else     { Write-Host "  V2 FAIL  zone 1 not under parent=5" }
     $results += $v2
 
     # V3: new leaf lands at cell=0,2 (newly-grown row, not past the grid).
-    $v3 = $dump -match 'leaf d=1 parent=5 zone=new_zone_1[^\n]+cell=0,2 span=1x1'
-    if ($v3) { Write-Host "  V3 PASS  new_zone_1 placed at cell=0,2 in the grown row" }
-    else     { Write-Host "  V3 FAIL  new_zone_1 not at cell=0,2" }
+    $v3 = $dump -match 'leaf d=2 parent=7 zone=zone 1[^\n]+cell=0,2 span=1x1'
+    if ($v3) { Write-Host "  V3 PASS  zone 1 placed at cell=0,2 in the grown row" }
+    else     { Write-Host "  V3 FAIL  zone 1 not at cell=0,2" }
     $results += $v3
 
     # V4: NO "placed past grid" warning (the pre-fix symptom).

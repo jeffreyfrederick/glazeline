@@ -10,9 +10,9 @@
 //     Anonymous-namespace-local (the types are not part of the public surface and don't
 //     appear in any header).
 //   • Markup parser primitives     — M* recursive-descent stack.
-//   • Markup compiler              — MCompile* per-tag handlers + CompileSclToZones
+//   • Markup compiler              — MCompile* per-tag handlers + CompileGzlToZones
 //     dispatcher + MReportDiags side-log writer.
-//   • Entry points                 — ParseSclZones (markup pipeline) and ParseZones (the
+//   • Entry points                 — ParseGzlZones (markup pipeline) and ParseZones (the
 //     published dispatcher).
 //
 // All cross-TU reads land on already-published surfaces (see header docblock).
@@ -194,7 +194,7 @@ static std::vector<CarouselGroup> ParseCarousels(const std::wstring& arr,
     return groups;
 }
 
-// ─── Markup parser (.scl) ────────────────────────────────────────────────────
+// ─── Markup parser (.gzl) ────────────────────────────────────────────────────
 // Renderer-native authoring layer. Compiles into the existing Zone/Group/Slide/Element
 // shapes — the renderer is unchanged.
 //
@@ -387,7 +387,7 @@ static bool MReadQuotedValue(MarkupCursor& c, std::wstring& out,
 // resolver — there are exactly two such tags.
 static bool MIsTextBearingTag(const std::wstring& tag)
 {
-    // <variable> is text-bearing so values.scl's `<variable token="x">99</variable>` form
+    // <variable> is text-bearing so values.gzl's `<variable token="x">99</variable>` form
     // carries its value in node.text (entity expansion included). Content-side usage is
     // self-closing `<variable token="x"/>` — n.text stays empty and MCompileVariable's
     // "text content ignored" diagnostic only fires if an author mistakenly puts text inside
@@ -650,7 +650,7 @@ static std::vector<MarkupNode> MParseMarkup(const std::wstring& src,
     return roots;
 }
 
-// ─── Markup compiler (.scl → Zone tree) ──────────────────────────────────────
+// ─── Markup compiler (.gzl → Zone tree) ──────────────────────────────────────
 // Walks the MarkupNode tree produced by the parser and emits the existing
 // Zone/CarouselGroup/Slide/Element shapes — the same data ParseJElement
 // produces from JSON. Field-resolution helpers (palettes, color literals,
@@ -989,7 +989,7 @@ static bool MCompileVariable(const MarkupNode& n, Element& e,
         // it into the runtime render. Self-closing form <variable token="x"/>
         // is the canonical shape.
         MEmitDiag(diags, n.line, n.col,
-                  L"<variable> text content is ignored; value comes from values.scl at runtime");
+                  L"<variable> text content is ignored; value comes from values.gzl at runtime");
     }
     if (e.tokenId.empty()) {
         MEmitDiag(diags, n.line, n.col,
@@ -1086,7 +1086,7 @@ static bool MCompileZone(const MarkupNode& n, Zone& zone,
     return true;   // a zone without slides is valid; it just shows nothing
 }
 
-static std::vector<Zone> CompileSclToZones(
+static std::vector<Zone> CompileGzlToZones(
     const std::vector<MarkupNode>& roots,
     const std::map<std::wstring, BadgeStyle>& styles,
     std::vector<MarkupDiag>& diags)
@@ -1121,9 +1121,9 @@ static std::vector<Zone> CompileSclToZones(
 // first, then all compiler diagnostics — which causes the log to jump back up the file at
 // the parser/compiler boundary. stable_sort keeps the original order for ties (e.g. two
 // diagnostics on the same line from different layers stay in emission order). `sourcePath`
-// parameter so the values-side caller can route its diagnostics to assets/values.scl.log
-// instead of stomping content.scl.log. The content-side caller (ParseSclZones) keeps
-// passing g_contentPath; the values-side caller (ParseValuesScl) passes its own path.
+// parameter so the values-side caller can route its diagnostics to assets/values.gzl.log
+// instead of stomping content.gzl.log. The content-side caller (ParseGzlZones) keeps
+// passing g_contentPath; the values-side caller (ParseValuesGzl) passes its own path.
 static std::mutex   s_problemMu;
 static std::wstring s_problem;
 
@@ -1211,13 +1211,13 @@ static void MReportDiags(const std::vector<MarkupDiag>& diagsIn,
 // <zone> in source" diagnostic so the side log reflects the current source
 // state instead of going stale at the previous parse's content.
 //
-// JSON-content-in-.scl detection: when the path is .scl (extension fast-path
+// JSON-content-in-.gzl detection: when the path is .gzl (extension fast-path
 // in ParseZones) and the first non-WS character is '{' or '[', the markup
 // parser would emit a generic "text not allowed at top level" diag for every
 // stray brace/bracket — confusing for an author who renamed content.json to
-// content.scl by mistake. Surface a SPECIFIC diagnostic up front so they can
+// content.gzl by mistake. Surface a SPECIFIC diagnostic up front so they can
 // fix it immediately.
-static std::vector<Zone> ParseSclZones(const std::wstring& src,
+static std::vector<Zone> ParseGzlZones(const std::wstring& src,
                                        const std::map<std::wstring, BadgeStyle>& styles)
 {
     std::vector<MarkupDiag> diags;
@@ -1232,7 +1232,7 @@ static std::vector<Zone> ParseSclZones(const std::wstring& src,
         wchar_t shape = src[first];
         MEmitDiag(diags, line, col,
                   std::wstring(L"file looks like JSON ('") + shape +
-                  L"' at top level) but extension is .scl — markup files start "
+                  L"' at top level) but extension is .gzl — markup files start "
                   L"with <zone>; rename to content.json to use the JSON parser, "
                   L"or rewrite as markup");
         // Don't run the markup parser — every brace would emit a follow-up
@@ -1242,7 +1242,7 @@ static std::vector<Zone> ParseSclZones(const std::wstring& src,
     }
 
     auto roots = MParseMarkup(src, diags);
-    auto zones = CompileSclToZones(roots, styles, diags);
+    auto zones = CompileGzlToZones(roots, styles, diags);
     if (zones.empty() && diags.empty()) {
         MEmitDiag(diags, 1, 1, L"no <zone> elements in source");
     }
@@ -1252,7 +1252,7 @@ static std::vector<Zone> ParseSclZones(const std::wstring& src,
 
 // Content sources support three top-level shapes, all producing the same
 // std::vector<Zone> output:
-//   • Markup:  <zone>...</zone>                            (.scl, see ParseSclZones)
+//   • Markup:  <zone>...</zone>                            (.gzl, see ParseGzlZones)
 //   • Modern:  { "zones": [ { id, x, y, width, height, "groups": [...] }, ... ] }
 //   • Legacy:  [ { "items": [...] }, ... ]                 (root array of carousels)
 //
@@ -1278,17 +1278,17 @@ std::vector<Zone> ParseZones(const wchar_t* path,
         MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), -1, &src[0], wlen);
     }
 
-    // Extension fast-path: a .scl path always routes through ParseSclZones,
+    // Extension fast-path: a .gzl path always routes through ParseGzlZones,
     // even for an empty / whitespace-only file. Reason: the markup pipeline
-    // owns the side-log file (content.scl.log) — if we early-returned here on
+    // owns the side-log file (content.gzl.log) — if we early-returned here on
     // empty input, that log would go stale and authors would see diagnostics
-    // from a previous edit. ParseSclZones synthesizes a "no <zone>" diagnostic
+    // from a previous edit. ParseGzlZones synthesizes a "no <zone>" diagnostic
     // for the empty case so the side log always reflects the current source.
     auto pathEndsWith = [path](const wchar_t* suf) {
         size_t pLen = wcslen(path), sLen = wcslen(suf);
         return pLen >= sLen && _wcsicmp(path + pLen - sLen, suf) == 0;
     };
-    if (pathEndsWith(L".scl")) return ParseSclZones(src, styles);
+    if (pathEndsWith(L".gzl")) return ParseGzlZones(src, styles);
 
     // Detect format by first non-whitespace character (BOM treated as whitespace).
     //   '<' → markup (file misnamed but content is markup)
@@ -1298,7 +1298,7 @@ std::vector<Zone> ParseZones(const wchar_t* path,
     if (firstNonWs == std::wstring::npos) return zones;
 
     if (src[firstNonWs] == L'<') {
-        return ParseSclZones(src, styles);
+        return ParseGzlZones(src, styles);
     }
 
     // Helper: capture parsed positions as the zone's "base" — the value to revert to whenever
@@ -1344,15 +1344,15 @@ std::vector<Zone> ParseZones(const wchar_t* path,
     return zones;
 }
 
-// Reuses MParseMarkup (the markup primitive used for content.scl) but the compiled output
+// Reuses MParseMarkup (the markup primitive used for content.gzl) but the compiled output
 // is a flat token→value map, not a Zone tree. Closed top-level set: <variable token="..." >
 // text </variable> only. Top-level non-<variable> elements are diagnostic + dropped. Empty
 // body inside <variable> stores an empty string — the resolver treats it as bound to empty
 // (still a hit; NOT the dotted-path fallback).
 //
 // Side log lands at <path>.log via MReportDiags (the same Markup diagnostic channel
-// content.scl uses, parameterized by sourcePath).
-std::map<std::wstring, std::wstring> ParseValuesScl(const wchar_t* path)
+// content.gzl uses, parameterized by sourcePath).
+std::map<std::wstring, std::wstring> ParseValuesGzl(const wchar_t* path)
 {
     std::map<std::wstring, std::wstring> out;
     std::ifstream file(path);
@@ -1372,7 +1372,7 @@ std::map<std::wstring, std::wstring> ParseValuesScl(const wchar_t* path)
     for (const auto& root : roots) {
         if (root.tag != L"variable") {
             MEmitDiag(diags, root.line, root.col,
-                      L"values.scl top-level node must be <variable>; got <" +
+                      L"values.gzl top-level node must be <variable>; got <" +
                       root.tag + L">");
             continue;
         }

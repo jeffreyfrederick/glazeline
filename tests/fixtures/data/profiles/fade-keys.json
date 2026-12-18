@@ -1,0 +1,97 @@
+{
+  "name": "Fade Keys Fixture",
+  "container_width": 1280,
+  "container_height": 48,
+  "brand": {
+    "width": 168
+  },
+  "clock": {
+    "width": 140
+  },
+  "zones": [
+    {
+      "role": "fade_left",
+      "id": "fade_left"
+    },
+    {
+      "role": "fade_both",
+      "id": "fade_both"
+    },
+    {
+      "role": "fade_default",
+      "id": "fade_default"
+    }
+  ],
+  "profile_layout": {
+    "type": "row",
+    "children": [
+      {
+        "zone": "fade_left",
+        "flex": 1
+      },
+      {
+        "zone": "fade_both",
+        "flex": 2
+      },
+      {
+        "zone": "fade_default",
+        "flex": 1
+      }
+    ]
+  },
+  "effects": {
+    "regions": {
+      "fade_left": {
+        "background": {
+          "enabled": true,
+          "gradient": "#202020"
+        },
+        "fade": {
+          "enabled": true,
+          "side": "left",
+          "width": 48
+        }
+      },
+      "fade_both": {
+        "background": {
+          "enabled": true,
+          "gradient": "#202020"
+        },
+        "fade": {
+          "enabled": true,
+          "side": "both",
+          "width": 64
+        }
+      },
+      "fade_default": {
+        "fade": {
+          "enabled": false
+        }
+      },
+      "brand": {
+        "fade": {
+          "enabled": true,
+          "side": "left",
+          "width": 72
+        }
+      },
+      "clock": {
+        "fade": {
+          "enabled": true,
+          "width": 80
+        },
+        "shadow": {
+          "enabled": true,
+          "width": 24,
+          "alpha": 0.8
+        }
+      }
+    }
+  },
+  "brand_chrome": {
+    "shadow_width": 12
+  },
+  "clock_chrome": {
+    "fade_width": 96
+  }
+}

@@ -14,6 +14,7 @@
 // EXCEPTIONS (allowed raw literals):
 //   - Stroke widths via EditorStroke (1.0 / 1.5 / 2.0)
 //   - Corner radii via EditorRadius
+//   - Shadow geometry via EditorDepth (offset and blur are depth, not layout)
 //   - Animation durations / timings (seconds, ms — different domain)
 //   - Color alpha values (0.0–1.0)
 //   - Geometric ratios (e.g., 0.5 for centering)
@@ -81,12 +82,72 @@ namespace EditorStroke {
 //
 // sm   — tight chips, small pills, swatches
 // md   — standard panels, large pills, transient surfaces (popups, color picker)
-// lg   — substantive surfaces (modals, font picker, dock window content)
+// lg   — substantive surfaces (modals, font picker); glass-style code
+//        boxes and other non-pill wells
+//
+// Glass style (editor redesign, corner sizes read from the approved mockups):
+// swatch — color swatches and the selected zone's name tag
+// card   — a section inside a panel
+// panel  — a floating panel (left panel, inspector, popups)
+// Pills use Editor_PillRadius (half the shorter side), never a fixed radius.
 
 namespace EditorRadius {
-    constexpr float sm = 4.0f;
-    constexpr float md = 8.0f;
-    constexpr float lg = 12.0f;
+    constexpr float sm     = 4.0f;
+    constexpr float md     = 8.0f;
+    constexpr float lg     = 12.0f;
+    constexpr float swatch = 6.0f;
+    constexpr float card   = 14.0f;
+    constexpr float panel  = 18.0f;
+}
+
+// Fully rounded ends for a pill-shaped rect: half its shorter side.
+inline float Editor_PillRadius(const D2D1_RECT_F& r) {
+    const float w = r.right - r.left;
+    const float h = r.bottom - r.top;
+    return 0.5f * (w < h ? w : h);
+}
+
+
+// =============================================================================
+// DEPTH — drop and inner shadows for the glass style
+// =============================================================================
+//
+// One EditorShadow is a CSS-style box shadow without a spread: the shape moved down by
+// offsetY and softened over blur pixels, at alpha (black). Values are read from the approved
+// mockups (design/mockups/*.dc.html). They are depth, not layout, so they are not snapped
+// to the spacing scale. alpha == 0 means "no shadow".
+
+struct EditorShadow {
+    float offsetY;
+    float blur;
+    float alpha;
+};
+
+namespace EditorDepth {
+    constexpr EditorShadow none        = { 0.0f,  0.0f, 0.00f };
+    // Floating panel: a far, deep shadow plus a near, tight one.
+    constexpr EditorShadow panelFar    = { 28.0f, 70.0f, 0.90f };
+    constexpr EditorShadow panelNear   = { 2.0f,  8.0f,  0.60f };
+    constexpr EditorShadow card        = { 12.0f, 28.0f, 0.65f };
+    constexpr EditorShadow pill        = { 5.0f,  12.0f, 0.65f };
+    constexpr EditorShadow pillActive  = { 5.0f,  14.0f, 0.75f };
+    constexpr EditorShadow rowSelected = { 6.0f,  14.0f, 0.70f };
+    constexpr EditorShadow raised      = { 3.0f,  8.0f,  0.70f };   // chosen segment
+    constexpr EditorShadow knob        = { 4.0f,  9.0f,  0.80f };   // slider knob
+    constexpr EditorShadow switchKnob  = { 2.0f,  5.0f,  0.70f };
+    constexpr EditorShadow handle      = { 3.0f,  7.0f,  0.85f };   // canvas resize handle
+    constexpr EditorShadow tag         = { 4.0f,  10.0f, 0.60f };   // selected zone name tag
+    // Inner (inset) shadows: wells, switch track.
+    constexpr EditorShadow wellInner   = { 2.0f,  7.0f,  1.00f };
+    constexpr EditorShadow trackInner  = { 2.0f,  5.0f,  1.00f };   // slider track
+    constexpr EditorShadow switchInner = { 2.0f,  5.0f,  0.55f };
+    // White active pill: a soft shade rising from the bottom edge (offset is upward here).
+    // Its color, alpha included, is theme.activeInnerShade; this sets only the depth.
+    constexpr EditorShadow activeInner = { 2.0f,  4.0f,  0.20f };
+    // Glows (no offset). The color, alpha included, comes from the theme; these set the
+    // softness (alpha repeats the theme value for reference only).
+    constexpr EditorShadow selectGlow  = { 0.0f,  26.0f, 0.55f };   // theme.selectGlow
+    constexpr EditorShadow fillGlow    = { 0.0f,  7.0f,  0.30f };   // theme.accentGlow
 }
 
 
@@ -98,19 +159,8 @@ namespace EditorRadius {
 
 namespace EditorSize {
     constexpr float controlHeight   = 32.0f;   // buttons, pills, inputs
-    constexpr float titlebarHeight  = 40.0f;   // chrome strip height (toolbar, dock window titlebar)
     constexpr float chipHeight      = 24.0f;   // inline + standalone chips
-    constexpr float footerStrip     = 48.0f;   // Cancel/OK bottom strip
     constexpr float headerStrip     = 32.0f;   // text-window header inside content panel
-    constexpr float ncButtonWidth   = 48.0f;   // ORPHAN — minted for dock NC buttons; superseded by
-                                                // the macOS-translation redesign
-                                                // (traffic-light circles, diameter 12,
-                                                // dock-local geometry). Retained because
-                                                // design-system tokens outlive their
-                                                // original consumers (any future
-                                                // Windows-style NC surface would re-consume
-                                                // these).
-    constexpr float ncButtonHeight  = 36.0f;   // ORPHAN — see ncButtonWidth.
     constexpr float fieldHeight     = 24.0f;   // InspectorField default height
     // Inspector panel width. Promoted to foundation because shell-right reserve derives
     // from it cross-file in editor_shell.h.
@@ -118,6 +168,25 @@ namespace EditorSize {
     // Toggle button box dimension. Foundation token because toggle box is a real component
     // dimension consumed by inspector toggle widgets.
     constexpr float toggleBoxSize   = 16.0f;
+
+    // Glass-style controls (editor redesign). Mockup sizes snapped to the scale; the
+    // mockup value is noted where it differs. Buttons use controlHeight (mockup 30).
+    constexpr float segmentHeight   = 24.0f;   // a pill inside a segmented control
+    constexpr float listRowHeight   = 32.0f;   // left-panel zone row (mockup 34)
+    constexpr float switchWidth     = 40.0f;   // mockup 38
+    constexpr float switchHeight    = 24.0f;   // mockup 22
+    constexpr float switchKnob      = 16.0f;   // inset by EditorSpacing::s4 each side
+    constexpr float sliderTrack     = 8.0f;
+    constexpr float sliderKnob      = 16.0f;   // mockup 18
+    constexpr float swatchSize      = 16.0f;   // gradient stop swatch (mockup 18)
+
+    // Editor frame (phase 2a). The top bar and the tool row above the canvas are bars:
+    // one control height plus EditorSpacing::s8 above and below (mockup 50).
+    constexpr float barHeight       = controlHeight + 2.0f * EditorSpacing::s8;
+    constexpr float leftPanelWidth  = 224.0f;  // mockup 220
+    constexpr float brandMark       = 16.0f;   // logo square in the top bar (mockup 18)
+    constexpr float iconSize        = 16.0f;   // chevrons and small glyphs inside pills
+    constexpr float statusDot       = 8.0f;    // the dot before a status word
 }
 
 
@@ -150,15 +219,20 @@ namespace EditorSemantic {
     //   - Inspector left edge      → canvas right
     //   - Status strip top edge    → canvas bottom
     //
-    // Window-edge gaps (chrome-to-window-frame) are tracked separately by each component's
-    // window-edge constant (kInspectorRightGapPx, kToolRailLeftGapPx,
-    // kStatusStripBottomGapPx, and toolbar top gap which currently uses gapTight).
+    // Window-edge gaps (chrome-to-window-frame) are gapFrame on every side: the editor
+    // frame (editor_shell.h) places every panel gapFrame from the window edge and from
+    // its neighbors.
     //
-    // Window-edge gap consistency is flagged for a separate audit (toolbar currently uses
-    // 8/8 symmetric breathing; rail/status/inspector use 4 at window edge). Decision
-    // deferred to a future slice; mixing canvas-facing consistency with window-edge
+    // History: window-edge gaps were once mixed (8 for the toolbar, 4 for the rail,
+    // status line and inspector); the phase 2a frame settled them on gapFrame. Kept
+    // apart from this token because mixing canvas-facing consistency with window-edge
     // consistency blurs two distinct concerns, so the canvas-facing rule lands first.
     constexpr float gapChromeToCanvas = EditorSpacing::s8;
+
+    // Editor frame (phase 2a): the one gap between the window edge and the panels, and
+    // between neighboring panels (top bar, left panel, tool row, canvas, status line,
+    // inspector). Mockup 12.
+    constexpr float gapFrame = EditorSpacing::s12;
 }
 
 
@@ -256,9 +330,6 @@ namespace EditorTiming {
                                                    // modalOpenSec symmetrically for both directions;
                                                    // close-side token pre-provisions an asymmetric
                                                    // affordance modal doesn't need today.
-    constexpr float warpOpenSec        = 0.30f;   // dock window cross-window warp +
-                                                   // editor_content_panel.cpp warp tween
-    constexpr float warpCloseSec       = 0.30f;
 
     // Pulse / blink rates (radians per second)
     constexpr float focusPulseRate     = 8.0f;    // InspectorField background focus pulse

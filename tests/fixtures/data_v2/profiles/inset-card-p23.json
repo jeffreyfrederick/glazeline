@@ -1,0 +1,120 @@
+{
+  "format": 2,
+  "name": "Inset Card (P23)",
+  "strip": {
+    "width": "fill",
+    "height": 360,
+    "direction": "across",
+    "items": [
+      {
+        "widget": "brand",
+        "width": 60,
+        "image": { "width": 34, "alignment": "center" },
+        "padding": { "left": 0, "right": 0 }
+      },
+      {
+        "direction": "across",
+        "gap": 12,
+        "padding": { "left": 60, "right": 60, "top": 24, "bottom": 24 },
+        "items": [
+          { "zone": "card_l", "width": 280, "height": 240, "align": "center" },
+          {
+            "direction": "stacked",
+            "gap": 8,
+            "padding": 16,
+            "height": 200,
+            "align": "center",
+            "items": [
+              { "zone": "card_m_top", "width": 320, "align": "center" },
+              { "zone": "card_m_bottom" }
+            ]
+          },
+          { "zone": "card_r", "width": 200, "height": 160, "align": "end" }
+        ]
+      },
+      { "widget": "clock", "width": 140 }
+    ]
+  },
+  "zones": [
+    { "role": "customer_view_alerts", "id": "card_l", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "card_m_top", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "card_m_bottom", "layout_mode": "static", "align": "center" },
+    { "role": "customer_view", "id": "card_r", "layout_mode": "static", "align": "center" }
+  ],
+  "typography": {
+    "family": "Geist",
+    "roles": {
+      "brand": { "size": 26, "weight": "black", "style": "italic" },
+      "badge": { "size": 14, "weight": "black", "style": "normal" },
+      "clock": { "size": 26, "weight": "black", "style": "normal" },
+      "carousel": { "size": 26, "weight": "black", "style": "normal" }
+    }
+  },
+  "effects": {
+    "badge_text_shadow": { "offset": { "x": 0, "y": 1.5 }, "blur": 1, "opacity": 0.95 },
+    "regions": {
+      "alerts": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)",
+          "opacity": 0.98
+        },
+        "shadow": { "enabled": true, "side": "right", "width": 14, "alpha": 0.95 }
+      },
+      "brand": { "shadow": { "enabled": true, "side": "right", "width": 12, "alpha": 0.95 } },
+      "clock": {
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)",
+          "opacity": 0.98
+        },
+        "fade": { "enabled": true, "width": 140 }
+      },
+      "footer": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      },
+      "main": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      }
+    },
+    "transitions": {
+      "brand_to_main": {
+        "enabled": false,
+        "width": 0,
+        "bleed_left": 6,
+        "bleed_right": 36,
+        "opacity": 0.2,
+        "gradient": "linear(90,#00000040 0%,#00000000 100%)"
+      },
+      "main_to_clock": {
+        "enabled": false,
+        "width": 0,
+        "bleed_left": 28,
+        "bleed_right": 12,
+        "opacity": 0.18,
+        "gradient": "linear(90,#00000000 0%,#00000040 100%)"
+      }
+    }
+  },
+  "animation_overrides": {}
+}

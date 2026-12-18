@@ -2,6 +2,9 @@ profile: Profile 2
 window: 1920 80
 mode: layout
 report: valid errors=0 warnings=0 tree=column containers=1 leaves=1 depth=0
-zone main: x=0 y=0 w=1920 h=40
-debug 0: container column d=0 parent=-1 outer=0,0,1920,80
-debug 1: leaf d=0 parent=0 zone=main outer=0,0,1920,40
+zone main: x=60 y=0 w=1720 h=40
+debug 0: container row d=0 parent=-1 outer=0,0,1920,80
+debug 1: leaf d=0 parent=0 widget=brand outer=0,0,60,80
+debug 2: container column d=1 parent=0 outer=60,0,1720,80
+debug 3: leaf d=1 parent=2 zone=main outer=60,0,1720,40
+debug 4: leaf d=0 parent=0 widget=clock outer=1780,0,140,80

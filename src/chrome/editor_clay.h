@@ -42,6 +42,7 @@ enum EditorClayFont : uint16_t {
     EC_FONT_MODAL_BODY,       // g_fmtInspectorVal  (Regular 13)
     EC_FONT_PILL,             // g_fmtPillCenter    (pill / chip centered)
     EC_FONT_INSPECTOR_VAL,    // g_fmtInspectorVal  (Regular 13)
+    EC_FONT_SECTION_LABEL,    // g_fmtInspectorHeader (SemiBold 11, small spaced capitals)
     EC_FONT__COUNT
 };
 
@@ -67,6 +68,8 @@ void Editor_Clay_End();
 //   RELEASE — zero-area sentinel rect (a zero-pixel draw is visibly wrong,
 //             not a silent transparent no-op).
 D2D1_RECT_F Editor_Clay_RectById(const char* id);
+// Same, for an element declared with CLAY_IDI(id, index).
+D2D1_RECT_F Editor_Clay_RectByIdIndex(const char* id, uint32_t index);
 
 // Non-owning Clay_String from a runtime/static C string. The char* is NOT
 // copied — it must outlive the layout pass (EndLayout). Use for dynamic

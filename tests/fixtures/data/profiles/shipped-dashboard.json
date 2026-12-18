@@ -1,0 +1,190 @@
+{
+  "name": "Shipped Dashboard",
+  "container_width": 960,
+  "container_height": 320,
+  "zones": [
+    {
+      "role": "weather",
+      "id": "weather",
+      "layout_mode": "static",
+      "font_size": 40,
+      "align": "center"
+    },
+    {
+      "role": "markets",
+      "id": "markets",
+      "layout_mode": "static",
+      "font_size": 32,
+      "align": "center"
+    },
+    {
+      "role": "alerts",
+      "id": "alerts",
+      "layout_mode": "static",
+      "font_size": 26,
+      "align": "center"
+    },
+    {
+      "role": "headlines",
+      "id": "headlines",
+      "render": {
+        "mode": "seamless",
+        "edges": [
+          "left",
+          "right"
+        ]
+      }
+    }
+  ],
+  "profile_layout": {
+    "type": "column",
+    "gap": 4,
+    "children": [
+      {
+        "flex": 1,
+        "layout": {
+          "type": "row",
+          "gap": 4,
+          "children": [
+            {
+              "zone": "weather",
+              "flex": 1
+            },
+            {
+              "zone": "markets",
+              "flex": 1
+            },
+            {
+              "zone": "alerts",
+              "flex": 1
+            }
+          ]
+        }
+      },
+      {
+        "zone": "headlines",
+        "column_height": 64
+      }
+    ]
+  },
+  "chrome": {
+    "brand": {
+      "visible": false
+    },
+    "clock": {
+      "visible": false
+    }
+  },
+  "typography": {
+    "family": "Geist",
+    "roles": {
+      "brand": {
+        "size": 22,
+        "weight": "black",
+        "style": "italic"
+      },
+      "badge": {
+        "size": 14,
+        "weight": "black",
+        "style": "normal"
+      },
+      "clock": {
+        "size": 20,
+        "weight": "bold",
+        "style": "normal"
+      },
+      "carousel": {
+        "size": 24,
+        "weight": "bold",
+        "style": "normal"
+      }
+    }
+  },
+  "effects": {
+    "badge_text_shadow": {
+      "offset": {
+        "x": 0,
+        "y": 1.5
+      },
+      "blur": 1,
+      "opacity": 0.95
+    },
+    "regions": {
+      "weather": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 9%,#191919 20%,#191919 92%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 15%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      },
+      "markets": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 9%,#191919 20%,#191919 92%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 15%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      },
+      "alerts": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 9%,#191919 20%,#191919 92%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 15%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      },
+      "headlines": {
+        "background": {
+          "enabled": true,
+          "gradient": "linear(180,#292929 0%,#070707 35%,#191919 80%,#000000 100%)"
+        },
+        "overlay": {
+          "enabled": true,
+          "gradient": "linear(180,#000000 0%,#00000000 60%,#00000000 100%)",
+          "opacity": 0.98
+        }
+      },
+      "clock": {
+        "fade": {
+          "enabled": true,
+          "width": 96
+        },
+        "shadow": {
+          "enabled": false
+        }
+      }
+    }
+  },
+  "animation_overrides": {},
+  "brand_chrome": {
+    "image": {
+      "path": "",
+      "width": 0,
+      "alignment": "center"
+    },
+    "padding": {
+      "left": 12,
+      "right": 12
+    },
+    "alignment": "center",
+    "shadow_width": 12
+  },
+  "clock_chrome": {
+    "padding": {
+      "left": 0,
+      "right": 0
+    },
+    "alignment": "center",
+    "fade_width": 96
+  }
+}

@@ -20,19 +20,27 @@
 #include "editor_constants.h"          // Editor_StepFade, Editor_EaseOutCubic
 #include "editor_design_system.h"      // EditorRadius / EditorSize / EditorSemantic / EditorTiming
 #include "editor_field.h"              // Editor_Field_DrawBackground (search input composes the field helper)
-#include "editor_floating_panel.h"     // Editor_DrawFloatingPanel
+#include "editor_floating_panel.h"     // Editor_DrawCloseGlyph, EditorRadius
 #include "editor_theme.h"              // EditorTheme
+#include "editor_surface.h"       // Editor_DrawFloatingGlass — glass style panel
 #include "editor_overlay.h"            // g_editorTheme extern, g_animTime
 #include "editor_scrollbar.h"          // shared scrollbar primitive
 #include "../render/render_d2d.h"      // g_rt, g_dynBrush, g_fmtInspectorVal, g_dw, g_sysColl, g_fontColl
 #include "../render/render_text.h"     // MakeFmt — per-family preview format factory
 
+extern bool Editor_InspectorTraceEnabled();
+extern void Editor_InspectorTrace(const wchar_t* line);
+
 // ─── Tunables ──────────────────────────────────────────────────────────────
-// Fixed panel size + row metrics. The list's visible row count derives from (panelH -
-// innerPad*2 - searchRowH) / itemRowH and is computed implicitly.
+// Fixed panel width. The height hugs the content: search row, the pinned "(inherit)" row
+// and separator, then a scrolling list of at most kPickerVisibleRows whole rows. Every
+// family row is kPickerItemRowH and the wheel scrolls by whole rows, so the list never
+// shows a row cut in half at rest.
 
 static constexpr float kPickerPanelW         = 380.0f;
-static constexpr float kPickerPanelH         = 432.0f;
+static constexpr int   kPickerVisibleRows    = 10;
+// "(inherit)" and the separator under it stay put above the scrolling list.
+static constexpr int   kPickerHeaderItems    = 2;
 static constexpr float kPickerPanelPad       = 8.0f;    // inset on all four sides
 // Search-row container height. STRICTNESS-RULE EXCEPTION: the value 32.0 coincides with
 // EditorSpacing::s32 and EditorSize::controlHeight, but the semantic here is "search row
@@ -133,9 +141,10 @@ std::vector<PickerItem>              s_visible;
 
 // Per-frame computed.
 D2D1_RECT_F                          s_panelRect     = {0,0,0,0};
-float                                s_listAreaTop   = 0.0f;  // y where the listbox content begins (panel-local-to-screen)
-float                                s_listAreaH     = 0.0f;  // visible list area height (search row excluded)
-float                                s_contentH      = 0.0f;  // total list content height (sum of visible row heights)
+float                                s_headerTop     = 0.0f;  // y of the pinned "(inherit)" row
+float                                s_listAreaTop   = 0.0f;  // y where the scrolling list begins (under the pinned rows)
+float                                s_listAreaH     = 0.0f;  // visible scrolling list height (whole rows)
+float                                s_contentH      = 0.0f;  // scrolling list content height (pinned rows excluded)
 
 // Search input.
 std::wstring                         s_searchBuffer;
@@ -181,10 +190,32 @@ namespace {
 // family in g_sysColl and stores the configuration — no glyph rasterization happens here.
 // Sub-millisecond in practice; if it ever shows up in frame_perf the next step is lazy
 // creation in DrawListItems on first-render-of-row.
+// True for a symbol font (Wingdings, Webdings, Symbol and the like). Those map letters to
+// pictures, so their own name is unreadable in them; the row shows it in the editor font.
+bool IsSymbolFamily(const std::wstring& family) {
+    UINT32 index = 0;
+    BOOL   exists = FALSE;
+    if (FAILED(g_sysColl->FindFamilyName(family.c_str(), &index, &exists)) || !exists)
+        return false;
+    IDWriteFontFamily* fam = nullptr;
+    if (FAILED(g_sysColl->GetFontFamily(index, &fam)) || !fam) return false;
+    IDWriteFont* font = nullptr;
+    bool symbol = false;
+    if (SUCCEEDED(fam->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL,
+                                            DWRITE_FONT_STRETCH_NORMAL,
+                                            DWRITE_FONT_STYLE_NORMAL, &font)) && font) {
+        symbol = font->IsSymbolFont() != FALSE;
+        font->Release();
+    }
+    fam->Release();
+    return symbol;
+}
+
 void BuildFamilyFormats() {
     s_familyFormats.assign(s_families.size(), nullptr);
     if (!g_dw || !g_sysColl) return;
     for (size_t i = 0; i < s_families.size(); ++i) {
+        if (IsSymbolFamily(s_families[i])) continue;   // null = editor font
         IDWriteTextFormat* fmt = MakeFmt(
             s_families[i].c_str(), g_sysColl,
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -252,13 +283,25 @@ float VisibleItemHeight(int i) {
                : kPickerItemRowH;
 }
 
+// Height of the pinned rows above the scrolling list.
+float HeaderHeight() {
+    return VisibleItemLogicalTop(kPickerHeaderItems);
+}
+
+bool IsHeaderItem(int i) { return i >= 0 && i < kPickerHeaderItems; }
+
+// Scrolling list content height: every row after the pinned ones.
 float VisibleContentHeight() {
     float h = 0.0f;
-    for (const auto& it : s_visible) {
-        h += (it.kind == PickerItemKind::Separator) ? kPickerSepRowH
-                                                     : kPickerItemRowH;
+    for (int i = kPickerHeaderItems; i < (int)s_visible.size(); ++i) {
+        h += VisibleItemHeight(i);
     }
     return h;
+}
+
+// Top of row i within the scrolling list, before scroll. Pinned rows have none.
+float ScrollLogicalTop(int i) {
+    return VisibleItemLogicalTop(i) - HeaderHeight();
 }
 
 float ClampScroll(float scrollY, float contentH, float viewportH) {
@@ -270,7 +313,8 @@ float ClampScroll(float scrollY, float contentH, float viewportH) {
 
 void ScrollIntoView(int visibleIdx, float& scrollY, float viewportH, float contentH) {
     if (visibleIdx < 0 || visibleIdx >= (int)s_visible.size()) return;
-    const float top = VisibleItemLogicalTop(visibleIdx);
+    if (IsHeaderItem(visibleIdx)) return;   // pinned rows are always in view
+    const float top = ScrollLogicalTop(visibleIdx);
     const float bot = top + VisibleItemHeight(visibleIdx);
     if (top < scrollY) {
         scrollY = top;
@@ -465,7 +509,11 @@ bool CommitFocused() {
 // the panel within [margin, winH - margin].
 void ComputePanelRect(float winW, float winH) {
     const float pickerW = kPickerPanelW;
-    const float pickerH = kPickerPanelH;
+    // Hug the content: the list shows whole rows, up to kPickerVisibleRows.
+    s_contentH = VisibleContentHeight();
+    s_listAreaH = std::min(s_contentH, (float)kPickerVisibleRows * kPickerItemRowH);
+    const float pickerH = kPickerPanelPad + kPickerSearchRowH + kPickerSearchListGap
+                        + HeaderHeight() + s_listAreaH + kPickerPanelPad;
 
     const D2D1_RECT_F inspectorR = Editor_InspectorRect(winW, winH);
 
@@ -502,10 +550,9 @@ void ComputePanelRect(float winW, float winH) {
     // List area dimensions (used by hit-test + render). kPickerSearchListGap
     // sits between the search row and the list to visually separate the
     // two widgets.
-    s_listAreaTop = s_panelRect.top + kPickerPanelPad
+    s_headerTop   = s_panelRect.top + kPickerPanelPad
                     + kPickerSearchRowH + kPickerSearchListGap;
-    s_listAreaH   = s_panelRect.bottom - kPickerPanelPad - s_listAreaTop;
-    s_contentH    = VisibleContentHeight();
+    s_listAreaTop = s_headerTop + HeaderHeight();
     s_scrollY     = ClampScroll(s_scrollY, s_contentH, s_listAreaH);
 
     // Consume the one-shot initial-focus-scroll AFTER s_listAreaH is known.
@@ -517,7 +564,9 @@ void ComputePanelRect(float winW, float winH) {
 
 // Compute screen rect of a visible row.
 D2D1_RECT_F VisibleItemScreenRect(int i) {
-    const float top    = s_listAreaTop + VisibleItemLogicalTop(i) - s_scrollY;
+    const float top    = IsHeaderItem(i)
+                           ? s_headerTop + VisibleItemLogicalTop(i)
+                           : s_listAreaTop + ScrollLogicalTop(i) - s_scrollY;
     const float bottom = top + VisibleItemHeight(i);
     return {s_panelRect.left  + kPickerPanelPad,
             top,
@@ -530,7 +579,7 @@ D2D1_RECT_F VisibleItemScreenRect(int i) {
 // Recessed-lozenge search input — composes the shared field-family vocabulary
 // (Editor_Field_DrawBackground). Policy: EnabledInherited (no SHINE — search is a filter,
 // not a committed value), focused=false (no focus pulse, always-on look),
-// strokeOverride=th.inspectorAccent (accent perimeter for the "always-focused" appearance).
+// strokeOverride=th.fieldFocusEdge (the glass focus edge, for the "always-focused" appearance).
 // Caret blink via cosine ramp on g_animTime; floored alpha so the caret never fully
 // disappears.
 void DrawSearchInput(const D2D1_RECT_F& rowRect, const EditorTheme& th, float fade) {
@@ -547,7 +596,7 @@ void DrawSearchInput(const D2D1_RECT_F& rowRect, const EditorTheme& th, float fa
     Editor_Field_DrawBackground({lozLeft, lozTop, lozRight, lozBottom},
                                  InspectorFieldVisualState::EnabledInherited,
                                  /*focused=*/false, fade,
-                                 &th.inspectorAccent);
+                                 &th.fieldFocusEdge);
 
     // Text + caret.
     const float interiorL = lozLeft  + EditorSemantic::paddingControl;
@@ -556,6 +605,7 @@ void DrawSearchInput(const D2D1_RECT_F& rowRect, const EditorTheme& th, float fa
                                    lozRight - 1.0f, lozBottom - 1.0f};
     g_rt->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
+    Editor_KeepAnimating();   // the caret blinks
     const float blink  = 0.5f * (1.0f + cosf((float)g_animTime * EditorTiming::caretBlinkRate));
     const float caretA = std::max(EditorTiming::caretBlinkFloor, blink);
     D2D1_COLOR_F caretCol = th.textPrimary;
@@ -608,18 +658,15 @@ void DrawSearchInput(const D2D1_RECT_F& rowRect, const EditorTheme& th, float fa
 void DrawListItems(const EditorTheme& th, float fade) {
     auto alpha = [&](D2D1_COLOR_F c, float k) { c.a *= k; return c; };
 
-    // List-area clip.
+    // Scrolling list clip. The pinned rows draw after it, unclipped by the scroll.
     const D2D1_RECT_F clipRect = {s_panelRect.left  + kPickerPanelPad,
                                    s_listAreaTop,
                                    s_panelRect.right - kPickerPanelPad,
                                    s_listAreaTop    + s_listAreaH};
-    g_rt->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-    for (int i = 0; i < (int)s_visible.size(); ++i) {
+    auto drawRow = [&](int i) {
         const PickerItem& it = s_visible[(size_t)i];
         const D2D1_RECT_F r  = VisibleItemScreenRect(i);
-        // Cull rows fully outside the list area.
-        if (r.bottom < clipRect.top || r.top > clipRect.bottom) continue;
 
         if (it.kind == PickerItemKind::Separator) {
             const float midY = (r.top + r.bottom) * 0.5f;
@@ -627,7 +674,7 @@ void DrawListItems(const EditorTheme& th, float fade) {
             g_rt->FillRectangle({r.left + 4.0f, midY - kPickerSepLineH * 0.5f,
                                  r.right - 4.0f, midY + kPickerSepLineH * 0.5f},
                                 g_dynBrush);
-            continue;
+            return;
         }
 
         if (it.kind == PickerItemKind::NoMatch) {
@@ -637,7 +684,7 @@ void DrawListItems(const EditorTheme& th, float fade) {
                                      r.right - kPickerItemTextPadX, r.bottom};
             g_rt->DrawTextW(L"No matching fonts", 17, g_fmtInspectorVal,
                             lr, g_dynBrush);
-            continue;
+            return;
         }
 
         // Inherit / Family rows.
@@ -654,11 +701,9 @@ void DrawListItems(const EditorTheme& th, float fade) {
         float highlightT = 0.0f;
         if (isFocused) highlightT = std::max(highlightT, 1.0f);
         if (isHovered) highlightT = std::max(highlightT, 0.85f);
+        // Glass style: the highlighted row is raised glass, as in the mockups' lists.
         if (highlightT > 0.0f) {
-            D2D1_COLOR_F bg = th.toolbarPillHoverBg;
-            bg.a *= highlightT;
-            g_dynBrush->SetColor(alpha(bg, fade));
-            g_rt->FillRectangle(r, g_dynBrush);
+            Editor_DrawGlass(r, EditorRadius::lg, th.surfaceRowSelected, fade * highlightT);
         }
         // completion — animated press-darken via the shared FLOOR family
         // (EditorTiming::rowPress*); replaces the flat Solid(0x000000, 0.15) snap with
@@ -675,7 +720,7 @@ void DrawListItems(const EditorTheme& th, float fade) {
             bg.b *= (1.0f - k);
             bg.a = std::max(bg.a, darkAlphaFloor);
             g_dynBrush->SetColor(alpha(bg, fade));
-            g_rt->FillRectangle(r, g_dynBrush);
+            g_rt->FillRoundedRectangle({r, EditorRadius::lg, EditorRadius::lg}, g_dynBrush);
         }
 
         // Checked-state accent bar — left edge marks the currently-set family.
@@ -688,7 +733,7 @@ void DrawListItems(const EditorTheme& th, float fade) {
 
         // Label.
         const wchar_t* label = (it.kind == PickerItemKind::Inherit)
-                                  ? L"(inherit)"
+                                  ? L"Default"
                                   : s_families[(size_t)it.familyIdx].c_str();
         D2D1_COLOR_F textCol = (it.kind == PickerItemKind::Inherit)
                                   ? th.inspectorKey      // muted — meta-action
@@ -711,9 +756,18 @@ void DrawListItems(const EditorTheme& th, float fade) {
             if (perFamily) fmt = perFamily;
         }
         g_rt->DrawTextW(label, (UINT32)wcslen(label), fmt, lr, g_dynBrush);
-    }
+    };
 
+    g_rt->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (int i = kPickerHeaderItems; i < (int)s_visible.size(); ++i) {
+        const D2D1_RECT_F r = VisibleItemScreenRect(i);
+        // Cull rows fully outside the list area.
+        if (r.bottom < clipRect.top || r.top > clipRect.bottom) continue;
+        drawRow(i);
+    }
     g_rt->PopAxisAlignedClip();
+
+    for (int i = 0; i < kPickerHeaderItems && i < (int)s_visible.size(); ++i) drawRow(i);
 }
 
 Scrollbar::Params MakeScrollbarParams(float fade) {
@@ -750,8 +804,11 @@ bool InPanel(float px, float py) {
 int HitListRow(float px, float py) {
     if (px < s_panelRect.left + kPickerPanelPad ||
         px > s_panelRect.right - kPickerPanelPad) return -1;
-    if (py < s_listAreaTop || py > s_listAreaTop + s_listAreaH) return -1;
+    if (py < s_headerTop || py > s_listAreaTop + s_listAreaH) return -1;
+    const bool inList = py >= s_listAreaTop;
     for (int i = 0; i < (int)s_visible.size(); ++i) {
+        // A scrolled row under the pinned rows is hidden there; only pinned rows hit above the list.
+        if (IsHeaderItem(i) == inList) continue;
         const D2D1_RECT_F r = VisibleItemScreenRect(i);
         if (r.right <= r.left || r.bottom <= r.top) continue;
         if (px >= r.left && px <= r.right &&
@@ -837,6 +894,8 @@ void Editor_FontPicker_StepAnim(float dt) {
     if (s_closing && s_openT <= 0.001f) {
         // Tween complete — clear residual state.
         TearDown();
+        // Test trace: the close tween is over (once: TearDown leaves the picker inactive).
+        if (Editor_InspectorTraceEnabled()) Editor_InspectorTrace(L"[picker] closed which=font\n");
     }
 }
 
@@ -856,12 +915,9 @@ void Editor_FontPicker_Render(float winW, float winH) {
 
     ComputePanelRect(winW, winH);
 
-    // Drop shadow + panel.
-    Editor_DrawFloatingPanel(s_panelRect,
-                             /*radius=*/EditorRadius::lg,
-                             alpha(th.glassPanel, fade),
-                             alpha(th.floatingPanelEdge.solid, fade),
-                             /*shadowAlpha=*/fade);
+    // Glass style: floating glass panel over an opaque black base.
+    Editor_DrawFloatingGlass(s_panelRect, EditorRadius::panel, th.surfacePanel,
+                             th.chromeWindowBg, fade);
 
     // Apply scissor to the panel rect so anything drawn out-of-bounds
     // doesn't bleed (defensive — the scrollbar + lozenge clip themselves).

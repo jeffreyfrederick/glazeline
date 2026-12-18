@@ -26,7 +26,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
 #include <map>
 #include <string>
 
@@ -37,18 +36,24 @@
 #include "editor_inspector.h"  // Editor_Inspector_HandleClick
 #include "editor_inspector_pickers.h"  // color picker input gates
 #include "editor_font_picker.h"        // Polish #8: font picker input gates
+#include "editor_content_mode.h"
 #include "editor_content_panel.h"
-#include "editor_dock_window.h"        // dock owner-modal input-pause gates
 #include "editor_constants.h"  // kEditorSnapGridPx
 #include "editor_persist.h"     // Persist_IsProfileDirty for dropdown labels
 #include "editor_undo.h"       // Editor_Undo_Begin / _Commit / _Abort / Editor_Undo / Editor_Redo
+#include "editor_widgets.h"    // Editor_Widget_Delete
+#include "editor_structure.h"  // Add placement, delete cleanup
 #include "editor_modal.h"      // modal input-gate at editor entry-point level
 #include "editor_popup.h"      // popup input-gate + Editor_ShowPopup
 #include "editor_shell.h"      // EditorMode, g_editorMode, EditorShell, Editor_ResolveShell
 #include "editor_viewport.h"   // g_rt, g_windowHeight, EditorViewport, Editor_ResolveViewport, Editor_ViewToCanvas
 #include "editor_overlay.h"    // g_animTime / g_warn* not used here; kept for shared editor decls if needed
 #include "../app_config.h"     // AppConfig + extern g_cfg — editor profile accessors
-#include "../layout/layout_compile.h"  // AvailableLayoutRect for free-drag inverse conversion
+#include "../layout/layout_compile.h"  // compile types
+#include "../render/render_layout.h"   // EffectiveBrandRect / EffectiveClockRect, ArtboardWidth, g_zoneDrawnRects
+
+void RefreshActiveProfileResourcesKeepWindow();  // main.cpp — the same, window untouched
+extern std::vector<Zone> g_zones;                // main.cpp — runtime zones (zone-drawn trace)
 
 // ─── Canvas interaction state (single source of truth) ─────────────────────
 int   g_editorHoverIdx  = -1;
@@ -275,6 +280,62 @@ void Editor_ZoomToSelection()
     Editor_SetZoomCenterOnCanvas(fit, selCx, selCy);
 }
 
+// Auto fit (2b): until the user zooms or pans, the strip sits centered in the canvas at
+// 100%, scaled down only when it is wider or taller than the space (never up). Re-run
+// every frame so a window resize or a new strip size keeps it right. A zoom or scroll
+// value that differs from what auto fit last wrote means the user took over; auto fit
+// then stays off for this profile until it is turned back on (editor enter with no saved
+// manual view, or Editor_SetAutoFit).
+static bool  s_autoFit       = true;
+static bool  s_autoWritten   = false;
+static float s_autoZoom = 1.0f, s_autoScrollX = 0.0f, s_autoScrollY = 0.0f;
+static std::map<int, bool> s_profileAutoFit;   // per profile, beside s_profileViews
+
+static bool NoAutoFitForTests()
+{
+    static const bool s_off = GetEnvironmentVariableW(L"GLAZELINE_TEST_NO_AUTOFIT", nullptr, 0) > 0;
+    return s_off;
+}
+
+void Editor_SetAutoFit(bool on)
+{
+    s_autoFit     = on;
+    s_autoWritten = false;
+}
+
+void Editor_StepAutoFit()
+{
+    // Runs at the start of every frame, so the test sync is stepped here too (it self-gates
+    // and costs one compare when no script is waiting).
+    Editor_TestSync_Step();
+    if (g_editorMode != EditorMode::LayoutEdit || !g_rt) return;
+    // Test hook: GLAZELINE_TEST_NO_AUTOFIT keeps the old placement (100%, top left) that
+    // older scripts click by fixed screen positions.
+    if (NoAutoFitForTests()) return;
+    if (s_autoWritten && (g_editorUserZoom != s_autoZoom ||
+                          g_editorScrollX  != s_autoScrollX ||
+                          g_editorScrollY  != s_autoScrollY)) {
+        s_autoFit = false;
+        s_autoWritten = false;
+    }
+    if (!s_autoFit) return;
+    const float winW    = g_rt->GetSize().width;
+    const float clientH = g_rt->GetSize().height;
+    const EditorShell s = Editor_ResolveShell(winW, clientH);
+    const float availW = std::max(1.0f, (s.interior.right - s.interior.left) - 2.0f * kEditorStagePadPx);
+    const float availH = std::max(1.0f, (s.interior.bottom - s.interior.top) - 2.0f * kEditorStagePadPx);
+    const float canvasW = std::max(1.0f, ArtboardWidth());
+    const float canvasH = std::max(1.0f, ArtboardHeight());
+    const float zoom = std::min(1.0f, std::min(availW / canvasW, availH / canvasH));
+    Editor_SetZoomCenterOnCanvas(zoom, canvasW * 0.5f, canvasH * 0.5f);
+    s_autoZoom    = g_editorUserZoom;
+    s_autoScrollX = g_editorScrollX;
+    s_autoScrollY = g_editorScrollY;
+    s_autoWritten = true;
+}
+
+bool Editor_AutoFitOn() { return s_autoFit; }
+
 // per-profile editor-view persistence.
 //
 // Editor_SaveCurrentProfileView snapshots the live zoom + scroll into
@@ -295,11 +356,16 @@ void Editor_SaveCurrentProfileView()
     v.scrollX     = g_editorScrollX;
     v.scrollY     = g_editorScrollY;
     v.initialized = true;
+    s_profileAutoFit[g_activeProfileIdx] = s_autoFit;
 }
 
 void Editor_LoadProfileViewOrFit()
 {
     if (g_activeProfileIdx < 0) return;
+    // Auto fit unless the user had set their own view for this profile.
+    auto af = s_profileAutoFit.find(g_activeProfileIdx);
+    Editor_SetAutoFit(af == s_profileAutoFit.end() || af->second);
+    if (s_autoFit && !NoAutoFitForTests()) { Editor_StepAutoFit(); return; }
     auto it = s_profileViews.find(g_activeProfileIdx);
     if (it != s_profileViews.end() && it->second.initialized) {
         g_editorUserZoom = it->second.zoom;
@@ -366,23 +432,15 @@ static void EditorFlagTrace_(const wchar_t* kind, bool o, bool g, bool gp) {
     _snwprintf_s(buf, _TRUNCATE, L"[glazeline] flag-%ls: overlay=%d grid=%d gaps=%d\n",
                kind, (int)o, (int)g, (int)gp);
     OutputDebugStringW(buf);
-    wchar_t path[MAX_PATH] = {};
-    if (GetEnvironmentVariableW(L"GLAZELINE_TRACE_LOG", path, MAX_PATH) == 0) return;
-    std::ofstream f(path, std::ios::binary | std::ios::app);
-    if (!f.is_open()) return;
-    int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
-    if (n > 1) {
-        std::string s((size_t)n - 1, '\0');
-        WideCharToMultiByte(CP_UTF8, 0, buf, -1, s.data(), n, nullptr, nullptr);
-        f << s;
-    }
+    Editor_TraceAppend(buf);
 }
 
 void Editor_PushFlagsForEditorEnter() {
     s_savedOverlay = g_debugOverlay;
     s_savedGrid    = g_editorGrid;
     s_savedGaps    = g_editorGaps;
-    g_debugOverlay = true;
+    // Labels (g_debugOverlay, the engine's labels on every zone) starts off: the selection tag says what
+    // is selected. It keeps whatever the strip had (F2 / GLAZELINE_DEBUG_OVERLAY).
     g_editorGrid   = true;
     g_editorGaps   = true;
     EditorFlagTrace_(L"push-saved", s_savedOverlay, s_savedGrid, s_savedGaps);
@@ -403,17 +461,23 @@ float          g_editorDragStartOuterX = 0.0f;
 float          g_editorDragStartOuterY = 0.0f;
 float          g_editorDragStartOuterW = 0.0f;
 float          g_editorDragStartOuterH = 0.0f;
-float          g_editorDragStartSize   = 0.0f;
-float          g_editorDragStartWidth  = 0.0f;
-float          g_editorDragStartHeight = 0.0f;
-bool           g_editorDragStartHadSize   = false;
-bool           g_editorDragStartHadWidth  = false;
-bool           g_editorDragStartHadHeight = false;
-float          g_editorDragStartParentInnerW = 0.0f;
-float          g_editorDragStartParentInnerH = 0.0f;
-float          g_editorDragStartSlotAvailW   = 0.0f;
-float          g_editorDragStartSlotAvailH   = 0.0f;
-float          g_editorDragStartPrevSiblingMajorSize = 0.0f;
+// Sides (format 2 step 6): what the dragged handle's edge on each axis does, planned at the
+// press (Editor_Side_Plan: the space it moves, its limits). An axis the handle doesn't move,
+// or one that takes whole grid cells (below), has no plan (ok = false).
+static SideDrag s_planX, s_planY;
+// Whether the preview follows the plan on that axis (false while a grid edge takes cells).
+static bool s_planXLive = false, s_planYLive = false;
+// Grid spans (2b, option 5): a grid child's right / bottom edge dragged past its cells
+// takes whole cells (colSpan / rowSpan). Track = one cell's size plus its gap; the max
+// span is the most cells that still leave every child of the grid placed inside it.
+struct GridSpanAxis {
+    bool  on = false;         // the child is in a grid and this axis's edge can take cells
+    float track = 0.0f;       // one cell, canvas px
+    float gap = 0.0f;
+    int   startSpan = 1, maxSpan = 1, previewSpan = 1;
+    float Extent(int s) const { return (float)s * track + (float)(s - 1) * gap; }
+};
+static GridSpanAxis s_spanX, s_spanY;
 
 float g_editorPreviewX = 0.0f;
 float g_editorPreviewY = 0.0f;
@@ -460,13 +524,7 @@ void Editor_HoverTrace(const wchar_t* line) {
     if (!s_htEnabled) return;
     OutputDebugStringW(line);
     if (s_htPath.empty()) return;
-    std::ofstream f(s_htPath, std::ios::binary | std::ios::app);
-    if (!f.is_open()) return;
-    int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return;
-    std::string buf((size_t)n - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, line, -1, buf.data(), n, nullptr, nullptr);
-    f << buf;
+    Editor_TraceAppend(line);
 }
 
 // ─── GLAZELINE_DRAG_TRACE ────────────────────────────
@@ -494,13 +552,7 @@ void Editor_DragTrace(const wchar_t* line) {
     if (!s_dtEnabled) return;
     OutputDebugStringW(line);
     if (s_dtPath.empty()) return;
-    std::ofstream f(s_dtPath, std::ios::binary | std::ios::app);
-    if (!f.is_open()) return;
-    int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return;
-    std::string buf((size_t)n - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, line, -1, buf.data(), n, nullptr, nullptr);
-    f << buf;
+    Editor_TraceAppend(line);
 }
 
 // ─── GLAZELINE_RESIZE_SNAP_TRACE ─────────────────────
@@ -530,13 +582,7 @@ void Editor_ResizeSnapTrace(const wchar_t* line) {
     if (!s_rstEnabled) return;
     OutputDebugStringW(line);
     if (s_rstPath.empty()) return;
-    std::ofstream f(s_rstPath, std::ios::binary | std::ios::app);
-    if (!f.is_open()) return;
-    int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return;
-    std::string buf((size_t)n - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, line, -1, buf.data(), n, nullptr, nullptr);
-    f << buf;
+    Editor_TraceAppend(line);
 }
 
 // ─── drag-state singletons + tween primitive ─────────
@@ -635,7 +681,7 @@ namespace {
         // Editor_FindCrossContainerDest (source identity for self/descendant gate),
         // container ghost render (subtree root for translate), snap-back target lookup
         // (find compiled outerRect for the dragged container), recursive min-size predicate
-        // (container being squeezed-tested against dest's predicted incoming dims). Field
+        // (container being size-tested against dest's predicted incoming dims). Field
         // stays nullptr for leaf drags and free-drags; EditorDragMode{} reset clears it
         // back at every cancel/commit.
         ProfileLayout* draggedContainerPtr = nullptr;
@@ -673,14 +719,8 @@ namespace {
         // Pre-author fields mirror exactly the 15 fields the helper clears / sets — align
         // is preserved by reauthor, so no snapshot.
         bool   didReauthor           = false;
-        float  preAuthorSize         = 0.0f;
-        float  preAuthorFlex         = 0.0f;
-        float  preAuthorWidth        = 0.0f;
-        float  preAuthorHeight       = 0.0f;
-        bool   preAuthorHasSize      = false;
-        bool   preAuthorHasFlex      = false;
-        bool   preAuthorHasWidth     = false;
-        bool   preAuthorHasHeight    = false;
+        AxisSize preAuthorW;
+        AxisSize preAuthorH;
         int    preAuthorColSpan      = 1;
         int    preAuthorRowSpan      = 1;
         bool   preAuthorHasCol       = false;
@@ -727,6 +767,19 @@ namespace {
         // empty space between containers). Persist semantic — MM doesn't
         // cancel; LBUP in this state fires drop-rejected.
         bool            inNoHitTransit         = false;
+        // Where the item will land (picture 28), found on every move by
+        // Editor_FindDropLanding. Nothing is moved before release, so debugRects and the
+        // tree pointers stay as they were at threshold-cross until then.
+        int            draggedIdx  = -1;        // debugRects index of the dragged item
+        std::wstring   label;                   // its name, for the pill under the pointer
+        bool           landFound   = false;     // the pointer is over a container
+        bool           landOk      = false;     // ... that can take the item there
+        ProfileLayout* landParent  = nullptr;
+        int            landIndex   = -1;        // insert before this child (as children are now)
+        int            landDestIdx = -1;        // debugRects index of that container
+        bool           landIsBox   = false;     // empty container: the marker is its inside
+        D2D1_RECT_F    landMarker  = {0, 0, 0, 0};
+        const wchar_t* landReason  = nullptr;   // why not, in plain words
         // V15-2.2 — ghost thumbnail fields RETIRED. V15-2's ghostHasContent / ghostLabel /
         // ghostLayout (cached IDWriteTextLayout) and V15-2.1's ghostSwatchColor
         // (parent-depth-palette color) were both wrong abstractions per V15 user feedback
@@ -780,6 +833,13 @@ namespace {
 // Editor_CancelDrag below this comment needs to call it for the container-path snap-back
 // target lookup, which precedes the definition by file order.
 static D2D1_RECT_F Editor_LookupContainerOuterCanvas(ProfileLayout* target);
+
+// Dragging the brand or the clock (defined with them, at the end of this file).
+static void WidgetDrag_Arm(HWND hwnd, EditorChromeSel which, POINT pt);
+static bool WidgetDrag_OnMouseMove(HWND hwnd, POINT pt);
+static bool WidgetDrag_OnLButtonUp(HWND hwnd);
+static bool WidgetDrag_Moved();
+static void WidgetDrag_Cancel();
 
 // `static` dropped + header decl added in editor_input.h so main.cpp's profile-switch
 // dispatch can call this directly (A4: profile-switch-mid-drag cancel hook). Default
@@ -953,14 +1013,8 @@ void Editor_CancelDrag(const wchar_t* reason,
             origIdx < (int)originalParent->children.size())
         {
             LayoutChild& leaf = originalParent->children[(size_t)origIdx];
-            leaf.size      = s_dragMode.preAuthorSize;
-            leaf.flex      = s_dragMode.preAuthorFlex;
-            leaf.width     = s_dragMode.preAuthorWidth;
-            leaf.height    = s_dragMode.preAuthorHeight;
-            leaf.hasSize   = s_dragMode.preAuthorHasSize;
-            leaf.hasFlex   = s_dragMode.preAuthorHasFlex;
-            leaf.hasWidth  = s_dragMode.preAuthorHasWidth;
-            leaf.hasHeight = s_dragMode.preAuthorHasHeight;
+            leaf.w         = s_dragMode.preAuthorW;
+            leaf.h         = s_dragMode.preAuthorH;
             leaf.colSpan   = s_dragMode.preAuthorColSpan;
             leaf.rowSpan   = s_dragMode.preAuthorRowSpan;
             leaf.hasCol    = s_dragMode.preAuthorHasCol;
@@ -972,121 +1026,12 @@ void Editor_CancelDrag(const wchar_t* reason,
     }
     // B: free-drag-revert branch retired with the absolute layout type.
 
-    // V15-3.1 — snap-back arm decision. Determined BEFORE the s_dragMode clear because the
-    // gate reads the still-live drag state; the actual snap-back arm runs AFTER
-    // ApplyFullLayoutPipeline so the source-slot target rect can be read from the
-    // post-restore debugRects.
-    //
-    //   wasModeActive       — drag-mode was past threshold-cross (ghost
-    //                          was visible to the user)
-    //   !isFreeDrag         — manual-coord free-drag has its own anchor
-    //                          model
-    //   leaf OR container    — !zoneId.empty() for leaves; 6b-b extends
-    //                          to containers via isContainerDrag +
-    //                          draggedContainerPtr (Pattern-15-durable
-    //                          identity carries through the s_dragMode
-    //                          reset via captured snapshot below).
-    // Below-threshold-up cancels skip naturally — wasModeActive is false (the threshold was
-    // never crossed, so s_dragMode.active never flipped true). Same exclusion shape as the
-    // V15-2.2 ghost-was-visible gate.
-    const bool shouldSnapBack =
-        wasModeActive &&
-        ((!s_dragMode.isContainerDrag && !s_dragMode.zoneId.empty()) ||
-         (s_dragMode.isContainerDrag && s_dragMode.draggedContainerPtr));
-    const D2D1_POINT_2F snapBackCursorPos = s_dragMode.cursorCanvas;
-    const std::wstring  snapBackZoneId    = s_dragMode.zoneId;
-    // b — container-path snap-back captures.
-    const bool snapBackIsContainer        = s_dragMode.isContainerDrag;
-    ProfileLayout* snapBackContainerPtr   = s_dragMode.draggedContainerPtr;
-
+    // Nothing moves during a drag (the landing is only shown), so a cancel is a state wipe:
+    // no revert, no rebuild, and the selection stays.
     s_dragCandidate           = EditorDragCandidate{};
     s_dragMode                = EditorDragMode{};
     s_dragPreDirtyProfileIdx  = -1;
     s_dragPreDirty            = false;
-    if (wasModeActive) ApplyFullLayoutPipeline();
-
-    // V15-3.1 — snap-back arm (rejection path). Runs AFTER ApplyFullLayoutPipeline so
-    // debugRects reflects the post-Shape-C/C'/C''/C''' state — the dragged leaf is at
-    // originalParent->children[originalSlotIdx], compiled at the source slot's natural
-    // rect. Lookup is zoneId-keyed so it survives any sibling reordering inside the
-    // original parent.
-    //
-    // Re-arms a minimal s_dragMode (active=true + zoneId + cursorCanvas + snap-back fields)
-    // so the existing ghost / placeholder accessors continue to gate true during the
-    // animation window. Other drag state (originalSlotIdx, prospectiveSlotIdx, didReauthor,
-    // etc.) stays at default-constructed values — they're not consulted by any accessor
-    // that fires during snap-back, and snap-back teardown in Editor_AdvanceZoneTweens does
-    // a wholesale clear at animation end.
-    if (shouldSnapBack) {
-        DisplayProfile* p = Editor_ActiveProfileMut();
-        if (p) {
-            D2D1_RECT_F targetRect{0, 0, 0, 0};
-            bool found = false;
-            // b — container-path target lookup. For container drags, find debugRect via
-            // editChild->nested == draggedContainerPtr (or editParent for root). Mirrors
-            // leaf path but keyed by Pattern-15 container identity rather than zoneId. Uses
-            // Editor_LookupContainerOuterCanvas (6b-a helper now active for its second
-            // canonical caller).
-            if (snapBackIsContainer && snapBackContainerPtr) {
-                targetRect = Editor_LookupContainerOuterCanvas(snapBackContainerPtr);
-                found = (targetRect.right > targetRect.left &&
-                         targetRect.bottom > targetRect.top);
-            } else {
-                for (const auto& d : p->debugRects) {
-                    if (!d.isContainer && d.zoneId == snapBackZoneId) {
-                        targetRect = D2D1_RECT_F{
-                            d.outerX, d.outerY,
-                            d.outerX + d.outerW,
-                            d.outerY + d.outerH
-                        };
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            if (found) {
-                const float w = targetRect.right - targetRect.left;
-                const float h = targetRect.bottom - targetRect.top;
-                const D2D1_RECT_F startRect{
-                    snapBackCursorPos.x - w * 0.5f,
-                    snapBackCursorPos.y - h * 0.5f,
-                    snapBackCursorPos.x + w * 0.5f,
-                    snapBackCursorPos.y + h * 0.5f
-                };
-                s_dragMode.active             = true;
-                // b — re-arm Pattern-15 identity unconditionally. Container/leaf are
-                // mutually exclusive (container zoneId is empty by threshold-cross setter;
-                // leaf draggedContainerPtr is nullptr), so blanket writes produce the
-                // correct gating state for whichever path armed the snap-back.
-                s_dragMode.zoneId              = snapBackZoneId;
-                s_dragMode.isContainerDrag     = snapBackIsContainer;
-                s_dragMode.draggedContainerPtr = snapBackContainerPtr;
-                s_dragMode.cursorCanvas       = snapBackCursorPos;
-                s_dragMode.anchorOuterRect    = startRect;
-                // V15-3.1 (revised) — rejection-flash arm. Reason "drop-rejected" → flash
-                // precedes snap-back (D4); state machine in Editor_AdvanceZoneTweens
-                // transitions flash → snap-back after kFlashDurationSec. Every other reason
-                // → snap-back fires directly. Both paths populate the snap-back rect pair
-                // so the transition is data-ready when flash ends. std::wstring comparison
-                // instead of wcscmp — avoids the <cwchar> include dependency; reason is a
-                // short literal so the temporary wstring allocation is negligible on a
-                // per-cancel path (no per-frame cost).
-                const bool isRejection =
-                    reason && std::wstring(reason) == L"drop-rejected";
-                s_dragMode.snapBackStartRect  = startRect;
-                s_dragMode.snapBackTargetRect = targetRect;
-                if (isRejection) {
-                    s_dragMode.flashActive  = true;
-                    s_dragMode.flashStartT  = (float)g_animTime;
-                    // snapBackActive stays false; per-frame transition
-                    // will set it + reset snapBackStartT when flash ends.
-                } else {
-                    s_dragMode.snapBackActive = true;
-                    s_dragMode.snapBackStartT = (float)g_animTime;
-                }
-            }
-        }
-    }
 }
 
 // dirty-flicker suppression query. Toolbar / status-strip / dropdown all call
@@ -1279,7 +1224,19 @@ void Editor_RetargetTweensAfterRecompile()
             const std::wstring& gone = s_zoneTweens[i].zoneId;
             if (s_dragMode.active && !s_dragMode.zoneId.empty() &&
                 s_dragMode.zoneId == gone) {
-                Editor_CancelDrag(L"recompile-invalidated");
+                if (s_dragMode.flashActive || s_dragMode.snapBackActive) {
+                    // Only the snap-back animation is left, and its zone is gone: end it as
+                    // its last frame does. Cancelling would re-run the layout from inside
+                    // this loop and drop the pending undo step of the edit in progress.
+                    s_dragMode               = EditorDragMode{};
+                    s_dragPreDirtyProfileIdx = -1;
+                    s_dragPreDirty           = false;
+                } else {
+                    // The cancel re-runs the layout, and this pass with it, which drops
+                    // every stale entry. i and seen[] no longer match the vector.
+                    Editor_CancelDrag(L"recompile-invalidated");
+                    return;
+                }
             }
             // decrement on drop of an animating entry (the true→false edge for the active
             // count; the per-entry flag disappears with the erase).
@@ -1527,12 +1484,10 @@ static bool Editor_GridIsPureAuto(const ProfileLayout* pl)
 // V15-3 — Flag A reauthor primitive.
 //
 //   Cleared unconditionally:
-//     size, hasSize, flex, hasFlex
-//     width, hasWidth, height, hasHeight
+//     width and height ← Fill (weight 1): flex 1 along a Row / Column, the full cross
+//                         extent, the whole cell in a Grid
 //     col, hasCol, row, hasRow
 //     colSpan ← 1, rowSpan ← 1
-//   Set per dest type AFTER clear:
-//     Grid:       leave at (0, false)          (cell sizing takes over)
 //   Preserved (semantic intent travels):
 //     zoneId, nested, align
 //
@@ -1547,18 +1502,12 @@ static bool Editor_GridIsPureAuto(const ProfileLayout* pl)
 // from the same WM_MOUSEMOVE cross-container pathway and references no types those don't
 // already require.
 static void Editor_ReauthorLeafForDestContainer(LayoutChild& leaf,
-                                                LayoutType destType)
+                                                LayoutType /*destType*/)
 {
     // Clear sizing fields wholesale — single source of truth for
     // "this leaf has no dest-type-specific authoring anymore."
-    leaf.size      = 0.0f;
-    leaf.flex      = 0.0f;
-    leaf.hasSize   = false;
-    leaf.hasFlex   = false;
-    leaf.width     = 0.0f;
-    leaf.height    = 0.0f;
-    leaf.hasWidth  = false;
-    leaf.hasHeight = false;
+    leaf.w         = AxisSize::Fill();
+    leaf.h         = AxisSize::Fill();
     leaf.col       = 0;
     leaf.row       = 0;
     leaf.hasCol    = false;
@@ -1567,46 +1516,10 @@ static void Editor_ReauthorLeafForDestContainer(LayoutChild& leaf,
     leaf.rowSpan   = 1;
     // zoneId, nested, align deliberately untouched. Align is cross-container user intent
     // (Start/Center/End reads semantically the same regardless of dest type).
-
-    // Per-destination default.
-    if (destType == LayoutType::Column || destType == LayoutType::Row) {
-        leaf.flex    = 1.0f;
-        leaf.hasFlex = true;
-    }
 }
 
-// V15-4a — 3-state result for the cross-container hit-test. Valid → caller commits via
-// existing reauthor + erase+insert + reflow branch. Rejected → caller persists drag-mode +
-// sets hover-rejection state (V15-4b) and the LBUP arm fires drop-rejected when release
-// lands on the rejected target. NoHit → caller collapses to drop-rejected cancel (cursor is
-// outside every container; same semantic as today's "return false" path). RejectionReason
-// carries the failure class so the LBUP cancel emits a trace suffix distinguishing
-// NonSibling / MixedGrid / MinSize; ignored when result != Rejected.
-//
-// Enums forward-declared above the anonymous namespace (above line 295) so EditorDragMode
-// can use RejectionReason as a field default; this is the canonical site for the doc-block.
-//
-// V15-1 — destination descriptor returned by Editor_FindCrossContainerDest. Replaces the
-// pre-V15-1 two-out-pointer signature so the function can also communicate "this
-// destination was grown during qualification" back to the caller. didAutoGrow + origRows +
-// origColumns + growAxis are populated when wouldOverflow fired and the dest's rows/columns
-// were mutated; the caller mirrors them into s_dragMode for the Editor_CancelDrag Shape C''
-// un-grow primitive. V15-4a — extended with result + rejReason so the caller can
-// distinguish Valid (commit) from Rejected/NoHit (cancel) and later (V15-4b)
-// Rejected-from-NoHit for hover feedback.
-struct CrossContainerDest {
-    ProfileLayout* dest         = nullptr;
-    int            destDbgIdx   = -1;
-    bool           didAutoGrow  = false;
-    int            origRows     = 0;
-    int            origColumns  = 0;
-    wchar_t        growAxis     = 0;   // L'R' / L'C' / 0
-    CrossContainerResult result    = CrossContainerResult::NoHit;
-    RejectionReason      rejReason = RejectionReason::NonSibling;
-};
-
 // b — R-D-3 recursive container-fit predicate. Speculatively compiles `container` against
-// an (availW × availH) outer rect using CompileLinear-style squeeze math. Returns false iff
+// an (availW × availH) outer rect using CompileLinear's sizing math. Returns false iff
 // any LEAF descendant's major dim falls below kMinLeafReadableHeightPx. R-D-3 shape:
 // Column/Row recursive (inner content checked); Grid sub-containers conservative-pass
 // (assume children fit) per the ratifier's LOC trade. Mirrors PredictMinSizeOk's
@@ -1635,8 +1548,9 @@ static bool Editor_PredictContainerFitsAt(const ProfileLayout* container,
     if (majorLen <= 0.0f || crossLen <= 0.0f) return false;
     float sumFixed = 0.0f, sumFlex = 0.0f;
     for (const auto& ch : container->children) {
-        if (ch.hasSize) sumFixed += ch.size;
-        if (ch.hasFlex) sumFlex  += ch.flex;
+        const AxisSize& m = MainSize(ch, container->type);
+        if (m.IsFixed()) sumFixed += m.value;
+        else             sumFlex  += m.value;
     }
     const int   n        = (int)container->children.size();
     // Row containers consume columnGap; Column containers consume rowGap. axisIsX captured
@@ -1645,16 +1559,13 @@ static bool Editor_PredictContainerFitsAt(const ProfileLayout* container,
     const int   axisGap  = axisIsX ? container->columnGap : container->rowGap;
     const float totalGap = (float)(axisGap * std::max(0, n - 1));
     float aFlex = std::max(0.0f, majorLen - sumFixed - totalGap);
-    float squeezeRatio = 1.0f;
-    if (sumFixed + totalGap > majorLen + 0.5f) {
-        const float availForFixed = std::max(0.0f, majorLen - totalGap);
-        squeezeRatio = (sumFixed > 0.0f) ? availForFixed / sumFixed : 1.0f;
-        aFlex = 0.0f;
-    }
+    // Fixed sizes never shrink (CompileLinear): an overflowing container leaves Fill 0.
+    if (sumFixed + totalGap > majorLen + 0.5f) aFlex = 0.0f;
     for (const auto& ch : container->children) {
+        const AxisSize& m = MainSize(ch, container->type);
         float major = 0.0f;
-        if      (ch.hasSize)                    major = ch.size * squeezeRatio;
-        else if (ch.hasFlex && sumFlex > 0.0f)  major = (ch.flex / sumFlex) * aFlex;
+        if      (m.IsFixed())     major = m.value;
+        else if (sumFlex > 0.0f)  major = (m.value / sumFlex) * aFlex;
         if (ch.nested) {
             const float childW = axisIsX ? major : crossLen;
             const float childH = axisIsX ? crossLen : major;
@@ -1667,248 +1578,189 @@ static bool Editor_PredictContainerFitsAt(const ProfileLayout* container,
     return true;
 }
 
-// V15-4a — Column/Row min-size predicate. Replicates the CompileLinear squeeze math
-// (layout_compile.cpp) on a speculative post-drop child list (existing dest->children +
-// incoming reauthored leaf at flex=1, matching Editor_ReauthorLeafForDestContainer).
-// Returns true iff every resulting child major dimension stays at or above
-// kMinLeafReadableHeightPx. Threshold applied uniformly to Column (major=height) and Row
-// (major=width) per V15-4 Flag 4 ratification. Permissive on unexpected inputs (null
-// pointers, non-linear dest type) — V15-4a is a refactor; defensive false-positives are
-// acceptable (drops at least as many as today), defensive false-negatives are not.
-//
-// b — `draggedContainer` parameter (nullable). When non-null AND the existing flat-children
-// + incoming-leaf checks pass, additionally invokes Editor_PredictContainerFitsAt on the
-// dragged container at the predicted incoming geometry (R-D-3). Leaf drags pass nullptr and
-// behave byte-identically to V15-4a.
-static bool Editor_PredictMinSizeOk(const ProfileLayout* dest,
-                                    const LayoutDebugRect& destRect,
-                                    const ProfileLayout* sourceParent,
-                                    int sourceSlotIdx,
-                                    const ProfileLayout* draggedContainer = nullptr)
+// ─── Where a dragged item lands (format 2 step 4, picture 28) ───────────────
+// Any zone or container can go into any container, the strip included. The landing is the
+// deepest container under the pointer (the dragged item and everything inside it don't
+// count); within kDropEdgeBandPx of a nested container's side along its parent's direction
+// it is the parent instead, just before or after that container, so the space beside a
+// container that fills its parent can still be reached. Inside, the place is picked by the
+// middles of the items already there. The item keeps its own Width and Height. Refused:
+// a grid whose places are written in the file, or one it doesn't already sit in, and a
+// place where an item would end up under the minimum (kMinLeafReadableHeightPx) when it
+// wasn't before.
+static constexpr float kDropEdgeBandPx = 12.0f;   // screen px; a hit tolerance, like kEditorHandleHit
+static const wchar_t kDropRefuseRoom[] = L"There isn't room for it there.";
+static const wchar_t kDropRefuseGrid[] =
+    L"This grid's places are set in the layout file, so it can't take items by dragging.";
+
+// Whether `item` fits in `dest` (Across or Stacked): no Fill item ends up under the minimum
+// unless one already was, and a container's own items still fit at its new size unless
+// they already didn't. Mirrors CompileLinear's sizing (Fixed exact, Fill shares the rest).
+static bool Editor_DropLeavesRoom(const ProfileLayout* dest, const LayoutDebugRect& destRect,
+                                  const LayoutChild& item, bool sameParent, int srcIdx,
+                                  const LayoutDebugRect& itemRect)
 {
-    if (!dest || !sourceParent) return true;
-    if (dest->type != LayoutType::Column && dest->type != LayoutType::Row) return true;
-    if (sourceSlotIdx < 0 ||
-        sourceSlotIdx >= (int)sourceParent->children.size()) return true;
-    const bool axisIsX = (dest->type == LayoutType::Row);
+    if (dest->type != LayoutType::Row && dest->type != LayoutType::Column) return true;
+    const bool  axisIsX  = (dest->type == LayoutType::Row);
     const float majorLen = axisIsX ? destRect.innerW : destRect.innerH;
-    float sumFixed = 0.0f, sumFlex = 0.0f;
-    for (const auto& ch : dest->children) {
-        if (ch.hasSize) sumFixed += ch.size;
-        if (ch.hasFlex) sumFlex  += ch.flex;
-    }
-    sumFlex += 1.0f;  // incoming reauthored leaf (Column/Row → flex=1)
-    const int   n        = (int)dest->children.size() + 1;
-    // axisIsX captured above; Row → columnGap, Column → rowGap.
+    const float crossLen = axisIsX ? destRect.innerH : destRect.innerW;
     const int   axisGap  = axisIsX ? dest->columnGap : dest->rowGap;
-    const float totalGap = (float)(axisGap * std::max(0, n - 1));
-    float aFlex = std::max(0.0f, majorLen - sumFixed - totalGap);
-    float squeezeRatio = 1.0f;
-    if (sumFixed + totalGap > majorLen + 0.5f) {
-        const float availForFixed = std::max(0.0f, majorLen - totalGap);
-        squeezeRatio = (sumFixed > 0.0f) ? availForFixed / sumFixed : 1.0f;
-        aFlex = 0.0f;
+    auto leftover = [&](float sumFixed, int n) {
+        return std::max(0.0f, majorLen - sumFixed - (float)(axisGap * std::max(0, n - 1)));
+    };
+    constexpr float kNoFill = 1.0e9f;   // "no Fill item": nothing to fall under the minimum
+    float fixedB = 0.0f, flexB = 0.0f, minWB = kNoFill;
+    int   nB = 0;
+    for (int i = 0; i < (int)dest->children.size(); ++i) {
+        if (sameParent && i == srcIdx) continue;
+        const AxisSize& m = MainSize(dest->children[(size_t)i], dest->type);
+        if (m.IsFixed()) fixedB += m.value;
+        else { flexB += m.value; minWB = std::min(minWB, m.value); }
+        ++nB;
     }
-    for (const auto& ch : dest->children) {
-        float major = 0.0f;
-        if      (ch.hasSize)                    major = ch.size * squeezeRatio;
-        else if (ch.hasFlex && sumFlex > 0.0f)  major = (ch.flex / sumFlex) * aFlex;
-        if (major < kMinLeafReadableHeightPx) return false;
-    }
-    const float incoming = (sumFlex > 0.0f) ? (1.0f / sumFlex) * aFlex : 0.0f;
-    if (incoming < kMinLeafReadableHeightPx) return false;
-    // b — R-D-3 container fit recursion.
-    if (draggedContainer) {
-        const float crossLen = axisIsX ? destRect.innerH : destRect.innerW;
-        const float occW = axisIsX ? incoming : crossLen;
-        const float occH = axisIsX ? crossLen : incoming;
-        if (!Editor_PredictContainerFitsAt(draggedContainer, occW, occH))
-            return false;
+    const AxisSize& im = MainSize(item, dest->type);
+    const float fixedA = fixedB + (im.IsFixed() ? im.value : 0.0f);
+    const float flexA  = flexB  + (im.IsFixed() ? 0.0f : im.value);
+    const float minWA  = im.IsFixed() ? minWB : std::min(minWB, im.value);
+    const float before = flexB > 0.0f ? minWB / flexB * leftover(fixedB, nB) : kNoFill;
+    const float after  = flexA > 0.0f ? minWA / flexA * leftover(fixedA, nB + 1) : kNoFill;
+    if (after < kMinLeafReadableHeightPx && after < before) return false;
+    if (item.nested && !sameParent) {
+        const float major = im.IsFixed() ? im.value
+                          : (flexA > 0.0f ? im.value / flexA * leftover(fixedA, nB + 1) : 0.0f);
+        const bool fitsNow   = Editor_PredictContainerFitsAt(item.nested.get(),
+                                                             itemRect.outerW, itemRect.outerH);
+        const bool fitsThere = Editor_PredictContainerFitsAt(item.nested.get(),
+                                                             axisIsX ? major : crossLen,
+                                                             axisIsX ? crossLen : major);
+        if (fitsNow && !fitsThere) return false;
     }
     return true;
 }
 
-// V15-4a — Grid post-grow min-size predicate (Flag 3 conservative gate). Computes
-// uniform-cell dimensions for the proposed post-grow Grid (postRows × postColumns) and
-// rejects when either axis would produce sub-threshold cells. V15-1 grow proceeds only when
-// both dims clear; sub-threshold predicted growth becomes a Rejected.MinSize candidate at
-// the caller. Audit predicts zero canonical profiles trigger this — the gate exists for
-// small-window degenerate cases.
-static bool Editor_PredictGridGrowMinSizeOk(const ProfileLayout* dest,
-                                            const LayoutDebugRect& destRect,
-                                            int postRows, int postColumns)
+// Fills s_dragMode.land* for the pointer at canvas point `c`. `edgeBand` is in canvas units.
+static void Editor_FindDropLanding(const DisplayProfile& p, D2D1_POINT_2F c, float edgeBand)
 {
-    if (!dest || postRows <= 0 || postColumns <= 0) return true;
-    // Grid uses both gaps. Horizontal pool consumes columnGap between columns; vertical
-    // pool consumes rowGap between rows.
-    const float gapW  = (float)(dest->columnGap * std::max(0, postColumns - 1));
-    const float gapH  = (float)(dest->rowGap    * std::max(0, postRows    - 1));
-    const float cellW = (destRect.innerW - gapW) / (float)postColumns;
-    const float cellH = (destRect.innerH - gapH) / (float)postRows;
-    return cellW >= kMinLeafReadableHeightPx &&
-           cellH >= kMinLeafReadableHeightPx;
-}
-
-// file-static helper. Cross-container drop-target enumeration. Given the current cursor
-// position (canvas coords), find a sibling container of s_dragMode.parentContainer (i.e., a
-// peer container under the same grandparent) whose outer rect contains the cursor.
-//
-// V15-4a — return shape pivoted from bool to 3-state. Writes out.result = Valid / Rejected
-// / NoHit. Rejected carries rejReason ∈ {NonSibling, MixedGrid, MinSize}. Caller
-// distinguishes Valid (commit) from Rejected/NoHit (cancel in V15-4a; persist + feedback in
-// V15-4b). Enumeration extended to all containers cursor is inside (drops the pre-V15-4a
-// parentIdx == grandIdx filter) so non-sibling containers surface as Rejected.NonSibling
-// instead of silent NoHit. V15-4a behavior is preserved because the caller collapses
-// Rejected and NoHit to the same drop-rejected cancel.
-//
-// Selection rule: a Valid hit returns immediately. Otherwise the last Rejected candidate
-// encountered in the loop wins (most-recent cursor-containing container; matches the user's
-// likely intent when V15-4b surfaces hover feedback). NoHit only when the cursor is inside
-// zero containers other than source-parent.
-static void Editor_FindCrossContainerDest(D2D1_POINT_2F cursor,
-                                          CrossContainerDest& out)
-{
-    out = CrossContainerDest{};  // result = NoHit by default
-    if (!s_dragMode.parentContainer) return;
-    DisplayProfile* p = Editor_ActiveProfileMut();
-    if (!p) return;
-    const auto& dr = p->debugRects;
-
-    int currentIdx = -1;
-    for (int i = 0; i < (int)dr.size(); ++i) {
-        const auto& d = dr[(size_t)i];
-        if ((d.editChild == nullptr && d.editParent == s_dragMode.parentContainer) ||
-            (d.editChild && d.editChild->nested.get() == s_dragMode.parentContainer))
-        { currentIdx = i; break; }
-    }
-    if (currentIdx < 0) return;
-    // V15-4a — grandIdx may be -1 (root parent has no grandparent). Loop below still
-    // iterates; the sibling check folds grandIdx<0 into the NonSibling classification so
-    // root-parent drags produce Rejected .NonSibling for every other container (pre-V15-4a
-    // returned NoHit immediately; V15-4a's caller collapses Rejected→cancel, preserving
-    // behavior).
-    const int grandIdx = dr[(size_t)currentIdx].parentIdx;
-
-    bool haveRejected = false;
-    CrossContainerDest rejected;
-    auto markRejected = [&](ProfileLayout* dest, int dbgIdx, RejectionReason r) {
-        rejected = CrossContainerDest{};
-        rejected.dest       = dest;
-        rejected.destDbgIdx = dbgIdx;
-        rejected.result     = CrossContainerResult::Rejected;
-        rejected.rejReason  = r;
-        haveRejected = true;
+    EditorDragMode& m = s_dragMode;
+    m.landFound = false;  m.landOk = false;   m.landParent = nullptr; m.landIndex  = -1;
+    m.landDestIdx = -1;   m.landIsBox = false; m.landMarker = {0, 0, 0, 0}; m.landReason = nullptr;
+    const auto&    dr     = p.debugRects;
+    const int      dragIdx = m.draggedIdx;
+    ProfileLayout* src    = m.originalParent;
+    const int      srcIdx = m.originalSlotIdx;
+    if (dragIdx < 0 || dragIdx >= (int)dr.size() || !src ||
+        srcIdx < 0 || srcIdx >= (int)src->children.size()) return;
+    auto inDragged = [&](int i) {
+        for (int k = i; k >= 0 && k < (int)dr.size(); k = dr[(size_t)k].parentIdx)
+            if (k == dragIdx) return true;
+        return false;
     };
-
+    auto contains = [&](const LayoutDebugRect& d) {
+        return c.x >= d.outerX && c.x < d.outerX + d.outerW &&
+               c.y >= d.outerY && c.y < d.outerY + d.outerH;
+    };
+    int best = -1;
     for (int i = 0; i < (int)dr.size(); ++i) {
-        if (i == currentIdx) continue;
-        const auto& d = dr[(size_t)i];
-        if (!d.isContainer) continue;
-        if (cursor.x < d.outerX || cursor.x >= d.outerX + d.outerW) continue;
-        if (cursor.y < d.outerY || cursor.y >= d.outerY + d.outerH) continue;
-        ProfileLayout* dest = (d.editChild && d.editChild->nested)
-                              ? d.editChild->nested.get()
-                              : nullptr;
-        if (!dest) continue;
+        const LayoutDebugRect& d = dr[(size_t)i];
+        if (!d.isContainer || d.widget != StripWidget::None || inDragged(i) || !contains(d)) continue;
+        if (best < 0 || d.depth > dr[(size_t)best].depth) best = i;
+    }
+    if (best < 0) return;
+    m.landFound = true;
 
-        // b — cyclic-drop gate. Container dragged into itself OR any of its descendants is
-        // a structural impossibility (creates a tree cycle). Runs BEFORE the NonSibling
-        // check so the descendant case is attributed to CyclicDrop (more specific) rather
-        // than NonSibling (cursor over a descendant is non-sibling by tree structure, but
-        // the user-mental-model class is "you can't drop a container into itself"). Leaf
-        // drags skip this gate trivially via the draggedContainerPtr null check.
-        if (s_dragMode.isContainerDrag && s_dragMode.draggedContainerPtr &&
-            Editor_IsContainerInSubtree(dest, s_dragMode.draggedContainerPtr))
-        {
-            markRejected(dest, i, RejectionReason::CyclicDrop);
-            continue;
-        }
-
-        // V15-4a — sibling-only enforcement demoted from enumeration filter to
-        // Rejected.NonSibling. Behavior preserved at caller (Rejected collapses to cancel).
-        if (grandIdx < 0 || d.parentIdx != grandIdx) {
-            markRejected(dest, i, RejectionReason::NonSibling);
-            continue;
-        }
-        // V15-1 3j-ii mixed-Grid lockout demoted to Rejected.MixedGrid.
-        if (dest->type == LayoutType::Grid && !Editor_GridIsPureAuto(dest)) {
-            markRejected(dest, i, RejectionReason::MixedGrid);
-            continue;
-        }
-        // V15-1 capacity gate (Grid) preserved; V15-4a Step 5 inserts post-grow min-size
-        // gate ahead of the row/column mutation. Span-aware: used += colSpan*rowSpan per
-        // existing child; incoming reads the dragged leaf's spans from source parent.
-        // R-extra (i) sticky: when wouldOverflow AND s_dragMode.didAutoGrow, skip this
-        // candidate (gesture's one allotted grow already spent).
-        CrossContainerDest cand;
-        cand.dest       = dest;
-        cand.destDbgIdx = i;
-        if (dest->type == LayoutType::Grid &&
-            s_dragMode.parentContainer &&
-            s_dragMode.prospectiveSlotIdx >= 0 &&
-            s_dragMode.prospectiveSlotIdx <
-                (int)s_dragMode.parentContainer->children.size())
-        {
-            const LayoutChild& incoming =
-                s_dragMode.parentContainer->children
-                    [(size_t)s_dragMode.prospectiveSlotIdx];
-            int used = 0;
-            for (const auto& ch : dest->children)
-                used += ch.colSpan * ch.rowSpan;
-            const int capacity      = dest->rows * dest->columns;
-            const int incomingCells = incoming.colSpan * incoming.rowSpan;
-            if (used + incomingCells > capacity) {
-                if (s_dragMode.didAutoGrow) continue;
-                wchar_t axis = L'R';
-                if      (dest->rows == 1 && dest->columns > 1) axis = L'C';
-                else if (dest->columns == 1 && dest->rows > 1) axis = L'R';
-                const int amount = std::max(1,
-                    (axis == L'R') ? incoming.rowSpan : incoming.colSpan);
-                const int postR = (axis == L'R') ? dest->rows + amount : dest->rows;
-                const int postC = (axis == L'R') ? dest->columns       : dest->columns + amount;
-                if (!Editor_PredictGridGrowMinSizeOk(dest, d, postR, postC)) {
-                    markRejected(dest, i, RejectionReason::MinSize);
-                    continue;
-                }
-                cand.origRows    = dest->rows;
-                cand.origColumns = dest->columns;
-                cand.growAxis    = axis;
-                if (axis == L'R') dest->rows    += amount;
-                else              dest->columns += amount;
-                cand.didAutoGrow = true;
+    // Beside a nested container, along its parent's direction: the parent takes it.
+    int destIdx = best, forced = -1;
+    {
+        const LayoutDebugRect& b = dr[(size_t)best];
+        if (b.editChild && b.parentIdx >= 0 && b.parentIdx < (int)dr.size()) {
+            const LayoutDebugRect& par = dr[(size_t)b.parentIdx];
+            if (par.type == LayoutType::Row || par.type == LayoutType::Column) {
+                const bool  x    = par.type == LayoutType::Row;
+                const float lo   = x ? b.outerX : b.outerY;
+                const float hi   = lo + (x ? b.outerW : b.outerH);
+                const float v    = x ? c.x : c.y;
+                const float band = std::min(edgeBand, 0.25f * (hi - lo));
+                if (v < lo + band)       { destIdx = b.parentIdx; forced = b.editChildIdx; }
+                else if (v >= hi - band) { destIdx = b.parentIdx; forced = b.editChildIdx + 1; }
             }
         }
+    }
+    const LayoutDebugRect& dd = dr[(size_t)destIdx];
+    ProfileLayout* dest = (dd.editChild && dd.editChild->nested) ? dd.editChild->nested.get()
+                                                                 : dd.editParent;
+    if (!dest) { m.landFound = false; return; }
+    m.landParent  = dest;
+    m.landDestIdx = destIdx;
 
-        // b — Grid container-fit conservative-pass. Per R-D-3 ratification, container drops
-        // into Grid dest rely on the shallow PredictGridGrowMinSizeOk cell-dim gate above
-        // (cell ≥ 24 px); no recursive descent into the dragged container's content for
-        // Grid dest. Trade-off: drops allowed where the cell fits the container but
-        // interior leaves squeeze < 24 px in the dragged Col/Row's compiled cell. Edge
-        // case; acceptable per the ratifier's LOC trade. Col/Row dest's PredictMinSizeOk
-        // below DOES recurse via the new draggedContainer param (R-D-3 active arm).
+    // The items there, in order: all of them for the marker's place, and without the
+    // dragged one for the middles.
+    std::vector<int> all;
+    all.reserve(dest->children.size());
+    for (int i = 0; i < (int)dr.size(); ++i)
+        if (dr[(size_t)i].parentIdx == destIdx && dr[(size_t)i].editChild) all.push_back(i);
+    std::sort(all.begin(), all.end(), [&](int a, int b) {
+        return dr[(size_t)a].editChildIdx < dr[(size_t)b].editChildIdx;
+    });
+    const D2D1_RECT_F inner = {dd.innerX, dd.innerY, dd.innerX + dd.innerW, dd.innerY + dd.innerH};
 
-        // V15-4a — Column/Row min-size predicate. Speculative squeeze math;
-        // Rejected.MinSize when any post-drop child would fall below
-        // kMinLeafReadableHeightPx in the major axis.
-        if ((dest->type == LayoutType::Column || dest->type == LayoutType::Row) &&
-            !Editor_PredictMinSizeOk(dest, d,
-                                     s_dragMode.parentContainer,
-                                     s_dragMode.prospectiveSlotIdx,
-                                     s_dragMode.isContainerDrag
-                                         ? s_dragMode.draggedContainerPtr
-                                         : nullptr))
-        {
-            markRejected(dest, i, RejectionReason::MinSize);
-            continue;
+    if (dest->type == LayoutType::Grid) {
+        if (dest != src || !Editor_GridIsPureAuto(dest)) { m.landReason = kDropRefuseGrid; return; }
+        m.landIndex  = (int)dest->children.size();
+        m.landIsBox  = true;
+        m.landMarker = inner;
+        for (int k : all) {
+            if (k == dragIdx || !contains(dr[(size_t)k])) continue;
+            m.landIndex  = dr[(size_t)k].editChildIdx;
+            m.landMarker = Editor_DebugRectBounds(dr[(size_t)k]);
+            break;
         }
-
-        cand.result = CrossContainerResult::Valid;
-        out = cand;
+        m.landOk = true;
         return;
     }
 
-    if (haveRejected) out = rejected;
-    // else: out stays at default-constructed NoHit
+    const bool across = dest->type != LayoutType::Column;
+    auto lo = [&](int i) { const auto& d = dr[(size_t)i]; return across ? d.outerX : d.outerY; };
+    auto hi = [&](int i) { const auto& d = dr[(size_t)i]; return across ? d.outerX + d.outerW : d.outerY + d.outerH; };
+    if (forced >= 0) {
+        m.landIndex = forced;
+    } else {
+        const float v = across ? c.x : c.y;
+        m.landIndex = (int)dest->children.size();
+        for (int i : all) {
+            if (i == dragIdx) continue;
+            if (v < 0.5f * (lo(i) + hi(i))) { m.landIndex = dr[(size_t)i].editChildIdx; break; }
+        }
+    }
+    // Back in its own place: the marker is that place.
+    if (dest == src && (m.landIndex == srcIdx || m.landIndex == srcIdx + 1)) {
+        m.landIsBox  = true;
+        m.landMarker = Editor_DebugRectBounds(dr[(size_t)dragIdx]);
+        m.landOk     = true;
+        return;
+    }
+    // The bar sits in the gap before child landIndex (the end when there is none).
+    int j = 0;
+    while (j < (int)all.size() && dr[(size_t)all[(size_t)j]].editChildIdx < m.landIndex) ++j;
+    if (all.empty()) {
+        m.landIsBox  = true;
+        m.landMarker = inner;
+    } else {
+        const float gap     = (float)(across ? dest->columnGap : dest->rowGap);
+        const float innerLo = across ? inner.left : inner.top;
+        const float innerHi = across ? inner.right : inner.bottom;
+        float pos;
+        if (j == 0)                    pos = std::max(innerLo, lo(all[0]) - 0.5f * gap);
+        else if (j == (int)all.size()) pos = std::min(innerHi, hi(all.back()) + 0.5f * gap);
+        else                           pos = 0.5f * (hi(all[(size_t)j - 1]) + lo(all[(size_t)j]));
+        m.landMarker = across ? D2D1_RECT_F{pos, inner.top, pos, inner.bottom}
+                              : D2D1_RECT_F{inner.left, pos, inner.right, pos};
+    }
+    if (!Editor_DropLeavesRoom(dest, dd, src->children[(size_t)srcIdx], dest == src, srcIdx,
+                               dr[(size_t)dragIdx])) {
+        m.landReason = kDropRefuseRoom;
+        return;
+    }
+    m.landOk = true;
 }
 
 // cursor (client px) → authored-canvas coordinate helper. Free-drag was its only caller;
@@ -2007,10 +1859,10 @@ bool Editor_TryGetResizePreviewRectForZoneId(const std::wstring& zoneId,
 bool Editor_GetActiveDragAnchorForZoneId(const std::wstring& zoneId,
                                          D2D1_RECT_F& out)
 {
-    if (!s_dragMode.active) return false;
-    if (zoneId.empty() || s_dragMode.zoneId != zoneId) return false;
-    out = s_dragMode.anchorOuterRect;
-    return true;
+    // Nothing moves during a drag, so the content stays drawn in its place; the editor
+    // dims it there (RenderDropLanding).
+    (void)zoneId; (void)out;
+    return false;
 }
 
 // recompile-postlude selection-restore accessor. Container drags (empty zoneId) and runtime
@@ -2089,37 +1941,8 @@ bool Editor_IsHoverRejectionActive()
 
 int Editor_GetHoverTintDebugRectIdx(const std::vector<LayoutDebugRect>& dr)
 {
-    if (!s_dragMode.active) return -1;
-    // (1) Explicit Rejected container — match the V15-4b setter target.
-    if (s_dragMode.hoverRejectedContainer) {
-        for (int i = 0; i < (int)dr.size(); ++i) {
-            const auto& d = dr[(size_t)i];
-            if (!d.isContainer) continue;
-            ProfileLayout* dc = (d.editChild && d.editChild->nested)
-                                ? d.editChild->nested.get()
-                                : d.editParent;
-            if (dc == s_dragMode.hoverRejectedContainer) return i;
-        }
-    }
-    // (2) NoHit transit — fall back to whatever debugRect cursor is over
-    // (deepest, non-root, non-dragged). Lets leaves like ks_panel tint red so the user sees
-    // the rejection signal during transit.
-    if (s_dragMode.inNoHitTransit) {
-        const float cx = s_dragMode.cursorCanvas.x;
-        const float cy = s_dragMode.cursorCanvas.y;
-        int deepIdx = -1;
-        int deepDepth = -1;
-        for (int i = 0; i < (int)dr.size(); ++i) {
-            const auto& d = dr[(size_t)i];
-            if (d.editChild == nullptr) continue;            // skip root
-            if (!s_dragMode.zoneId.empty() &&
-                d.zoneId == s_dragMode.zoneId) continue;     // skip dragged
-            if (cx < d.outerX || cx > d.outerX + d.outerW) continue;
-            if (cy < d.outerY || cy > d.outerY + d.outerH) continue;
-            if (d.depth > deepDepth) { deepDepth = d.depth; deepIdx = i; }
-        }
-        return deepIdx;
-    }
+    // A refused landing is shown by the editor (RenderDropLanding) and the status line.
+    (void)dr;
     return -1;
 }
 
@@ -2151,51 +1974,10 @@ bool Editor_TryGetGhostRectForZoneId(const std::wstring& zoneId,
                                      const D2D1_RECT_F& natural,
                                      D2D1_RECT_F& outGhostRect)
 {
-    if (!s_dragMode.active) return false;
-    if (s_dragMode.isContainerDrag) return false;
-    if (zoneId.empty() || s_dragMode.zoneId != zoneId) return false;
-    // V15-3.1 (revised) — flash branch. Per D3 sequential beats: during the 150ms flash,
-    // the ghost holds its cursor-anchored rect STATIC (no motion); only the render color
-    // changes via Editor_DragGhostIsFlashing. After the flash ends,
-    // Editor_AdvanceZoneTweens transitions flashActive=false → snapBackActive=true and the
-    // snap-back branch below takes over for the spatial animation. The start rect is the
-    // same value captured in snap-back arm (cursor-anchored at cancel moment with
-    // source-slot dimensions), so flash + snap-back compose seamlessly — snap-back's first
-    // frame is pixel-identical to flash's last frame, just with color reverting from
-    // rejection-red back to the ghost's normal tone.
-    if (s_dragMode.flashActive) {
-        outGhostRect = s_dragMode.snapBackStartRect;
-        return true;
-    }
-    // V15-3.1 — snap-back interpolation branch. When snap-back is armed, return the eased
-    // lerp between the start rect (cursor-anchored at cancel moment) and the target rect
-    // (post-restore source-slot compiled rect). Both rects were captured at
-    // Editor_CancelDrag arm time so subsequent cursor movement during the animation doesn't
-    // drift the start anchor. After elapsed >= duration, the lerp parameter clamps to 1.0
-    // (last frame at target); Editor_AdvanceZoneTweens then wipes s_dragMode in the same
-    // render pass, so this branch fires for at most one frame at the destination before the
-    // gate above (s_dragMode.active) goes false.
-    if (s_dragMode.snapBackActive) {
-        const float elapsed = (float)g_animTime - s_dragMode.snapBackStartT;
-        const float t = (kSnapBackDurationSec > 0.0f)
-            ? std::min(1.0f, std::max(0.0f, elapsed / kSnapBackDurationSec))
-            : 1.0f;
-        const float e = Editor_EaseOutCubic(t);
-        const D2D1_RECT_F& s = s_dragMode.snapBackStartRect;
-        const D2D1_RECT_F& g = s_dragMode.snapBackTargetRect;
-        outGhostRect.left   = s.left   + (g.left   - s.left  ) * e;
-        outGhostRect.top    = s.top    + (g.top    - s.top   ) * e;
-        outGhostRect.right  = s.right  + (g.right  - s.right ) * e;
-        outGhostRect.bottom = s.bottom + (g.bottom - s.bottom) * e;
-        return true;
-    }
-    const float w = natural.right - natural.left;
-    const float h = natural.bottom - natural.top;
-    outGhostRect.left   = s_dragMode.cursorCanvas.x - w * 0.5f;
-    outGhostRect.top    = s_dragMode.cursorCanvas.y - h * 0.5f;
-    outGhostRect.right  = outGhostRect.left + w;
-    outGhostRect.bottom = outGhostRect.top + h;
-    return true;
+    // The dragged item is shown by its name in a pill under the pointer (RenderDropLanding),
+    // not by a copy of its content.
+    (void)zoneId; (void)natural; (void)outGhostRect;
+    return false;
 }
 
 // b — container ghost geometry accessor. Mirrors Editor_TryGetGhostRectForZoneId's flash +
@@ -2206,43 +1988,9 @@ bool Editor_TryGetGhostRectForZoneId(const std::wstring& zoneId,
 // second call site).
 bool Editor_TryGetContainerGhostInfo(EditorContainerGhostInfo& out)
 {
-    if (!s_dragMode.active) return false;
-    if (!s_dragMode.isContainerDrag || !s_dragMode.draggedContainerPtr) return false;
-    const D2D1_RECT_F src =
-        Editor_LookupContainerOuterCanvas(s_dragMode.draggedContainerPtr);
-    if (src.right <= src.left || src.bottom <= src.top) return false;
-    out.srcRect          = src;
-    // anchor stays fixed at the pre-drag rect captured at threshold-cross (editor_input.cpp
-    // sets s_dragMode.anchorOuterRect = Editor_DebugRectBounds(d) for both leaf and
-    // container drags). The renderer reads this to paint the "you started here" phantom +
-    // dim affordance.
-    out.anchorRect       = s_dragMode.anchorOuterRect;
-    out.draggedContainer = s_dragMode.draggedContainerPtr;
-    const float w = src.right - src.left;
-    const float h = src.bottom - src.top;
-    if (s_dragMode.flashActive) {
-        out.ghostRect = s_dragMode.snapBackStartRect;
-        return true;
-    }
-    if (s_dragMode.snapBackActive) {
-        const float elapsed = (float)g_animTime - s_dragMode.snapBackStartT;
-        const float t = (kSnapBackDurationSec > 0.0f)
-            ? std::min(1.0f, std::max(0.0f, elapsed / kSnapBackDurationSec))
-            : 1.0f;
-        const float e = Editor_EaseOutCubic(t);
-        const D2D1_RECT_F& s = s_dragMode.snapBackStartRect;
-        const D2D1_RECT_F& g = s_dragMode.snapBackTargetRect;
-        out.ghostRect.left   = s.left   + (g.left   - s.left  ) * e;
-        out.ghostRect.top    = s.top    + (g.top    - s.top   ) * e;
-        out.ghostRect.right  = s.right  + (g.right  - s.right ) * e;
-        out.ghostRect.bottom = s.bottom + (g.bottom - s.bottom) * e;
-        return true;
-    }
-    out.ghostRect.left   = s_dragMode.cursorCanvas.x - w * 0.5f;
-    out.ghostRect.top    = s_dragMode.cursorCanvas.y - h * 0.5f;
-    out.ghostRect.right  = out.ghostRect.left + w;
-    out.ghostRect.bottom = out.ghostRect.top + h;
-    return true;
+    // As above: a dragged container is shown by its name, and its zones stay drawn.
+    (void)out;
+    return false;
 }
 
 void Editor_HandleCenter(const D2D1_RECT_F& r, EditorHandle h,
@@ -2263,56 +2011,10 @@ void Editor_HandleCenter(const D2D1_RECT_F& r, EditorHandle h,
     }
 }
 
-bool Editor_HandleVisibleForParent(EditorHandle h, LayoutType pt, LayoutAlign align,
-                                   int childIdx)
-{
-    // Main-axis LEADING edge — anchored by the solver's sequential placement. Column ⇒ top
-    // (N family); Row ⇒ left (W family). Implementable only when a previous sibling exists
-    // (childIdx ≥ 1).
-    const bool mainLeading =
-        (pt == LayoutType::Column &&
-         (h == EditorHandle::N || h == EditorHandle::NW || h == EditorHandle::NE)) ||
-        (pt == LayoutType::Row &&
-         (h == EditorHandle::W || h == EditorHandle::NW || h == EditorHandle::SW));
-    if (mainLeading && childIdx < 1) return false;
-
-    // Cross-axis ALIGNMENT-ANCHORED edge — depends on lc->align. align=Center on Row/Column
-    // has no fixed anchor (preview-vs-commit asymmetry remains); skip the hide branches and
-    // leave all non-main-leading handles visible. Issue 3b: Grid+align=Center DOES have a
-    // defined commit (lc->width/height shrinks toward cell center via ApplyCrossAxis), but
-    // the N/W/S/E preview promises "edge follows cursor", and the commit doesn't honor that
-    // — the leaf re-centers in its cell. Corners (NW/NE/SW/SE) stay visible — they drive
-    // the orthogonal width+height pair and their commit is "shrink toward center" on both
-    // axes simultaneously, which reads as the user expects (the rect just gets smaller, no
-    // edge promise).
-    if (align == LayoutAlign::Start) {
-        if (pt == LayoutType::Column &&
-            (h == EditorHandle::W || h == EditorHandle::SW)) return false;
-        if (pt == LayoutType::Row &&
-            (h == EditorHandle::N || h == EditorHandle::NE)) return false;
-        if (pt == LayoutType::Grid &&
-            (h == EditorHandle::N  || h == EditorHandle::NE || h == EditorHandle::NW ||
-             h == EditorHandle::W  || h == EditorHandle::SW)) return false;
-    } else if (align == LayoutAlign::End) {
-        if (pt == LayoutType::Column &&
-            (h == EditorHandle::E || h == EditorHandle::SE)) return false;
-        if (pt == LayoutType::Row &&
-            (h == EditorHandle::S || h == EditorHandle::SE)) return false;
-        if (pt == LayoutType::Grid &&
-            (h == EditorHandle::S  || h == EditorHandle::SE || h == EditorHandle::SW ||
-             h == EditorHandle::E  || h == EditorHandle::NE)) return false;
-    } else if (align == LayoutAlign::Center && pt == LayoutType::Grid) {
-        if (h == EditorHandle::N || h == EditorHandle::S ||
-            h == EditorHandle::E || h == EditorHandle::W) return false;
-    }
-    return true;
-}
-
 EditorHandle Editor_HandleAt(const D2D1_RECT_F& r, float px, float py,
                              float effectiveScale,
-                             LayoutType parentType,
-                             LayoutAlign childAlign,
-                             int childIdx)
+                             const DisplayProfile* profile,
+                             int rectIdx)
 {
     const float s    = (effectiveScale > 0.0f) ? effectiveScale : 1.0f;
     const float tol  = kEditorHandleHit / s;
@@ -2321,11 +2023,8 @@ EditorHandle Editor_HandleAt(const D2D1_RECT_F& r, float px, float py,
         EditorHandle::N,  EditorHandle::E,  EditorHandle::S,  EditorHandle::W,
     };
     for (EditorHandle h : order) {
-        // hidden handles are not hit-testable. Critical safety — otherwise the user can
-        // grab an invisible handle at the last-known visible position and trigger the
-        // broken commit path. visibility now slot-aware (main-leading family enabled at
-        // slot ≥ 1 for split-pane); childIdx threaded through.
-        if (!Editor_HandleVisibleForParent(h, parentType, childAlign, childIdx)) continue;
+        // An edge that can't move has no handle to grab.
+        if (profile && !Editor_HandleChangesAmount(h, *profile, rectIdx)) continue;
         float cx, cy;
         Editor_HandleCenter(r, h, cx, cy);
         if (fabsf(px - cx) <= tol &&
@@ -2333,8 +2032,35 @@ EditorHandle Editor_HandleAt(const D2D1_RECT_F& r, float px, float py,
             return h;
         }
     }
-    return EditorHandle::None;
+    // An edge can be grabbed anywhere along it, not only at its middle handle. Near a
+    // corner the closer edge wins, so a short strip's side is not lost to its top.
+    const EditorHandle edges[4] = { EditorHandle::N, EditorHandle::E, EditorHandle::S, EditorHandle::W };
+    const bool alongX = (px >= r.left && px <= r.right);
+    const bool alongY = (py >= r.top  && py <= r.bottom);
+    EditorHandle best = EditorHandle::None;
+    float bestDist = tol;
+    for (EditorHandle h : edges) {
+        if (profile && !Editor_HandleChangesAmount(h, *profile, rectIdx)) continue;
+        float dist = tol + 1.0f;
+        if      (h == EditorHandle::N && alongX) dist = fabsf(py - r.top);
+        else if (h == EditorHandle::S && alongX) dist = fabsf(py - r.bottom);
+        else if (h == EditorHandle::W && alongY) dist = fabsf(px - r.left);
+        else if (h == EditorHandle::E && alongY) dist = fabsf(px - r.right);
+        if (dist <= bestDist) { best = h; bestDist = dist; }
+    }
+    return best;
 }
+
+// Which handle the pointer is near, so only that one is drawn. Set on every mouse move in
+// the layout editor; kept while a drag holds the mouse, cleared when the mouse leaves.
+namespace {
+EditorHandle s_hoverZoneHandle = EditorHandle::None;
+int          s_hoverWidgetSide = 0;
+int          s_hoverStripAxis = 0;
+}  // namespace
+EditorHandle Editor_HoveredZoneHandle()   { return s_hoverZoneHandle; }
+int          Editor_HoveredWidgetSide()   { return s_hoverWidgetSide; }
+int          Editor_HoveredStripAxis()    { return s_hoverStripAxis; }
 
 LPCWSTR Editor_HandleCursor(EditorHandle h)
 {
@@ -2365,14 +2091,285 @@ int FindDeepestRectAt(const std::vector<LayoutDebugRect>& rects,
 
 // ─── Drag commit / preview ─────────────────────────────────────────────────
 
+namespace {
+// Cell size of a grid child along one axis: its span of the parent's uniform tracks, the
+// same arithmetic CompileGrid uses (track = (inner - (n-1)*gap) / n).
+// Would every child of grid `pl` land inside it if child `childIdx` spanned cs × rs cells?
+// Mirrors CompileGrid's placement: explicit (col,row) children take their cells first in
+// order, auto-placed ones scan row-major from a cursor; any child that goes past the grid
+// or onto a taken cell means no.
+bool GridSpansFit(const ProfileLayout& pl, int childIdx, int cs, int rs)
+{
+    const int cols = pl.columns, rows = pl.rows;
+    if (cols <= 0 || rows <= 0) return false;
+    std::vector<char> occ((size_t)(cols * rows), 0);
+    auto freeAt = [&](int c, int r, int w, int h) {
+        if (c < 0 || r < 0 || c + w > cols || r + h > rows) return false;
+        for (int y = r; y < r + h; ++y)
+            for (int x = c; x < c + w; ++x)
+                if (occ[(size_t)(y * cols + x)]) return false;
+        return true;
+    };
+    auto mark = [&](int c, int r, int w, int h) {
+        for (int y = r; y < r + h; ++y)
+            for (int x = c; x < c + w; ++x) occ[(size_t)(y * cols + x)] = 1;
+    };
+    int curC = 0, curR = 0;
+    for (int i = 0; i < (int)pl.children.size(); ++i) {
+        const LayoutChild& ch = pl.children[(size_t)i];
+        const int w = (i == childIdx) ? cs : std::max(1, ch.colSpan);
+        const int h = (i == childIdx) ? rs : std::max(1, ch.rowSpan);
+        if (ch.hasCol && ch.hasRow) {
+            if (!freeAt(ch.col, ch.row, w, h)) return false;
+            mark(ch.col, ch.row, w, h);
+            continue;
+        }
+        int c = curC, r = curR;
+        bool found = false;
+        while (r < rows && !found) {
+            if (freeAt(c, r, w, h)) { found = true; break; }
+            if (++c >= cols) { c = 0; ++r; }
+        }
+        if (!found) return false;
+        mark(c, r, w, h);
+        curC = c + w; curR = r;
+        if (curC >= cols) { curC = 0; ++curR; }
+    }
+    return true;
+}
+
+float GridCellExtent(const LayoutDebugRect& parent, const LayoutDebugRect& child, bool axisX)
+{
+    const int   n    = axisX ? parent.columns : parent.rows;
+    const float gap  = (float)(axisX ? parent.columnGap : parent.rowGap);
+    const float in   = axisX ? parent.innerW : parent.innerH;
+    const int   span = std::max(1, axisX ? child.colSpan : child.rowSpan);
+    if (n <= 0) return 0.0f;
+    const float track = (in - (float)(n - 1) * gap) / (float)n;
+    return std::max(0.0f, (float)span * track + (float)(span - 1) * gap);
+}
+
+// Can a grid child's right (axisX) or bottom edge take or give back a cell?
+bool GridSpanCanChange(const ProfileLayout& gl, const LayoutChild& gc, int childIdx, bool axisX)
+{
+    if (gl.columns <= 0 || gl.rows <= 0) return false;
+    const int cs = std::max(1, gc.colSpan), rs = std::max(1, gc.rowSpan);
+    const int span = axisX ? cs : rs;
+    const int most = axisX ? gl.columns : gl.rows;
+    if (span > 1) return true;
+    return span < most && (axisX ? GridSpansFit(gl, childIdx, cs + 1, rs)
+                                 : GridSpansFit(gl, childIdx, cs, rs + 1));
+}
+
+// The side a handle moves on one axis (false: it doesn't move that axis).
+bool HandleSideOn(EditorHandle h, bool axisX, ItemSide& side)
+{
+    const bool famE = (h == EditorHandle::E || h == EditorHandle::NE || h == EditorHandle::SE);
+    const bool famW = (h == EditorHandle::W || h == EditorHandle::NW || h == EditorHandle::SW);
+    const bool famS = (h == EditorHandle::S || h == EditorHandle::SE || h == EditorHandle::SW);
+    const bool famN = (h == EditorHandle::N || h == EditorHandle::NE || h == EditorHandle::NW);
+    if (axisX) {
+        if (famE) { side = ItemSide::Right; return true; }
+        if (famW) { side = ItemSide::Left;  return true; }
+        return false;
+    }
+    if (famS) { side = ItemSide::Bottom; return true; }
+    if (famN) { side = ItemSide::Top;    return true; }
+    return false;
+}
+
+// A grid child's Fill right / bottom edge takes or gives back whole cells (its span) rather
+// than turning Fixed, as before format 2 step 6.
+bool EdgeTakesCells(const DisplayProfile& p, int rectIdx, bool axisX, bool trailing)
+{
+    const auto& dr = p.debugRects;
+    if (rectIdx < 0 || rectIdx >= (int)dr.size() || !trailing) return false;
+    const LayoutDebugRect& sd = dr[(size_t)rectIdx];
+    if (!sd.editChild || !sd.editParent || sd.editParent->type != LayoutType::Grid) return false;
+    if ((axisX ? sd.editChild->w : sd.editChild->h).IsFixed()) return false;
+    return GridSpanCanChange(*sd.editParent, *sd.editChild, sd.editChildIdx, axisX);
+}
+
+// The plan for dragging one side of debug rect `rectIdx` (ok = false: it can't move).
+SideDrag PlanSide(const DisplayProfile& p, int rectIdx, ItemSide side)
+{
+    SideDrag d;
+    if (rectIdx < 0 || rectIdx >= (int)p.debugRects.size()) return d;
+    LayoutChild* c = p.debugRects[(size_t)rectIdx].editChild;
+    if (c) Editor_Side_Plan(p, c, side, d);
+    return d;
+}
+
+bool AxisEdgeCanMove(const DisplayProfile& p, int rectIdx, EditorHandle h, bool axisX)
+{
+    ItemSide side;
+    if (!HandleSideOn(h, axisX, side)) return true;   // this axis doesn't move
+    const bool trailing = side == ItemSide::Right || side == ItemSide::Bottom;
+    if (EdgeTakesCells(p, rectIdx, axisX, trailing)) return true;
+    return PlanSide(p, rectIdx, side).ok;
+}
+}  // namespace
+
+bool Editor_HandleChangesAmount(EditorHandle h, const DisplayProfile& p, int rectIdx)
+{
+    // Sides only (picture 24): a corner would also move the side across the container
+    // whenever the pointer comes near an end of a short edge, as on a 48 px strip.
+    if (h == EditorHandle::None || h == EditorHandle::NE || h == EditorHandle::NW ||
+        h == EditorHandle::SE || h == EditorHandle::SW)
+        return false;
+    return AxisEdgeCanMove(p, rectIdx, h, true) && AxisEdgeCanMove(p, rectIdx, h, false);
+}
+
+// Test trace (GLAZELINE_INSPECTOR_TRACE): every compiled rect's place on screen and what
+// its file says about its size, re-emitted only when something changed. Scripts find
+// handles from the client rect and check resize results from the authored values.
+//   zone-rect idx=I zone="id" parent=P slot=S main=flex:1.000|size:100|auto
+//             cw=W ch=H x=X y=Y w=W h=H      (cw/ch: authored cross width/height or -)
+void Editor_TraceZoneRects(const DisplayProfile& p)
+{
+    if (!Editor_InspectorTraceEnabled() || !g_rt) return;
+    static std::wstring s_last;
+    const EditorViewport vp = Editor_ResolveViewport(g_rt->GetSize().width);
+    const float s = (vp.effectiveScale > 0.0f) ? vp.effectiveScale : 1.0f;
+    std::wstring all;
+    wchar_t line[320];
+    for (int i = 0; i < (int)p.debugRects.size(); ++i) {
+        const LayoutDebugRect& d = p.debugRects[(size_t)i];
+        wchar_t mainK[32] = L"root", cw[16] = L"-", ch[16] = L"-";
+        if (const LayoutChild* c = d.editChild) {
+            const LayoutType pt = d.editParent ? d.editParent->type : LayoutType::Unset;
+            if (MainIsFill(*c, pt))       swprintf_s(mainK, L"flex:%.3f", MainSize(*c, pt).value);
+            else if (MainIsFixed(*c, pt)) swprintf_s(mainK, L"size:%.0f", MainSize(*c, pt).value);
+            else                          wcscpy_s(mainK, L"auto");
+            if (CrossWidthFixed(*c, pt))  swprintf_s(cw, L"%.0f", c->w.value);
+            if (CrossHeightFixed(*c, pt)) swprintf_s(ch, L"%.0f", c->h.value);
+        }
+        swprintf_s(line,
+            L"[glazeline] zone-rect idx=%d zone=\"%ls\" parent=%d slot=%d main=%ls cw=%ls ch=%ls "
+            L"x=%d y=%d w=%d h=%d span=%dx%d mg=%g,%g,%g,%g\n",
+            i, d.zoneId.c_str(), d.parentIdx, d.editChildIdx, mainK, cw, ch,
+            (int)std::lround(vp.contentOrigin.x + d.outerX * s),
+            (int)std::lround(vp.contentOrigin.y + d.outerY * s),
+            (int)std::lround(d.outerW * s), (int)std::lround(d.outerH * s),
+            d.editChild ? std::max(1, d.editChild->colSpan) : 1,
+            d.editChild ? std::max(1, d.editChild->rowSpan) : 1,
+            d.editChild ? d.editChild->margin.left : 0.0f, d.editChild ? d.editChild->margin.top : 0.0f,
+            d.editChild ? d.editChild->margin.right : 0.0f, d.editChild ? d.editChild->margin.bottom : 0.0f);
+        all += line;
+        // Where the renderer drew the same leaf last frame, in the same transform.
+        if (!d.isContainer && !d.zoneId.empty()) {
+            for (size_t zi = 0; zi < g_zones.size() && zi < g_zoneDrawnRects.size() &&
+                                zi < g_zoneVisibleRects.size(); ++zi) {
+                if (g_zones[zi].id != d.zoneId) continue;
+                const D2D1_RECT_F& r = g_zoneDrawnRects[zi];
+                const D2D1_RECT_F& v = g_zoneVisibleRects[zi];
+                swprintf_s(line, L"[glazeline] zone-drawn idx=%d zone=\"%ls\" x=%d y=%d w=%d h=%d vis_x=%d vis_w=%d\n",
+                           i, d.zoneId.c_str(),
+                           (int)std::lround(vp.contentOrigin.x + r.left * s),
+                           (int)std::lround(vp.contentOrigin.y + r.top * s),
+                           (int)std::lround((r.right - r.left) * s),
+                           (int)std::lround((r.bottom - r.top) * s),
+                           (int)std::lround(vp.contentOrigin.x + v.left * s),
+                           (int)std::lround((v.right - v.left) * s));
+                all += line;
+                break;
+            }
+        }
+    }
+    // The strip's size and the saved keys behind it (0 = inherit).
+    swprintf_s(line, L"[glazeline] strip-size w=%.0f h=%.0f stored_w=%.0f stored_h=%.0f root_selected=%d "
+                     L"view=%d,%d,%d,%d zoom=%.3f overlay=%d\n",
+               ArtboardWidth(), ArtboardHeight(), p.containerWidth, p.containerHeight,
+               Editor_RootSelected() ? 1 : 0,
+               (int)vp.viewportRect.left, (int)vp.viewportRect.top,
+               (int)(vp.viewportRect.right - vp.viewportRect.left),
+               (int)(vp.viewportRect.bottom - vp.viewportRect.top), s, g_debugOverlay ? 1 : 0);
+    all += line;
+    // A widget's stored width: its strip item's, else the width it comes back with (0 = the
+    // template's).
+    auto storedW = [&](bool brand) {
+        const float onStrip = LayoutCompile::StripWidgetWidth(p, brand ? StripWidget::Brand : StripWidget::Clock);
+        if (onStrip > 0.0f) return onStrip;
+        return brand ? p.parkedBrandW : p.parkedClockW;
+    };
+    // Brand and clock, with the stored width and the selection.
+    for (EditorChromeSel which : {EditorChromeSel::Brand, EditorChromeSel::Clock}) {
+        const D2D1_RECT_F r = Editor_ChromeRect(which);
+        const bool brand = (which == EditorChromeSel::Brand);
+        const LayoutChild* wi = FindStripWidget(p, brand ? StripWidget::Brand : StripWidget::Clock);
+        const LayoutMargin wm = wi ? wi->margin : LayoutMargin{};
+        swprintf_s(line,
+            L"[glazeline] chrome-rect which=%ls stored=%.0f selected=%d x=%d y=%d w=%d h=%d mg=%g,%g,%g,%g\n",
+            brand ? L"brand" : L"clock", storedW(brand),
+            (g_editorChromeSel == which && g_editorSelectIdx < 0) ? 1 : 0,
+            (int)std::lround(vp.contentOrigin.x + r.left * s),
+            (int)std::lround(vp.contentOrigin.y + r.top * s),
+            (int)std::lround((r.right - r.left) * s), (int)std::lround((r.bottom - r.top) * s),
+            wm.left, wm.top, wm.right, wm.bottom);
+        all += line;
+    }
+    // Each widget's settings that Delete and Add must keep: on the strip or not, the stored
+    // width, and the brand's text and logo path.
+    for (int k = 0; k < kWidgetCount; ++k) {
+        const WidgetInfo& wi = Editor_Widget_InfoAt(k);
+        const bool brand = (wi.kind == WidgetKind::Brand);
+        std::wstring ws = L"[glazeline] widget-strip which=";
+        ws += wi.traceKey;
+        swprintf_s(line, L" on_strip=%d stored=%.0f", Editor_Widget_IsOnStrip(p, wi.kind) ? 1 : 0,
+                   storedW(brand));
+        ws += line;
+        ws += L" text=\"" + (brand ? p.brandChrome.text : std::wstring{}) + L"\"";
+        ws += L" logo=\"" + (brand ? p.brandChrome.image.path : std::wstring{}) + L"\"\n";
+        all += ws;
+    }
+    if (all == s_last) return;
+    s_last = all;
+    size_t start = 0;
+    while (start < all.size()) {
+        const size_t end = all.find(L'\n', start);
+        const std::wstring one = all.substr(start, end - start + 1);
+        Editor_InspectorTrace(one.c_str());
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+}
+
+float Editor_ChildSizeLimit(const DisplayProfile& p, int rectIdx, bool axisX)
+{
+    const auto& dr = p.debugRects;
+    if (rectIdx < 0 || rectIdx >= (int)dr.size()) return 0.0f;
+    const LayoutDebugRect& sd = dr[(size_t)rectIdx];
+    if (!sd.editChild || !sd.editParent) return 0.0f;
+    if (sd.parentIdx < 0 || sd.parentIdx >= (int)dr.size()) return 0.0f;
+    const LayoutDebugRect& pdr = dr[(size_t)sd.parentIdx];
+    const LayoutType pt = sd.editParent->type;
+
+    if (pt == LayoutType::Grid) return GridCellExtent(pdr, sd, axisX);
+
+    const bool isRow = (pt == LayoutType::Row), isCol = (pt == LayoutType::Column);
+    if (!isRow && !isCol) return 0.0f;
+    const bool mainAxis = (isRow && axisX) || (isCol && !axisX);
+    const float inner = axisX ? pdr.innerW : pdr.innerH;
+    if (!mainAxis) return inner;
+
+    // Each other item at its smallest: a Fixed one keeps its size, a Fill one keeps the
+    // minimum, or what a Fill container's items need (Editor_Size_ItemMin).
+    float others = 0.0f;
+    for (const auto& ch : sd.editParent->children) {
+        if (&ch == sd.editChild) continue;
+        others += Editor_Size_ItemMin(p, ch, axisX);
+    }
+    const int n   = (int)sd.editParent->children.size();
+    const int gap = isRow ? sd.editParent->columnGap : sd.editParent->rowGap;
+    const float gaps = (n > 0) ? (float)(gap * (n - 1)) : 0.0f;
+    return std::max(kEditorMinZonePx, inner - others - gaps);
+}
+
 bool Editor_CommitDrag(HWND hwnd)
 {
     // Begin was called at LBDOWN-on-handle (in LBUTTONDOWN); every early-bail guard below
     // means "drag started but commit can't land" → abort the pending pre-snapshot so the
-    // next gesture's Begin starts clean. The first guard (kind != Resize) is the only one
-    // where Begin was NEVER called, but Editor_Undo_Abort is idempotent so calling it
-    // unconditionally costs nothing and keeps the bail-discipline mechanical and
-    // grep-uniform.
+    // next gesture's Begin starts clean. Editor_Undo_Abort is idempotent.
     if (g_editorDragKind != EditorDragKind::Resize) { Editor_Undo_Abort(); return false; }
     DisplayProfile* pp = Editor_ActiveProfileMut();
     if (!pp) { Editor_Undo_Abort(); return false; }
@@ -2381,110 +2378,54 @@ bool Editor_CommitDrag(HWND hwnd)
     if (g_editorDragRectIdx >= (int)p.debugRects.size()) { Editor_Undo_Abort(); return false; }
     LayoutDebugRect& src = p.debugRects[(size_t)g_editorDragRectIdx];
     LayoutChild* lc = src.editChild;
-    ProfileLayout* parent = src.editParent;
-    if (!lc || !parent) { Editor_Undo_Abort(); return false; }  // root container — no edit target.
+    if (!lc || !src.editParent) { Editor_Undo_Abort(); return false; }  // root container — no edit target.
 
-    const float newW = std::max(0.0f, g_editorPreviewW);
-    const float newH = std::max(0.0f, g_editorPreviewH);
-
-    // Parent layout type determines which axis is "main" (size/flex).
-    // Grid: both axes are cross — set width AND height independently.
-    const LayoutType pt = parent->type;
-    const EditorHandle h = g_editorDragHandle;
-    const bool wChanged = (h == EditorHandle::E || h == EditorHandle::W ||
-                           h == EditorHandle::NE || h == EditorHandle::SE ||
-                           h == EditorHandle::NW || h == EditorHandle::SW);
-    const bool hChanged = (h == EditorHandle::N || h == EditorHandle::S ||
-                           h == EditorHandle::NE || h == EditorHandle::SE ||
-                           h == EditorHandle::NW || h == EditorHandle::SW);
-
-    // Item 1d — split-pane commit for main-axis-leading handles (N family on Column, W
-    // family on Row) at slot ≥ 1. All OTHER slots in parent->children are byte-pinned per
-    // the solver invariant (audit §1.1) — Σsize unchanged, aFlex unchanged for flex
-    // siblings.
-    const int  childIdx = src.editChildIdx;
-    const bool isNFamily = (h == EditorHandle::N || h == EditorHandle::NE ||
-                            h == EditorHandle::NW);
-    const bool isWFamily = (h == EditorHandle::W || h == EditorHandle::NW ||
-                            h == EditorHandle::SW);
-    const bool splitColumn = (pt == LayoutType::Column && isNFamily &&
-                              childIdx >= 1 &&
-                              childIdx < (int)parent->children.size() &&
-                              g_editorDragStartPrevSiblingMajorSize > 0.0f);
-    const bool splitRow    = (pt == LayoutType::Row && isWFamily &&
-                              childIdx >= 1 &&
-                              childIdx < (int)parent->children.size() &&
-                              g_editorDragStartPrevSiblingMajorSize > 0.0f);
-
-    if (pt == LayoutType::Row) {
-        if (wChanged) {
-            if (splitRow) {
-                const float delta = g_editorDragStartOuterW - newW;
-                LayoutChild& prev = parent->children[(size_t)(childIdx - 1)];
-                prev.size    = std::max(0.0f,
-                    g_editorDragStartPrevSiblingMajorSize + delta);
-                prev.hasSize = true;
-                prev.flex    = 0.0f;
-                prev.hasFlex = false;
-            }
-            lc->size    = newW;
-            lc->hasSize = true;
-            lc->flex    = 0.0f;
-            lc->hasFlex = false;
-        }
-        if (hChanged) {
-            lc->height    = newH;
-            lc->hasHeight = true;
-        }
-    } else if (pt == LayoutType::Column) {
-        if (hChanged) {
-            if (splitColumn) {
-                const float delta = g_editorDragStartOuterH - newH;
-                LayoutChild& prev = parent->children[(size_t)(childIdx - 1)];
-                prev.size    = std::max(0.0f,
-                    g_editorDragStartPrevSiblingMajorSize + delta);
-                prev.hasSize = true;
-                prev.flex    = 0.0f;
-                prev.hasFlex = false;
-            }
-            lc->size    = newH;
-            lc->hasSize = true;
-            lc->flex    = 0.0f;
-            lc->hasFlex = false;
-        }
-        if (wChanged) {
-            lc->width    = newW;
-            lc->hasWidth = true;
-        }
-    } else if (pt == LayoutType::Grid) {
-        if (wChanged) { lc->width  = newW; lc->hasWidth  = true; }
-        if (hChanged) { lc->height = newH; lc->hasHeight = true; }
+    // Only an axis the pointer really moved is written. A click on a handle, or a drag that
+    // comes back to where it started, changes nothing and leaves no undo step.
+    constexpr float kMovedPx = 0.5f;   // under half a pixel rounds back to the start size
+    auto edgeOf = [](const SideDrag& d, float pos, float size) { return d.trailing ? pos + size : pos; };
+    const float edgeX = edgeOf(s_planX, g_editorPreviewX, g_editorPreviewW);
+    const float edgeY = edgeOf(s_planY, g_editorPreviewY, g_editorPreviewH);
+    const bool xMoved = s_planX.ok && s_planXLive && std::fabs(edgeX - s_planX.start) >= kMovedPx;
+    const bool yMoved = s_planY.ok && s_planYLive && std::fabs(edgeY - s_planY.start) >= kMovedPx;
+    const bool spanW  = s_spanX.on && s_spanX.previewSpan != s_spanX.startSpan;
+    const bool spanH  = s_spanY.on && s_spanY.previewSpan != s_spanY.startSpan;
+    if (!xMoved && !yMoved && !spanW && !spanH) {
+        Editor_Undo_Abort();
+        g_editorDragKind    = EditorDragKind::None;
+        g_editorDragHandle  = EditorHandle::None;
+        g_editorDragRectIdx = -1;
+        if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+        return false;
     }
-    // B: absolute resize-commit branch retired with the layout type.
 
-    // g_editorDirty deleted. Dirty signal is now derived from the per-profile diff in
-    // editor_persist.cpp at read time — the mutation above is what makes the profile
-    // diverge from canonical, and every read (toolbar badge, status pip, banner, on-close
-    // prompt) walks the diff fresh. No latch to set here.
+    // Each moved side follows its plan (Editor_Side_Apply): the edge lands where the preview
+    // showed it and every other edge stays put. A grid child's Fill right / bottom edge takes
+    // whole cells and stays Fill.
+    if (spanW) lc->colSpan = s_spanX.previewSpan;
+    if (spanH) lc->rowSpan = s_spanY.previewSpan;
+    if (xMoved) Editor_Side_Apply(s_planX, edgeX);
+    if (yMoved) Editor_Side_Apply(s_planY, edgeY);
 
     // Remember the editChild so we can re-find the selection after rebuild.
     const LayoutChild* keepSel = lc;
 
-    // capture zoneId BEFORE the pipeline rebuilds debugRects, and commit the (pre, post)
-    // pair onto the undo stack. The pre-snapshot was captured at LBDOWN-on-handle
-    // (Editor_Undo_Begin); current g_cfg is the post-state (lc->size/width/height already
-    // mutated above, plus potentially the previous sibling for split-pane). Commit's
-    // internal diff drops the entry if the gesture turned out to be a no-op.
+    // Capture zoneId BEFORE the pipeline rebuilds debugRects.
     const std::wstring selZoneIdForUndo = src.zoneId;
-    Editor_Undo_Commit(g_activeProfileIdx, selZoneIdForUndo);
 
-    // Drag state reset BEFORE pipeline run — the pipeline clears
-    // g_editorSelectIdx etc. anyway, so this is just precautionary.
     g_editorDragKind   = EditorDragKind::None;
     g_editorDragHandle = EditorHandle::None;
     g_editorDragRectIdx = -1;
+    s_planX = SideDrag{};
+    s_planY = SideDrag{};
+    s_planXLive = s_planYLive = false;
 
+    // The brand and clock keep their edges too (Editor_Side_KeepWidgetHeights), then the
+    // (pre, post) pair goes on the undo stack (pre-snapshot taken at the press).
+    const EditorWidgetRects widgetsBefore = Editor_Side_WidgetRects();
     ApplyFullLayoutPipeline();
+    if (Editor_Side_KeepWidgetHeights(p, widgetsBefore)) ApplyFullLayoutPipeline();
+    Editor_Undo_Commit(g_activeProfileIdx, selZoneIdForUndo);
 
     // Restore selection by editChild pointer match.
     if (DisplayProfile* after = Editor_ActiveProfileMut()) {
@@ -2500,18 +2441,15 @@ bool Editor_CommitDrag(HWND hwnd)
         }
     }
 
-    InvalidateRect(hwnd, nullptr, FALSE);
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
     return true;
 }
 
 void Editor_UpdateDragPreview(POINT clientPt)
 {
     if (g_editorDragKind != EditorDragKind::Resize) return;
-    // mouse deltas are in client-pixel space, but the resize operates in canvas space. With
-    // fit-scale<1.0 (Stacked 10 inside a ~998-px interior compresses to ~0.54×) a one-pixel
-    // screen drag corresponds to (1/scale) canvas units — divide deltas by the viewport's
-    // effectiveScale so the handle tracks the cursor exactly at any fit-scale. Runtime mode
-    // / 1:1 editor → scale==1.0 → identity.
+    // Mouse deltas are in client pixels; the resize works in canvas space, so divide by the
+    // viewport's scale and the edge tracks the cursor exactly at any zoom.
     float effScale = 1.0f;
     if (g_rt) {
         const float winW = g_rt->GetSize().width;
@@ -2524,202 +2462,92 @@ void Editor_UpdateDragPreview(POINT clientPt)
     float y = g_editorDragStartOuterY;
     float w = g_editorDragStartOuterW;
     float h = g_editorDragStartOuterH;
-    const EditorHandle hd = g_editorDragHandle;
 
-    // Item 1c — split-pane preview floor. For N/W family on slot ≥ 1, the commit co-mutates
-    // the previous sibling's main-axis size. Preview must clamp the main-axis cursor delta
-    // so the prev sibling can't shrink past 24 px — otherwise preview promises growth the
-    // commit can't deliver (prev floors at 24, dragged stops growing). Sentinel 0 ⇒ no
-    // prev-sibling clamp (slot 0 N/W is gated hidden, so this path never engages there).
-    // The clamp binds only in the GROW-DRAGGED direction:
-    //   • N family on Column: cursor UP (dy < 0) shrinks prev. Clamp dy ≥ -(prev − 24).
-    //   • W family on Row:    cursor LEFT (dx < 0) shrinks prev. Clamp dx ≥ -(prev − 24).
-    // The opposite direction (cursor DOWN on N / RIGHT on W) grows prev and is bounded only
-    // by the dragged child's own 24-px floor, applied below.
-    float dx_eff = dx;
-    float dy_eff = dy;
-    if (g_editorDragStartPrevSiblingMajorSize > 0.0f) {
-        const float floor_minus = -(g_editorDragStartPrevSiblingMajorSize - 24.0f);
-        if (hd == EditorHandle::N || hd == EditorHandle::NE || hd == EditorHandle::NW) {
-            dy_eff = std::max(dy, floor_minus);
-        }
-        if (hd == EditorHandle::W || hd == EditorHandle::NW || hd == EditorHandle::SW) {
-            dx_eff = std::max(dx, floor_minus);
-        }
-    }
+    const DisplayProfile* pp = Editor_ActiveProfileMut();
+    const LayoutDebugRect* sd =
+        (pp && g_editorDragRectIdx >= 0 && g_editorDragRectIdx < (int)pp->debugRects.size())
+            ? &pp->debugRects[(size_t)g_editorDragRectIdx] : nullptr;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
-    // East/West edges adjust width + x; North/South adjust height + y. Anchor-opposite math
-    // (W/N back-derive x/y from startDim − newDim) preserves the trailing-edge anchor when
-    // the floor binds. Properties/inspector editing (future slice) bypasses this floor.
-    if (hd == EditorHandle::E  || hd == EditorHandle::NE || hd == EditorHandle::SE) {
-        w = std::max(24.0f, g_editorDragStartOuterW + dx);
-    }
-    if (hd == EditorHandle::W  || hd == EditorHandle::NW || hd == EditorHandle::SW) {
-        const float newW = std::max(24.0f, g_editorDragStartOuterW - dx_eff);
-        x = g_editorDragStartOuterX + (g_editorDragStartOuterW - newW);
-        w = newW;
-    }
-    if (hd == EditorHandle::S  || hd == EditorHandle::SE || hd == EditorHandle::SW) {
-        h = std::max(24.0f, g_editorDragStartOuterH + dy);
-    }
-    if (hd == EditorHandle::N  || hd == EditorHandle::NE || hd == EditorHandle::NW) {
-        const float newH = std::max(24.0f, g_editorDragStartOuterH - dy_eff);
-        y = g_editorDragStartOuterY + (g_editorDragStartOuterH - newH);
-        h = newH;
-    }
-
-    // Clamp the cross-axis preview dimension to the parent's interior captured at drag-mode
-    // entry, so the ghost shows the final committed result rather than promising
-    // width/height the solver will silently clamp at LBUP. Applies only on the GROW
-    // direction — shrink doesn't overflow avail. Clamps both axes generically; the per-axis
-    // "do we have a clamp source" check (innerW/innerH > 0) means parents that don't need a
-    // cross-axis clamp on a given axis (e.g. Column main-axis Y, Row main-axis X) get no
-    // spurious clamp because the corresponding inner-dim source is the SAME parent inner —
-    // clamping main-axis grow to parent inner is also honest (flex sibling absorbs grow but
-    // visible result is bounded by parent inner). Main-axis-leading handles are hidden
-    // anyway, so the S / E generic clamp here is the load-bearing case.
-    if (g_editorDragStartParentInnerW > 0.0f && w > g_editorDragStartParentInnerW) {
-        w = g_editorDragStartParentInnerW;
-    }
-    if (g_editorDragStartParentInnerH > 0.0f && h > g_editorDragStartParentInnerH) {
-        h = g_editorDragStartParentInnerH;
-    }
-    // main-axis preview clamp. Tighter than 3b's parentInner clamp above on the main axis:
-    // accounts for sibling fixed sizes + gap allocation. Column → clamps h; Row → clamps w.
-    // Grid leaves both 0 (cross-axis only; 3b's clamp suffices). Sentinel 0 ⇒ no main-axis
-    // clamp at this drag site.
-    if (g_editorDragStartSlotAvailW > 0.0f && w > g_editorDragStartSlotAvailW) {
-        w = g_editorDragStartSlotAvailW;
-    }
-    if (g_editorDragStartSlotAvailH > 0.0f && h > g_editorDragStartSlotAvailH) {
-        h = g_editorDragStartSlotAvailH;
-    }
-
-    // neighbor-edge resize-snap. After every existing clamp has settled the preview rect,
-    // evaluate same-container siblings + parent interior as snap candidates on the active
-    // drag axis. When the closest candidate sits within kEditorResizeSnapPx (6 canvas-px)
-    // of the active edge, snap to it; recompute anchor-opposite via the same offset math
-    // the existing 24-px floor block above uses.
-    //
-    // Suppression hierarchy:
-    //   • automatic: hidden handles can't enter the Resize state machine in the first
-    //     place.
-    //   • automatic: the parent-inner clamp has already pinned the preview rect inside
-    //     parent.inner. Out-of-range candidates fall outside kEditorResizeSnapPx and are
-    //     rejected.
-    //   • automatic via slotAvail clamp and dy_eff/dx_eff prev-sibling clamp.
-    //   • + Center     — explicit early-out: any align=Center child (Row+/Column+/Grid+)
-    //     skips snap entirely. Conservative; over-suppresses Row/Col+Center main-axis as a
-    //     side effect of the parent Center-symmetry deferred halt.
-    //   • each apply-snap branch checks newDim ≥ 24; target rejected if it would push below
-    //     floor.
-    //   • edgeSnapEngaged gates the grid-snap line below so the two snap systems never
-    //     fight; commit consumes whatever preview produces ((b) — preview clamps the
-    //     commit; the commit has no snap-aware code).
-    //
-    // Per-frame recompute. No file-static or global state. Walk size scales with
-    // siblings-in-container (typical ≤ 16); cheap on every WM_MOUSEMOVE.
-    bool edgeSnapEngaged = false;
-    {
-        DisplayProfile* ppS = Editor_ActiveProfileMut();
-        if (ppS && g_editorDragRectIdx >= 0 &&
-            g_editorDragRectIdx < (int)ppS->debugRects.size())
-        {
-            const auto& drS = ppS->debugRects;
-            const LayoutDebugRect& sdS = drS[(size_t)g_editorDragRectIdx];
-            const LayoutChild* lcS = sdS.editChild;
-            if (lcS && lcS->align != LayoutAlign::Center) {
-                const bool snapW = (hd == EditorHandle::W  || hd == EditorHandle::NW || hd == EditorHandle::SW);
-                const bool snapE = (hd == EditorHandle::E  || hd == EditorHandle::NE || hd == EditorHandle::SE);
-                const bool snapN = (hd == EditorHandle::N  || hd == EditorHandle::NE || hd == EditorHandle::NW);
-                const bool snapS = (hd == EditorHandle::S  || hd == EditorHandle::SE || hd == EditorHandle::SW);
-                float bxD = kEditorResizeSnapPx + 1.0f, bxT = 0.0f; bool haveX = false;
-                float byD = kEditorResizeSnapPx + 1.0f, byT = 0.0f; bool haveY = false;
-                auto consider = [](float cand, float edge,
-                                   float& bestD, float& bestT, bool& have) {
-                    const float d = std::fabs(cand - edge);
-                    if (d < bestD) { bestD = d; bestT = cand; have = true; }
-                };
-                const float aL = x, aR = x + w, aT = y, aB = y + h;
-                for (const auto& kr : drS) {
-                    if (kr.parentIdx != sdS.parentIdx) continue;
-                    if (kr.editChildIdx == sdS.editChildIdx) continue;
-                    const float kL = kr.outerX, kR = kr.outerX + kr.outerW;
-                    const float kT = kr.outerY, kB = kr.outerY + kr.outerH;
-                    if (snapW) { consider(kL, aL, bxD, bxT, haveX); consider(kR, aL, bxD, bxT, haveX); }
-                    if (snapE) { consider(kL, aR, bxD, bxT, haveX); consider(kR, aR, bxD, bxT, haveX); }
-                    if (snapN) { consider(kT, aT, byD, byT, haveY); consider(kB, aT, byD, byT, haveY); }
-                    if (snapS) { consider(kT, aB, byD, byT, haveY); consider(kB, aB, byD, byT, haveY); }
-                }
-                if (sdS.parentIdx >= 0 && sdS.parentIdx < (int)drS.size()) {
-                    const auto& pdrS = drS[(size_t)sdS.parentIdx];
-                    const float pL = pdrS.innerX, pR = pdrS.innerX + pdrS.innerW;
-                    const float pT_ = pdrS.innerY, pB = pdrS.innerY + pdrS.innerH;
-                    if (snapW) { consider(pL, aL, bxD, bxT, haveX); consider(pR, aL, bxD, bxT, haveX); }
-                    if (snapE) { consider(pL, aR, bxD, bxT, haveX); consider(pR, aR, bxD, bxT, haveX); }
-                    if (snapN) { consider(pT_, aT, byD, byT, haveY); consider(pB, aT, byD, byT, haveY); }
-                    if (snapS) { consider(pT_, aB, byD, byT, haveY); consider(pB, aB, byD, byT, haveY); }
-                }
-                // Apply-snap gates. prevOk: when prev exists, the commit will set prev.size
-                // = startPrev + (startOuter - newDim); require prev_after ≥ 24, i.e.,
-                // newDim ≤ startOuter + startPrev - 24. Without this gate a snap candidate
-                // inside kEditorResizeSnapPx of the post-dx_eff-clamp leading edge could
-                // push prev below floor.
-                const float prevMajor = g_editorDragStartPrevSiblingMajorSize;
-                if (haveX && bxD <= kEditorResizeSnapPx) {
-                    if (snapE) {
-                        const float nw = bxT - x;
-                        if (nw >= 24.0f) { w = nw; edgeSnapEngaged = true; }
-                    } else if (snapW) {
-                        const float nw = aR - bxT;
-                        const bool prevOk = (prevMajor <= 0.0f) ||
-                            (nw <= g_editorDragStartOuterW + prevMajor - 24.0f);
-                        if (nw >= 24.0f && prevOk) { x = bxT; w = nw; edgeSnapEngaged = true; }
-                    }
-                }
-                if (haveY && byD <= kEditorResizeSnapPx) {
-                    if (snapS) {
-                        const float nh = byT - y;
-                        if (nh >= 24.0f) { h = nh; edgeSnapEngaged = true; }
-                    } else if (snapN) {
-                        const float nh = aB - byT;
-                        const bool prevOk = (prevMajor <= 0.0f) ||
-                            (nh <= g_editorDragStartOuterH + prevMajor - 24.0f);
-                        if (nh >= 24.0f && prevOk) { y = byT; h = nh; edgeSnapEngaged = true; }
-                    }
-                }
-                if (Editor_ResizeSnapTraceEnabled()) {
-                    wchar_t tb[256];
-                    swprintf_s(tb,
-                        L"[glazeline] resize-snap: hd=%d engaged=%d "
-                        L"x=%.1f y=%.1f w=%.1f h=%.1f "
-                        L"bestX=(%.1f,%.2f) bestY=(%.1f,%.2f)\n",
-                        (int)hd, edgeSnapEngaged ? 1 : 0, x, y, w, h,
-                        haveX ? bxT : -1.0f, haveX ? bxD : -1.0f,
-                        haveY ? byT : -1.0f, haveY ? byD : -1.0f);
-                    Editor_ResizeSnapTrace(tb);
-                }
+    // The moved edge: the pointer, snapped to a nearby edge of a sibling (not the neighbor
+    // across a shared side, which moves with it) or of the container (and, in a grid, the
+    // item's cells) within kEditorResizeSnapPx; else, with Shift held, to the 8 px grid.
+    // Then held to the plan's limits (the 24 px minimum on both sides, the space there is),
+    // so a snap never lands past them.
+    bool  engagedX = false, engagedY = false;
+    float bestX = -1.0f, bestY = -1.0f;
+    auto moveEdge = [&](const SideDrag& d, float delta, bool& engaged, float& best) {
+        const float e = d.start + delta;
+        float bestD = kEditorResizeSnapPx + 1.0f, target = e;
+        auto consider = [&](float cand) {
+            const float dd = std::fabs(cand - e);
+            if (dd < bestD) { bestD = dd; target = cand; }
+        };
+        if (sd && pp) {
+            for (const auto& kr : pp->debugRects) {
+                if (kr.parentIdx != sd->parentIdx || &kr == sd) continue;
+                if (d.nb && kr.editChild == d.nb) continue;
+                const float lead = d.axisX ? kr.outerX : kr.outerY;
+                consider(lead);
+                consider(lead + (d.axisX ? kr.outerW : kr.outerH));
             }
+            if (sd->parentIdx >= 0 && sd->parentIdx < (int)pp->debugRects.size()) {
+                const LayoutDebugRect& pr = pp->debugRects[(size_t)sd->parentIdx];
+                consider(d.axisX ? pr.innerX : pr.innerY);
+                consider(d.axisX ? pr.innerX + pr.innerW : pr.innerY + pr.innerH);
+            }
+            if (d.kind == SideDrag::Kind::Cross) { consider(d.c0); consider(d.c1); }
         }
+        float out = e;
+        if (bestD <= kEditorResizeSnapPx) { out = target; engaged = true; best = target; }
+        else if (shift) out = std::round(e / kEditorSnapGridPx) * kEditorSnapGridPx;
+        return Editor_Side_Clamp(d, out);
+    };
+    if (s_planX.ok) {
+        const float e = moveEdge(s_planX, dx, engagedX, bestX);
+        if (s_planX.trailing) { x = s_planX.a; w = e - s_planX.a; }
+        else                  { x = e;         w = s_planX.b - e; }
+    }
+    if (s_planY.ok) {
+        const float e = moveEdge(s_planY, dy, engagedY, bestY);
+        if (s_planY.trailing) { y = s_planY.a; h = e - s_planY.a; }
+        else                  { y = e;         h = s_planY.b - e; }
     }
 
-    // Default: 1 px precision (the cursor's pixel motion → exact pixel delta on the dragged
-    // edge). Hold Shift to opt INTO 8 px grid snap — Figma / Photoshop / pixel-design-tool
-    // convention where pixel precision is the default and snapping is a held-modifier
-    // action. grid-snap also gated off when edge-snap engaged this frame: the two snap
-    // systems must never fight or the snapped edge would quantize away from the neighbor
-    // target.
-    if (!edgeSnapEngaged && (GetKeyState(VK_SHIFT) & 0x8000)) {
-        auto snap = [](float v) { return std::round(v / kEditorSnapGridPx) * kEditorSnapGridPx; };
-        x = snap(x); y = snap(y); w = snap(w); h = snap(h);
-    } else {
-        // Pixel-precision rounding — quantize sub-pixel deltas (from the
-        // effectiveScale division in the dx/dy computation above) to the
-        // nearest whole pixel so a single cursor pixel maps to exactly
-        // one zone pixel without sub-pixel drift accumulating across a
-        // long drag.
-        x = std::round(x); y = std::round(y);
-        w = std::round(w); h = std::round(h);
+    // In a grid, a Fill right / bottom edge taken past half of the next cell takes that cell
+    // (and back); the preview snaps to whole cells, up to the most the grid can hold.
+    auto spanFor = [](GridSpanAxis& ax, float pointerExtent) {
+        if (!ax.on || ax.track <= 0.0f) return false;
+        const float step = ax.track + ax.gap;
+        int s = (int)std::floor((pointerExtent - ax.Extent(ax.startSpan)) / step + 0.5f)
+                + ax.startSpan;
+        // Shrinking: a cell is given back once the edge passes the middle of it.
+        if (s < ax.startSpan)
+            s = (int)std::floor((pointerExtent + ax.gap) / step + 0.5f);
+        ax.previewSpan = std::clamp(s, 1, ax.maxSpan);
+        return ax.previewSpan != ax.startSpan;
+    };
+    // Short of that, the edge follows its plan: inside its cells it turns Fixed like any side.
+    s_planXLive = s_planX.ok;
+    s_planYLive = s_planY.ok;
+    if (spanFor(s_spanX, g_editorDragStartOuterW + dx)) {
+        x = g_editorDragStartOuterX;
+        w = std::round(s_spanX.Extent(s_spanX.previewSpan));
+        s_planXLive = false;
+    }
+    if (spanFor(s_spanY, g_editorDragStartOuterH + dy)) {
+        y = g_editorDragStartOuterY;
+        h = std::round(s_spanY.Extent(s_spanY.previewSpan));
+        s_planYLive = false;
+    }
+
+    if (Editor_ResizeSnapTraceEnabled()) {
+        wchar_t tb[256];
+        swprintf_s(tb,
+            L"[glazeline] resize-snap: hd=%d engaged=%d x=%.1f y=%.1f w=%.1f h=%.1f "
+            L"bestX=(%.1f) bestY=(%.1f)\n",
+            (int)g_editorDragHandle, (engagedX || engagedY) ? 1 : 0, x, y, w, h, bestX, bestY);
+        Editor_ResizeSnapTrace(tb);
     }
 
     g_editorPreviewX = x;
@@ -2732,19 +2560,6 @@ void Editor_UpdateDragPreview(POINT clientPt)
 
 bool Editor_OnKeyDown(HWND hwnd, WPARAM wParam)
 {
-    // dock owner-modal input-pause gate.
-    //
-    // Paired with EnableWindow(mainHwnd, FALSE) at Open(). EnableWindow is the primary
-    // pause — Win32 suppresses mouse + keyboard input to a disabled HWND at the OS level —
-    // but it does NOT cover captured input: if a SetCapture-holder (drag-select, scrollbar
-    // drag, etc.) existed at the moment of dock open, captured WM_MOUSE* messages keep
-    // routing to that HWND regardless of enable state. The gates at the top of each
-    // Editor_On* entry point close that bypass. The pair is defense in depth — either layer
-    // alone covers the dominant case; both together cover every edge.
-    //
-    // Other Editor_On* entry points get the same gate as their first statement (see
-    // Editor_OnKeyDown gate comment).
-    if (Editor_DockWindow_IsOpen()) return true;
     // modal gate. While the unsaved-changes modal is up it owns all keyboard input — F3 /
     // Esc-deselect / [/]/\\ cycling are all suppressed until the user picks Save / Discard
     // / Cancel.
@@ -2763,12 +2578,8 @@ bool Editor_OnKeyDown(HWND hwnd, WPARAM wParam)
     if (Editor_FontPicker_IsActive()) {
         if (Editor_FontPicker_OnKeyDown(hwnd, wParam)) return true;
     }
-    // content-panel fifth-gate RETIRED. Content edit is now dock-hosted; the dock's WndProc
-    // forwards content keys directly and is unreachable while main is disabled. F3 blocking
-    // while the dock is open lives at the F3 keybind site (Editor_DockWindow_IsOpen check,
-    // see the F3 handler below). Space-pan ready state. While VK_SPACE is held in editor
-    // mode and no inspector field has focus, the cursor shows the grab affordance and an
-    // LMB click+drag pans the canvas. Pressing Space inside an inspector field should still
+    // Space-pan ready state. While VK_SPACE is held in editor mode and no inspector field
+    // has focus, the cursor shows the grab affordance and an LMB click+drag pans the canvas. Pressing Space inside an inspector field should still
     // type a space character, so the inspector-focus gate stays first. Gated on editor mode
     // so runtime keyboard handling is unchanged.
     if (wParam == VK_SPACE) {
@@ -2846,10 +2657,10 @@ bool Editor_OnKeyDown(HWND hwnd, WPARAM wParam)
     }
     // VK_DELETE — node-delete keybind. Routes the same Editor_DeleteSelected handler the
     // Edit menu cmd-32 path and the tool-rail TRC_Delete button use. Gated on layout-edit
-    // mode + non-empty selection.
+    // mode + non-empty selection (a zone, or the brand or clock).
     if (wParam == VK_DELETE &&
         g_editorMode == EditorMode::LayoutEdit &&
-        g_editorSelectIdx >= 0)
+        (g_editorSelectIdx >= 0 || g_editorChromeSel != EditorChromeSel::None))
     {
         Editor_DeleteSelected(hwnd);
         return true;
@@ -2861,15 +2672,19 @@ bool Editor_OnKeyDown(HWND hwnd, WPARAM wParam)
         Editor_DispatchMenuCmd(hwnd, 8);
         return true;
     }
+    // Esc with the Space popover open closes just the popover.
+    if (g_editorMode == EditorMode::LayoutEdit && Editor_SpaceBefore_OnKeyDown(hwnd, wParam)) return true;
     if (wParam == VK_ESCAPE && g_editorMode == EditorMode::LayoutEdit) {
         // Esc: drop selection / cancel any in-flight drag.
         Editor_Inspector_OnCaptureLost();
         g_editorSelectIdx  = -1;
         g_editorSelectT    = 0.0f;
+        g_editorChromeSel  = EditorChromeSel::None;
         g_editorDragKind   = EditorDragKind::None;
         g_editorDragHandle = EditorHandle::None;
         // also cancel any drag-candidate / drag-mode.
         Editor_CancelDrag(L"esc");
+        WidgetDrag_Cancel();
         InvalidateRect(hwnd, nullptr, FALSE);
         return true;
     }
@@ -2914,7 +2729,9 @@ bool Editor_OnKeyDown(HWND hwnd, WPARAM wParam)
     // ']' / '[' / '\' cycle the selected debug rect while the overlay is on. No-op when
     // overlay off OR no active profile OR active profile has no debug rects. Selection
     // resets on every recompile (CompileProfileLayout).
-    if (g_debugOverlay && (wParam == VK_OEM_4 || wParam == VK_OEM_6 || wParam == VK_OEM_5)) {
+    // In the editor these step the selection whether or not Overlay is on (it starts off).
+    if ((g_debugOverlay || g_editorMode == EditorMode::LayoutEdit) &&
+        (wParam == VK_OEM_4 || wParam == VK_OEM_6 || wParam == VK_OEM_5)) {
         // F44 fix flush typed-but-not-committed edit BEFORE selection cycles to a different
         // zone. The user's typed value is their intent; committing it on an attempted
         // cycling key preserves the intent regardless of whether the cycle ultimately
@@ -2957,7 +2774,11 @@ bool Editor_OnKeyDown(HWND hwnd, WPARAM wParam)
 // returns false so DefWindowProc gets WM_KEYUP for its normal processing.
 bool Editor_OnKeyUp(HWND hwnd, WPARAM wParam)
 {
-    if (Editor_DockWindow_IsOpen()) return true;   // see Editor_OnKeyDown gate comment
+    // Test sync: a script's F24 key-up (self-gated on GLAZELINE_INSPECTOR_TRACE).
+    if (wParam == VK_F24 && Editor_InspectorTraceEnabled()) {
+        Editor_TestSync_Request();
+        return true;
+    }
     if (wParam == VK_SPACE) {
         if (s_spaceHeld) {
             s_spaceHeld = false;
@@ -2978,7 +2799,6 @@ void Editor_OnFocusLost(HWND hwnd)
 
 bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
 {
-    if (Editor_DockWindow_IsOpen()) return true;   // see Editor_OnKeyDown gate comment
     // modal gate. Modal needs winW/winH for hit-test — grabbed once and forwarded.
     if (Editor_Modal_IsActive()) {
         RECT rcM; GetClientRect(hwnd, &rcM);
@@ -3033,9 +2853,8 @@ bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
                                            (float)(rcFP.bottom - rcFP.top)))
             return true;
     }
-    // content-panel fifth-gate RETIRED (dock-hosted). inspector drag-select gate. When a
-    // field-drag is in flight, the inspector owns mouse-move and the canvas handlers below
-    // don't run. The drag-select holds SetCapture(hwnd) so this path fires even when the
+    // inspector drag-select gate. When a field-drag is in flight, the inspector owns
+    // mouse-move and the canvas handlers below don't run. The drag-select holds SetCapture(hwnd) so this path fires even when the
     // cursor leaves the inspector entirely. Returns false when no drag-select is active —
     // runtime mode + no-drag-select cases fall through to today's canvas paths
     // byte-identically.
@@ -3104,11 +2923,8 @@ bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
         }
     }
 
-    if (g_editorDragKind == EditorDragKind::Resize) {
-        Editor_UpdateDragPreview(pt);
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return true;
-    }
+    if (Editor_SideDragMove(hwnd, pt)) return true;
+    if (WidgetDrag_OnMouseMove(hwnd, pt)) return true;
 
     // drag-candidate threshold check. When LBDOWN armed a candidate on a zone body, every
     // WM_MOUSEMOVE compares the canvas-space delta against (5 px / effectiveScale).
@@ -3163,6 +2979,16 @@ bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
                     s_dragMode.originalParent     = d.editParent;
                     s_dragMode.originalSlotIdx    = d.editChildIdx;
                     s_dragMode.prospectiveSlotIdx = d.editChildIdx;
+                    s_dragMode.draggedIdx         = s_dragCandidate.rectIdx;
+                    if (d.isContainer) {
+                        s_dragMode.label = L"Container";
+                        if (d.type == LayoutType::Row || d.type == LayoutType::Column) {
+                            s_dragMode.label += L" \u00B7 ";
+                            s_dragMode.label += Editor_DirectionName(d.type);
+                        }
+                    } else {
+                        s_dragMode.label = Editor_ZonePlainName(d.zoneId);
+                    }
                     // V15-2.2 — V15-2/V15-2.1 ghost content capture RETIRED. The new tier-6
                     // ghost path (Editor_TryGetGhostRectForZoneId) computes the ghost rect
                     // on-demand from cursorCanvas + the natural rect at render time; no
@@ -3221,414 +3047,31 @@ bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
                 Editor_DragTrace(tb);
             }
 
-            // B: free-drag preview retired with the absolute layout type. Drag now resolves
-            // only to reorder (the gate below) or no-op fall-through.
-
-            // ─── / 3a / 3d / 3j-i: prospective reorder ──
-            // Fall-through gate. Reorder engages for:
-            //   • Row / Column parents.
-            //   • Grid parents whose every child is auto-flow — no hasCol anywhere in
-            //     parentContainer->children.
-            // Manual-coord profiles (parent type == None) ares territory; root grab has no
-            // children-vector to reorder within (parentContainer null for root).
-            //
-            // gate switched from pointer-null check to zoneId.empty(). Empty zoneId means a
-            // container was grabbed (its LayoutChild has nested instead of a zoneId). O(n)
-            // on grid child count, evaluated per WM_MOUSEMOVE during drag; n is small (4-12
-            // typical) so no caching is needed. Audit §1: no isAutoFlow flag exists on
-            // LayoutChild — auto-flow is inferred from !hasCol.
-            const LayoutType _parentType = s_dragMode.parentContainer
-                ? s_dragMode.parentContainer->type
-                : LayoutType::Unset;
-            // V15-1 — predicate extracted to Editor_GridIsPureAuto. Behavior byte-identical
-            // to the pre-V15-1 inlined loop.
-            const bool gridIsAutoOnly =
-                (_parentType == LayoutType::Grid) &&
-                Editor_GridIsPureAuto(s_dragMode.parentContainer);
-            const bool reorderApplicable =
-                (s_dragMode.isContainerDrag || !s_dragMode.zoneId.empty()) &&
-                s_dragMode.parentContainer != nullptr &&
-                (_parentType == LayoutType::Row ||
-                 _parentType == LayoutType::Column ||
-                 (_parentType == LayoutType::Grid && gridIsAutoOnly));
-            if (!reorderApplicable) return true;
-
-            // Container-exit grace hit-test. Grace is in SCREEN px → divide by effScale to
-            // land in canvas units (mirrors the threshold convention above). On exit:
-            // revert zones[] back to original order, reapply, clear drag state.
-            const float grace = kDragCancelGracePx / effScale;
-            // parentOuterCanvas live-lookup. Pre-Slice-6 grace-exit read
-            // s_dragMode.parentOuterCanvas (snapshot at threshold-cross); after a
-            // cross-container move updates parentContainer to a sibling, the snapshot would
-            // point to the SOURCE parent and grace-exit would compare against the wrong
-            // rect. Look up parentContainer's debug rect fresh each WM_MOUSEMOVE so grace
-            // tracks the CURRENT parent. O(N) cost per move (N ≈ 10-30) — negligible vs the
-            // rest of the drag handler. Zero-rect on miss makes inGrace trivially false
-            // (cursor outside [-grace, +grace] band) and the cross-container branch below
-            // picks up the slack.
-            const D2D1_RECT_F po =
-                Editor_LookupParentOuterCanvas(s_dragMode.parentContainer);
-            const bool inGrace =
-                nowCanvas.x >= po.left   - grace && nowCanvas.x <= po.right  + grace &&
-                nowCanvas.y >= po.top    - grace && nowCanvas.y <= po.bottom + grace;
-            // V15-4b — clear hover-rejection state at the top of each MM tick; the Rejected
-            // branch below re-sets when the new cursor position lands on a rejected
-            // container. Ensures cursor transitions back into source-parent grace, onto
-            // Valid targets, or into NoHit territory all clear the tint cleanly. The
-            // `_wasHoverRej` capture drives the inGrace=true repaint gate below — without
-            // it, the within-parent reorder branch could exit without triggering a paint
-            // when the only state change was "tint disappears."
-            const bool _wasHoverRej = (s_dragMode.hoverRejectedContainer != nullptr);
-            s_dragMode.hoverRejectedContainer = nullptr;
-            s_dragMode.hoverRejectedReason    = RejectionReason::NonSibling;
-            s_dragMode.inNoHitTransit         = false;
-            // V15-4b — out-of-bounds auto-cancel. Cursor far outside the canvas = drag is
-            // abandoned. 100px grace beyond canvas edge tolerates the chrome / inspector
-            // areas around the canvas without spuriously cancelling. Layout-managed leaf
-            // drags only; container/free drags handle their own bounds.
-            if (!s_dragMode.isContainerDrag && !s_dragMode.zoneId.empty()) {
-                const float oobGrace  = 100.0f;
-                const float canvasExtW = g_rt ? g_rt->GetSize().width : 0.0f;
-                const float canvasExtH = g_windowHeight;
-                const bool outOfBounds =
-                    nowCanvas.x < -oobGrace || nowCanvas.x > canvasExtW + oobGrace ||
-                    nowCanvas.y < -oobGrace || nowCanvas.y > canvasExtH + oobGrace;
-                if (outOfBounds) {
-                    Editor_CancelDrag(L"drop-rejected",
-                                      nowCanvas.x, nowCanvas.y,
-                                      s_dragMode.zoneId.c_str());
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return true;
-                }
-            }
-            if (!inGrace) {
-                // cross-container hit-test (sibling-only). Before cancelling on grace exit,
-                // check whether cursor entered a peer container under the same grandparent.
-                // Gates:
-                //   • Layout-managed LEAF drags only — container drags (isContainerDrag)
-                //     deferred to; free-drag (isFreeDrag) is mutually exclusive with
-                //     cross-container by profile-type discriminator.
-                //   • Non-empty zoneId — defensive; container leaves are filtered by
-                //     isContainerDrag above, but the zoneId.empty() check is the canonical
-                //     leaf predicate.
-                //   • Editor_FindCrossContainerDest returns false for root-parent drags
-                //     (grandparent doesn't exist) — no peers to cross to.
-                // On hit: erase from currentParent at prospectiveSlotIdx, append to
-                // destParent's children (subsequent WM_MOUSEMOVE within destParent refines
-                // the slot via the existing midpoint-scan).
-                //
-                // b — !isContainerDrag gate LIFTED. Container drags now engage the
-                // cross-container pipeline (single code path with leaf drags per pre-bake
-                // C1). Cyclic-drop predicate inside Editor_FindCrossContainerDest rejects
-                // self/descendant targets; R-D-3 recursive min-size checks descendants fit;
-                // reauthor at the container LayoutChild level only (children's authoring
-                // preserved per pre-bake C2).
-                if (!s_dragMode.zoneId.empty() ||
-                    (s_dragMode.isContainerDrag && s_dragMode.draggedContainerPtr))
-                {
-                    CrossContainerDest dst;
-                    Editor_FindCrossContainerDest(nowCanvas, dst);
-                    // V15-4b — Rejected branch handled inline below (persist drag-mode, set
-                    // hover state, no cancel); NoHit alone falls through to the
-                    // drop-rejected cancel below. Valid commits via the existing reauthor +
-                    // erase+insert branch.
-                    if (dst.result == CrossContainerResult::Rejected && dst.dest) {
-                        s_dragMode.hoverRejectedContainer = dst.dest;
-                        s_dragMode.hoverRejectedReason    = dst.rejReason;
-                        // Repaint trigger: always invalidate when we land
-                        // on a rejected container (covers both first-entry
-                        // and same-container-still cases; the visual is
-                        // continuous so InvalidateRect at every Rejected
-                        // tick keeps the pulse animating during a
-                        // stationary hover).
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                        return true;
-                    }
-                    if (dst.result == CrossContainerResult::Valid && dst.dest)
-                    {
-                        ProfileLayout* src = s_dragMode.parentContainer;
-                        const int from = s_dragMode.prospectiveSlotIdx;
-                        if (src && from >= 0 &&
-                            from < (int)src->children.size())
-                        {
-                            LayoutChild moved =
-                                std::move(src->children[(size_t)from]);
-                            // V15-3 — Shape C''' snapshot. Capture pre-author field values
-                            // off `moved` BEFORE the reauthor helper mutates them. The
-                            // snapshot is keyed by didReauthor (stays false for
-                            // within-parent reorder); Editor_CancelDrag's willRevert block
-                            // restores onto the leaf at originalParent->children[origIdx]
-                            // after Shape C' un-moves the leaf. Capture happens at most
-                            // once per gesture: each cross-container hop overwrites the
-                            // prior snapshot since the leaf's pre-hop state is what we want
-                            // to restore (the absolute pre-drag authoring is irrelevant —
-                            // Shape C''' restores the LAST-HOP state, which composed with
-                            // the originalParent move restores the full original).
-                            // ANNOTATION: multi-hop gestures (V13) walk through several
-                            // dest types. Each hop captures the post-prior-hop fields, so
-                            // canceling at hop N restores hop N-1's state. The
-                            // pure-original-restore alternative requires a separate "first
-                            // capture sticky" flag (deferred — not justified for V15-3's
-                            // expected one-hop dominant case).
-                            s_dragMode.didReauthor        = true;
-                            s_dragMode.preAuthorSize      = moved.size;
-                            s_dragMode.preAuthorFlex      = moved.flex;
-                            s_dragMode.preAuthorWidth     = moved.width;
-                            s_dragMode.preAuthorHeight    = moved.height;
-                            s_dragMode.preAuthorHasSize   = moved.hasSize;
-                            s_dragMode.preAuthorHasFlex   = moved.hasFlex;
-                            s_dragMode.preAuthorHasWidth  = moved.hasWidth;
-                            s_dragMode.preAuthorHasHeight = moved.hasHeight;
-                            s_dragMode.preAuthorColSpan   = moved.colSpan;
-                            s_dragMode.preAuthorRowSpan   = moved.rowSpan;
-                            s_dragMode.preAuthorHasCol    = moved.hasCol;
-                            s_dragMode.preAuthorHasRow    = moved.hasRow;
-                            s_dragMode.preAuthorCol       = moved.col;
-                            s_dragMode.preAuthorRow       = moved.row;
-                            // Sequenced AFTER snapshot, BEFORE push_back so the
-                            // destination's recompile (via the ApplyFullLayoutPipeline at
-                            // the bottom of this branch) sees the reauthored values.
-                            Editor_ReauthorLeafForDestContainer(moved,
-                                                                dst.dest->type);
-                            src->children.erase(src->children.begin() + from);
-                            const int to = (int)dst.dest->children.size();
-                            dst.dest->children.push_back(std::move(moved));
-                            s_dragMode.parentContainer    = dst.dest;
-                            s_dragMode.prospectiveSlotIdx = to;
-                            s_dragMode.lastTargetIdentity.clear();
-                            // V15-1 — mirror the grow snapshot from the destination
-                            // descriptor into s_dragMode so Editor_CancelDrag Shape C''
-                            // un-grow has the pre-grow values to restore. Capture happens
-                            // at most once per gesture (sticky-grow predicate in
-                            // Editor_FindCrossContainerDest rejects second-grow targets via
-                            // R-extra (i)).
-                            if (dst.didAutoGrow) {
-                                s_dragMode.didAutoGrow         = true;
-                                s_dragMode.autoGrowParent      = dst.dest;
-                                s_dragMode.autoGrowOrigRows    = dst.origRows;
-                                s_dragMode.autoGrowOrigColumns = dst.origColumns;
-                                s_dragMode.autoGrowAxis        = dst.growAxis;
-                            }
-                            if (Editor_DragTraceEnabled()) {
-                                wchar_t growBuf[80] = L"";
-                                if (dst.didAutoGrow) {
-                                    const int growTo = (dst.growAxis == L'R')
-                                        ? dst.dest->rows : dst.dest->columns;
-                                    const int growFrom = (dst.growAxis == L'R')
-                                        ? dst.origRows : dst.origColumns;
-                                    swprintf_s(growBuf,
-                                        L" grew axis=%lc from=%d to=%d",
-                                        dst.growAxis, growFrom, growTo);
-                                }
-                                wchar_t tb[320];
-                                _snwprintf_s(tb, _TRUNCATE,
-                                    L"[glazeline] drag: cross-container "
-                                    L"src=%p dest=%p slot=%d->%d zone='%ls'%ls\n",
-                                    (void*)src, (void*)dst.dest, from, to,
-                                    s_dragMode.zoneId.c_str(), growBuf);
-                                Editor_DragTrace(tb);
-                            }
-                            ApplyFullLayoutPipeline();
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        }
-                    }
-                    // V15-4b — NoHit persist. Cursor is outside source-parent grace but
-                    // isn't over any qualifying container (transit over a leaf zone, gap
-                    // between containers, etc.). Don't cancel — drag continues; the cancel
-                    // only fires at LBUP in this state (or on ESC). User can drag through
-                    // transit zones without losing the gesture.
-                    s_dragMode.inNoHitTransit = true;
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return true;
-                }
-                // converged on Editor_CancelDrag. Pre-Slice-7 this branch inlined the
-                // revert + state-clear + recompile + invalidate sequence; that primitive
-                // now lives in Editor_CancelDrag (editor_input.cpp) so ESC and capture-lost
-                // callers produce byte-identical post-cancel layout state.
-                //
-                // V15-3.1 (revised) — reason renamed from "cursor-outside-grace" to
-                // "drop-rejected" per the ratifier's semantic-correctness adjustment. The
-                // technical fire site stays here (WM_MOUSEMOVE detects the grace-zone exit)
-                // but the user's mental model is rejection: "I dragged outside what would
-                // accept the drop." The "lbup-rejected" name in the spec was semantically
-                // misleading (timing implication) and was collapsed to "drop-rejected" —
-                // single rename, no new LBUP path, no MM-vs-LBUP split. drop-rejected is
-                // the sole reason that triggers the flash beat in Editor_CancelDrag's
-                // snap-back arm; every other cancel reason engages snap-back-only.
-                Editor_CancelDrag(L"drop-rejected",
-                                  nowCanvas.x, nowCanvas.y,
-                                  s_dragMode.zoneId.c_str());
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return true;
-            }
-
-            // V15-4b — inGrace=true repaint trigger. When cursor returns to source-parent
-            // grace from a rejected container, the clear-at-top above cleared
-            // hoverRejectedContainer but the within-parent reorder branch below only
-            // invalidates when a mutation fires; without this trigger, the tint can persist
-            // on screen for one frame past the cursor-out transition.
-            if (_wasHoverRej) InvalidateRect(hwnd, nullptr, FALSE);
-
-            // Hit-test. Build the kids[] list of debugRects whose parentIdx
-            // points at the dragged zone's parent debugRect, then derive the
-            // prospective slot by parent-type-specific scan:
-            //   • Row / Column → sort kids by main-axis (X for Row, Y for
-            //     Column), walk midpoints to pick the prospective slot in
-            //     [0..N]. Audit §2: replaces gap-region intersection — works
-            //     cleanly for gap=0 containers and matches Springboard /
-            //     Trello / Notion drop-target semantics.
-            //   • Grid (3j-i) → cell-rect containment. No main axis; drop
-            //     target is the cell whose compiled outer rect contains the
-            //     cursor. First non-self containing kid wins (cells don't
-            //     overlap so containment is unique). Cursor in cell gap,
-            //     outside any cell, or only over the dragged cell itself →
-            //     no prospective mutation. Audit §3.
+            // Where it lands (picture 28). Nothing moves until the button is released: each
+            // move finds the landing (Editor_FindDropLanding) and the editor draws it
+            // (RenderDropLanding). Trace on every change of the landing.
             DisplayProfile* ppm = Editor_ActiveProfileMut();
             if (!ppm) return true;
-            const auto& drm = ppm->debugRects;
-            // Find parent's idx in debugRects to scope the kids[] scan.
-            int parentDbgIdx = -1;
-            for (int i = 0; i < (int)drm.size(); ++i) {
-                if (drm[(size_t)i].editChild == nullptr &&
-                    drm[(size_t)i].editParent == s_dragMode.parentContainer)
-                { parentDbgIdx = i; break; }
-                // Nested container: editChild != null, but its `nested` is
-                // the parentContainer we're looking for.
-                if (drm[(size_t)i].editChild &&
-                    drm[(size_t)i].editChild->nested.get() == s_dragMode.parentContainer)
-                { parentDbgIdx = i; break; }
+            const bool           wasFound  = s_dragMode.landFound;
+            const bool           wasOk     = s_dragMode.landOk;
+            ProfileLayout* const wasParent = s_dragMode.landParent;
+            const int            wasIndex  = s_dragMode.landIndex;
+            Editor_FindDropLanding(*ppm, nowCanvas, kDropEdgeBandPx / effScale);
+            if (Editor_DragTraceEnabled() &&
+                (wasFound != s_dragMode.landFound || wasOk != s_dragMode.landOk ||
+                 wasParent != s_dragMode.landParent || wasIndex != s_dragMode.landIndex)) {
+                const D2D1_RECT_F& mk = s_dragMode.landMarker;
+                wchar_t tb[384];
+                _snwprintf_s(tb, _TRUNCATE,
+                    L"[glazeline] drag: landing found=%d ok=%d dest=%d parent=%p index=%d "
+                    L"box=%d marker=(%.1f,%.1f,%.1f,%.1f) reason=\"%ls\"\n",
+                    s_dragMode.landFound ? 1 : 0, s_dragMode.landOk ? 1 : 0,
+                    s_dragMode.landDestIdx, (void*)s_dragMode.landParent, s_dragMode.landIndex,
+                    s_dragMode.landIsBox ? 1 : 0, mk.left, mk.top, mk.right, mk.bottom,
+                    s_dragMode.landReason ? s_dragMode.landReason : L"");
+                Editor_DragTrace(tb);
             }
-            if (parentDbgIdx < 0) return true;
-            const bool isGrid = (s_dragMode.parentContainer->type == LayoutType::Grid);
-            const bool isRow  = (s_dragMode.parentContainer->type == LayoutType::Row);
-            std::vector<int> kids;
-            for (int i = 0; i < (int)drm.size(); ++i) {
-                if (drm[(size_t)i].parentIdx == parentDbgIdx) kids.push_back(i);
-            }
-            // Row / Column needs main-axis sort for the midpoint walk; Grid
-            // doesn't (containment is unique, order-independent).
-            if (!isGrid) {
-                std::sort(kids.begin(), kids.end(), [&](int a, int b) {
-                    return isRow
-                        ? drm[(size_t)a].outerX < drm[(size_t)b].outerX
-                        : drm[(size_t)a].outerY < drm[(size_t)b].outerY;
-                });
-            }
-            // Skip the dragged zone itself in the scan: counting its own midpoint produces
-            // oscillation in linear; matching its own rect is a no-op for Grid. With the
-            // dragged zone excluded, linear slot count is [0..N-1] over N-1 visible
-            // siblings, which is exactly the legal insert range when dropping the dragged
-            // zone back in. Audit §2 / §3.
-            //
-            // skip matches by zoneId. Pre-fix, pointer-comparison `drm[idx].editChild ==
-            // s_dragMode.zone` started matching the WRONG zone after std::vector reorder
-            // (the address s_dragMode.zone pointed to held different data post-mutation),
-            // producing the oscillation 0↔1 in the 3a capture.
-            int newSlot = isGrid ? s_dragMode.prospectiveSlotIdx : 0;
-            // drm index of the Grid kid whose containment won this hit-test (-1 if cursor
-            // in a gap or only over self). Used by the identity-suppression block below.
-            // Row/Column branch leaves it at -1 — identity suppression is Grid-only
-            // (Row/Column midpoint walks produce monotone slot changes that don't
-            // oscillate).
-            int gridWinningIdx = -1;
-            if (isGrid) {
-                // Grid cell containment. First non-self containing kid wins; default =
-                // current prospective (no change when cursor is in a gap or only over
-                // self).
-                for (int idx : kids) {
-                    const auto& kr = drm[(size_t)idx];
-                    const bool isMe = s_dragMode.isContainerDrag
-                        ? (kr.editChildIdx == s_dragMode.prospectiveSlotIdx)
-                        : (kr.zoneId == s_dragMode.zoneId);
-                    if (isMe) continue;
-                    if (nowCanvas.x >= kr.outerX &&
-                        nowCanvas.x <  kr.outerX + kr.outerW &&
-                        nowCanvas.y >= kr.outerY &&
-                        nowCanvas.y <  kr.outerY + kr.outerH)
-                    {
-                        newSlot        = kr.editChildIdx;
-                        gridWinningIdx = idx;
-                        break;
-                    }
-                }
-            } else {
-                const float cursorMain = isRow ? nowCanvas.x : nowCanvas.y;
-                for (int idx : kids) {
-                    const auto& kr = drm[(size_t)idx];
-                    const bool isMe = s_dragMode.isContainerDrag
-                        ? (kr.editChildIdx == s_dragMode.prospectiveSlotIdx)
-                        : (kr.zoneId == s_dragMode.zoneId);
-                    if (isMe) continue;
-                    const float mid = isRow
-                        ? kr.outerX + 0.5f * kr.outerW
-                        : kr.outerY + 0.5f * kr.outerH;
-                    if (cursorMain >= mid) ++newSlot;
-                }
-            }
-            const int n = (int)s_dragMode.parentContainer->children.size();
-            if (newSlot >= n) newSlot = n - 1;
-            if (newSlot < 0)  newSlot = 0;
-
-            // same-cell-identity suppression (Grid only). When the dragged 1×1 sits inside
-            // a colSpan>1 cell whose post-swap compiled rect still contains the cursor,
-            // editChildIdx flips across the auto-flow re-pack — index comparison oscillates
-            // every WM_MOUSEMOVE. Identity comparison (zoneId for leaves; pointer-string
-            // for nested containers) is invariant across the reorder. When cursor in gap,
-            // clear the tracker so the next legitimate entry re-arms.
-            if (isGrid) {
-                if (gridWinningIdx < 0) {
-                    s_dragMode.lastTargetIdentity.clear();
-                } else {
-                    const auto& kr = drm[(size_t)gridWinningIdx];
-                    std::wstring tid = kr.zoneId.empty()
-                        ? (L"#" + std::to_wstring((uintptr_t)kr.editChild))
-                        : kr.zoneId;
-                    if (newSlot != s_dragMode.prospectiveSlotIdx &&
-                        tid == s_dragMode.lastTargetIdentity) {
-                        if (Editor_DragTraceEnabled()) {
-                            wchar_t tb[192];
-                            _snwprintf_s(tb, _TRUNCATE,
-                                L"[glazeline] drag: prospective-cell-"
-                                L"suppress identity='%ls' ("
-                                L"oscillation guard)\n", tid.c_str());
-                            Editor_DragTrace(tb);
-                        }
-                        return true;
-                    }
-                    s_dragMode.lastTargetIdentity = std::move(tid);
-                }
-            }
-
-            if (newSlot != s_dragMode.prospectiveSlotIdx) {
-                ProfileLayout* parent = s_dragMode.parentContainer;
-                const int from = s_dragMode.prospectiveSlotIdx;
-                const int to   = newSlot;
-                if (from >= 0 && from < (int)parent->children.size() &&
-                    to   >= 0 && to   < (int)parent->children.size())
-                {
-                    LayoutChild moved = std::move(parent->children[(size_t)from]);
-                    parent->children.erase(parent->children.begin() + from);
-                    parent->children.insert(parent->children.begin() + to,
-                                            std::move(moved));
-                    s_dragMode.prospectiveSlotIdx = to;
-                    if (Editor_DragTraceEnabled()) {
-                        wchar_t tb[192];
-                        // Grid emits a distinct event name so traces can be filtered by
-                        // parent type. The mutation primitive is identical (erase + insert
-                        // in parent->children); only the affordance and hit-test differ.
-                        const wchar_t* fmt = isGrid
-                            ? L"[glazeline] drag: prospective-cell-change "
-                              L"from=%d to=%d zone='%ls'\n"
-                            : L"[glazeline] drag: prospective-slot-change "
-                              L"from=%d to=%d zone='%ls'\n";
-                        _snwprintf_s(tb, _TRUNCATE, fmt, from, to, s_dragMode.zoneId.c_str());
-                        Editor_DragTrace(tb);
-                    }
-                    ApplyFullLayoutPipeline();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
-            }
+            InvalidateRect(hwnd, nullptr, FALSE);
         }
     }
 
@@ -3643,11 +3086,14 @@ bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
         // Toolbar hover: pills + profile selector. Per-pill rects come
         // from the rendered layout (g_toolbarPills / g_toolbarProfileRect).
         // Repaint when hover changes so the smoothed fade-T animates.
+        // The pill list holds the top bar's controls and the tool row's view toggles.
         const bool inToolbar = Editor_PointInsideToolbar(winW, winH,
                                                           (float)pt.x, (float)pt.y);
+        const bool inRail = Editor_PointInsideToolRail(winW, winH,
+                                                        (float)pt.x, (float)pt.y);
         int newPillHover = -1;
         int newProfileHover = 0;
-        if (inToolbar) {
+        if (inToolbar || inRail) {
             for (int i = 0; i < g_toolbarPillCount; ++i) {
                 const D2D1_RECT_F& r = g_toolbarPills[i].r;
                 if (g_toolbarPills[i].cmd > 0 &&
@@ -3670,10 +3116,8 @@ bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
         g_toolbarHoverProfile = newProfileHover;
         if (toolbarHoverChanged) InvalidateRect(hwnd, nullptr, FALSE);
 
-        // Tool rail hover. Per-button rects come from the rendered
+        // Tool row hover. Per-button rects come from the rendered
         // layout (g_toolRailHits). Mirrors the toolbar's hover model.
-        const bool inRail = Editor_PointInsideToolRail(winW, winH,
-                                                        (float)pt.x, (float)pt.y);
         int newRailHover = -1;
         if (inRail) {
             for (int i = 0; i < g_toolRailHitCount; ++i) {
@@ -3689,7 +3133,22 @@ bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
             InvalidateRect(hwnd, nullptr, FALSE);
         }
 
-        if (inToolbar || inRail ||
+        // Left panel hover: zone rows and Add buttons.
+        const bool inLeft = Editor_PointInsideLeftPanel(winW, winH,
+                                                         (float)pt.x, (float)pt.y);
+        if (inLeft) {
+            if (Editor_LeftPanel_SetHover((float)pt.x, (float)pt.y))
+                InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (Editor_LeftPanel_SetHover(-1.0f, -1.0f)) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+
+        // Quick bar hover. The bar sits over the canvas, so it counts as chrome below.
+        if (Editor_QuickBar_SetHover((float)pt.x, (float)pt.y))
+            InvalidateRect(hwnd, nullptr, FALSE);
+        const bool inQuickBar = Editor_QuickBar_Inside((float)pt.x, (float)pt.y);
+
+        if (inToolbar || inRail || inLeft || inQuickBar ||
             Editor_PointInsideInspector(winW, winH,
                                          (float)pt.x, (float)pt.y))
         {
@@ -3752,24 +3211,44 @@ bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
          (float)pt.y <= _shellMove.interior.bottom);
 
     EditorHandle hoverHandle = EditorHandle::None;
-    if (inInterior &&
+    // Inside a brand or clock the widget wins over the strip's and zones' handles (as a
+    // click does), so no resize cursor shows there. A Space band that shows wins over every
+    // handle: a click there opens its popover. A side keeps its grab inside the item
+    // (kEditorHandleHit, at least kEditorSideGrabMin across).
+    const bool hoverInWidget = Editor_WidgetAt(cx, cy) != EditorChromeSel::None;
+    const bool onBand = inInterior && Editor_SpaceBefore_BandAt(*pp, cx, cy);
+    if (inInterior && !hoverInWidget && !onBand &&
         g_editorSelectIdx >= 0 && g_editorSelectIdx < (int)dr.size()) {
         const auto& sdHover = dr[(size_t)g_editorSelectIdx];
-        const D2D1_RECT_F r = Editor_DebugRectBounds(sdHover);
+        const D2D1_RECT_F r = Editor_ShownRect(*pp, g_editorSelectIdx, Editor_DebugRectBounds(sdHover));
         const EditorViewport _vpHover = Editor_ResolveViewport(
             (float)(rcMoveCli.right - rcMoveCli.left));
-        // parent type + child align drive the visibility gate inside Editor_HandleAt. Root
-        // container (editChild==nullptr) ⇒ no handles to hit-test anyway; the gate returns
-        // None for every handle when parent stays LayoutType::Unset. childIdx threaded
-        // through so main-leading handles become hit-testable at slot ≥ 1 (split-pane
-        // enabled).
-        const LayoutType  ptHov = sdHover.editParent ? sdHover.editParent->type : LayoutType::Unset;
-        const LayoutAlign alHov = sdHover.editChild  ? sdHover.editChild->align : LayoutAlign::Start;
-        hoverHandle = Editor_HandleAt(r, cx, cy, _vpHover.effectiveScale, ptHov, alHov,
-                                      sdHover.editChildIdx);
+        hoverHandle = Editor_HandleAt(r, cx, cy, _vpHover.effectiveScale, pp, g_editorSelectIdx);
     }
-    SetCursor(LoadCursor(nullptr, Editor_HandleCursor(hoverHandle)));
-
+    // The strip's handles sit outside it, so no widget covers them.
+    const int stripAxisHover   = (inInterior && !onBand) ? Editor_Strip_HandleUnder(cx, cy) : 0;
+    const int widgetSideHover  = (inInterior && !onBand && stripAxisHover == 0) ? Editor_Chrome_HandleUnder(cx, cy) : 0;
+    const bool widgetSideAcross = widgetSideHover == 1 + (int)ItemSide::Left ||
+                                  widgetSideHover == 1 + (int)ItemSide::Right;
+    SetCursor(LoadCursor(nullptr,
+        (stripAxisHover == 1 || stripAxisHover == 3) ? IDC_SIZEWE :
+        (stripAxisHover == 2 || stripAxisHover == 4) ? IDC_SIZENS :
+        widgetSideHover != 0 ? (widgetSideAcross ? IDC_SIZEWE : IDC_SIZENS)
+                             : Editor_HandleCursor(hoverHandle)));
+    // Only the handle under the pointer is drawn; redraw when that changes.
+    if (hoverHandle != s_hoverZoneHandle || widgetSideHover != s_hoverWidgetSide ||
+        stripAxisHover != s_hoverStripAxis) {
+        s_hoverZoneHandle = hoverHandle;
+        s_hoverWidgetSide = widgetSideHover;
+        s_hoverStripAxis  = stripAxisHover;
+        if (Editor_InspectorTraceEnabled()) {   // test trace: which handle is shown
+            wchar_t line[96];
+            swprintf_s(line, L"[editor] handle-hover zone=%d widget=%d strip=%d\n",
+                       (int)hoverHandle, widgetSideHover, stripAxisHover);
+            Editor_InspectorTrace(line);
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
     const int picked = inInterior ? FindDeepestRectAt(dr, cx, cy) : -1;
     // suppress hover when the deepest containing rect IS the root container. Its outline IS
     // the canvas perimeter, so gap-transit fallbacks to root produce a 1.5 px blink at the
@@ -3805,6 +3284,9 @@ bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
         g_editorHoverIdx = newHover;
         InvalidateRect(hwnd, nullptr, FALSE);
     }
+    // A Space band under the pointer: brighter, outlined, clickable (after the hover above:
+    // a hovered item shows its bands).
+    if (Editor_SpaceBefore_OnMouseMove(*pp, inInterior, cx, cy)) InvalidateRect(hwnd, nullptr, FALSE);
 
     // Request a WM_MOUSELEAVE so we can clear hover when the cursor
     // exits the window. Re-issue every WM_MOUSEMOVE — Windows arms
@@ -3816,6 +3298,14 @@ bool Editor_OnMouseMove(HWND hwnd, LPARAM lParam)
 
 bool Editor_OnMouseLeave(HWND hwnd)
 {
+    Editor_LeftPanel_ClearHover();
+    if (s_hoverZoneHandle != EditorHandle::None || s_hoverWidgetSide != 0 || s_hoverStripAxis != 0) {
+        s_hoverZoneHandle = EditorHandle::None;
+        s_hoverWidgetSide = 0;
+        s_hoverStripAxis  = 0;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    if (Editor_SpaceBefore_ClearHover()) InvalidateRect(hwnd, nullptr, FALSE);
     if (g_editorMode == EditorMode::LayoutEdit && g_editorHoverIdx != -1) {
         if (Editor_HoverTraceEnabled()) {
             wchar_t tb[120];
@@ -3830,9 +3320,168 @@ bool Editor_OnMouseLeave(HWND hwnd)
     return true;
 }
 
+// ─── What a click selects ───────────────────────────────────────────────────
+// A click selects what is drawn on top at the point. A second click on the same spot
+// selects the next thing underneath, and after the last one comes back to the top. The
+// stack at a point, top first: the clock or brand (drawn over the zones they cover), then
+// the deepest zone, then each container out to the whole strip.
+//
+// The step to the next item happens on button-up, and only when the press did not become
+// a drag: pressing a selected zone again to drag it still drags that zone.
+struct ClickPick {
+    EditorChromeSel chrome;    // Brand / Clock, or None for a layout rect
+    int             rectIdx;   // index into debugRects when chrome is None
+};
+static constexpr int   kClickStackMax = 32;
+static constexpr float kSameSpotPx    = 4.0f;   // a repeat click lands this close (screen px)
+static POINT     s_lastClickPt   = {-100000, -100000};
+static bool      s_cyclePending  = false;
+static ClickPick s_cycleNext     = {EditorChromeSel::None, -1};
+
+static int BuildClickStack(const std::vector<LayoutDebugRect>& dr, float cx, float cy,
+                           ClickPick* out)
+{
+    int n = 0;
+    const EditorChromeSel widget = Editor_WidgetAt(cx, cy);
+    if (widget != EditorChromeSel::None) out[n++] = {widget, -1};
+    for (int i = FindDeepestRectAt(dr, cx, cy);
+         i >= 0 && i < (int)dr.size() && n < kClickStackMax;
+         i = dr[(size_t)i].parentIdx)
+        out[n++] = {EditorChromeSel::None, i};
+    return n;
+}
+
+// Position of the current selection in a click stack, or -1.
+static int ClickStackIndexOfSelection(const ClickPick* stack, int n)
+{
+    for (int i = 0; i < n; ++i) {
+        if (stack[i].chrome != EditorChromeSel::None) {
+            if (g_editorChromeSel == stack[i].chrome && g_editorSelectIdx < 0) return i;
+        } else if (g_editorChromeSel == EditorChromeSel::None &&
+                   g_editorSelectIdx == stack[i].rectIdx) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void SelectClickPick(HWND hwnd, const ClickPick& pick)
+{
+    if (pick.chrome != EditorChromeSel::None) {
+        Editor_SelectChrome(hwnd, pick.chrome);
+        return;
+    }
+    const DisplayProfile* p = Editor_ActiveProfileMut();
+    if (!p || pick.rectIdx < 0 || pick.rectIdx >= (int)p->debugRects.size()) return;
+    if (Editor_Inspector_HasFocus()) Editor_Inspector_FlushOnFocusChange(hwnd);
+    g_editorChromeSel = EditorChromeSel::None;
+    g_editorSelectIdx = pick.rectIdx;
+    g_selectedRectIdx = pick.rectIdx;
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+bool Editor_PressResizeHandle(HWND hwnd, POINT pt, float cxDown, float cyDown, float scale)
+{
+    DisplayProfile* pp = Editor_ActiveProfileMut();
+    if (!pp) return false;
+    const auto& dr = pp->debugRects;
+
+    // The selected brand's or clock's own resize handle wins first. Inside a brand or clock
+    // the widget wins over the strip's and a zone's handles, so a click there always
+    // selects it, on either end, in every layout.
+    if (Editor_Chrome_OnLButtonDownHandle(hwnd, pt, cxDown, cyDown)) return true;
+    const bool inWidget = Editor_WidgetAt(cxDown, cyDown) != EditorChromeSel::None;
+    if (!inWidget && Editor_Strip_OnLButtonDownHandle(hwnd, pt, cxDown, cyDown)) return true;
+
+    // Handle wins: if the cursor is over a handle of the selected rect, start a resize drag.
+    if (!inWidget && g_editorSelectIdx >= 0 && g_editorSelectIdx < (int)dr.size()) {
+        const auto& sd = dr[(size_t)g_editorSelectIdx];
+        // Handles sit on the part that shows (a zone cut off by overflow: its visible part).
+        const D2D1_RECT_F r = Editor_ShownRect(*pp, g_editorSelectIdx, Editor_DebugRectBounds(sd));
+        // The viewport's scale keeps the hit zone the same size on screen.
+        EditorHandle h = Editor_HandleAt(r, cxDown, cyDown, scale, pp, g_editorSelectIdx);
+        if (h != EditorHandle::None && sd.editChild != nullptr) {
+            g_editorDragKind         = EditorDragKind::Resize;
+            g_editorDragHandle       = h;
+            g_editorDragStart        = pt;
+            g_editorDragRectIdx      = g_editorSelectIdx;
+            // Pre-snapshot for undo; Editor_CommitDrag commits it or aborts it.
+            Editor_Undo_Begin(g_activeProfileIdx);
+            g_editorDragStartOuterX  = sd.outerX;
+            g_editorDragStartOuterY  = sd.outerY;
+            g_editorDragStartOuterW  = sd.outerW;
+            g_editorDragStartOuterH  = sd.outerH;
+            // Each axis the handle moves: whole grid cells for a grid child's Fill right /
+            // bottom edge, else the side's plan.
+            s_planX = SideDrag{};
+            s_planY = SideDrag{};
+            s_spanX = GridSpanAxis{};
+            s_spanY = GridSpanAxis{};
+            for (int axis = 0; axis < 2; ++axis) {
+                const bool axisX = axis == 0;
+                ItemSide side;
+                if (!HandleSideOn(h, axisX, side)) continue;
+                const bool trailing = side == ItemSide::Right || side == ItemSide::Bottom;
+                if (EdgeTakesCells(*pp, g_editorSelectIdx, axisX, trailing)) {
+                    const ProfileLayout&   gl = *sd.editParent;
+                    const LayoutDebugRect& gp = dr[(size_t)sd.parentIdx];
+                    const int cs0 = std::max(1, sd.editChild->colSpan);
+                    const int rs0 = std::max(1, sd.editChild->rowSpan);
+                    GridSpanAxis& ax = axisX ? s_spanX : s_spanY;
+                    const int tracks = axisX ? gl.columns : gl.rows;
+                    ax.on        = true;
+                    ax.gap       = (float)(axisX ? gp.columnGap : gp.rowGap);
+                    ax.track     = ((axisX ? gp.innerW : gp.innerH) - (float)(tracks - 1) * ax.gap) /
+                                   (float)tracks;
+                    ax.startSpan = ax.maxSpan = ax.previewSpan = axisX ? cs0 : rs0;
+                    while (ax.maxSpan < tracks &&
+                           (axisX ? GridSpansFit(gl, sd.editChildIdx, ax.maxSpan + 1, rs0)
+                                  : GridSpansFit(gl, sd.editChildIdx, cs0, ax.maxSpan + 1)))
+                        ++ax.maxSpan;
+                }
+                (axisX ? s_planX : s_planY) = PlanSide(*pp, g_editorSelectIdx, side);
+            }
+            g_editorPreviewX = sd.outerX;
+            g_editorPreviewY = sd.outerY;
+            g_editorPreviewW = sd.outerW;
+            g_editorPreviewH = sd.outerH;
+            if (hwnd) {
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Editor_SideDragMove(HWND hwnd, POINT pt)
+{
+    if (g_editorDragKind == EditorDragKind::Resize) {
+        Editor_UpdateDragPreview(pt);
+        if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+        return true;
+    }
+    if (Editor_Chrome_OnMouseMove(hwnd, pt)) {
+        if (hwnd) SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+        return true;
+    }
+    return Editor_Strip_OnMouseMove(hwnd, pt);
+}
+
+void Editor_SideDragEnd(HWND hwnd)
+{
+    if (g_editorDragKind == EditorDragKind::Resize) {
+        Editor_CommitDrag(hwnd);
+        // Mirror selection to legacy idx after the rebuild.
+        g_selectedRectIdx = g_editorSelectIdx;
+    }
+    Editor_Chrome_OnLButtonUp(hwnd);
+    Editor_Strip_OnLButtonUp(hwnd);
+}
+
 bool Editor_OnLButtonDown(HWND hwnd, LPARAM lParam)
 {
-    if (Editor_DockWindow_IsOpen()) return true;   // see Editor_OnKeyDown gate comment
     // modal gate. Click on a pill → fire; click outside the panel → Cancel. Either way, the
     // modal swallows the message.
     if (Editor_Modal_IsActive()) {
@@ -3897,7 +3546,6 @@ bool Editor_OnLButtonDown(HWND hwnd, LPARAM lParam)
                                              (float)(rcFP.bottom - rcFP.top)))
             return true;
     }
-    // content-panel fifth-gate RETIRED (dock-hosted).
     if (g_editorMode != EditorMode::LayoutEdit) return false;
     DisplayProfile* pp = Editor_ActiveProfileMut();
     if (!pp) return false;
@@ -4040,10 +3688,14 @@ bool Editor_OnLButtonDown(HWND hwnd, LPARAM lParam)
         RECT rcCli; GetClientRect(hwnd, &rcCli);
         const float winW = (float)(rcCli.right - rcCli.left);
         const float winH = (float)(rcCli.bottom - rcCli.top);
-        if (Editor_PointInsideToolbar(winW, winH,
-                                      (float)pt.x, (float)pt.y))
+        const bool inToolbar = Editor_PointInsideToolbar(winW, winH,
+                                                          (float)pt.x, (float)pt.y);
+        const bool inToolRow = Editor_PointInsideToolRail(winW, winH,
+                                                          (float)pt.x, (float)pt.y);
+        if (inToolbar || inToolRow)
         {
-            // Pill click → dispatch its command.
+            // Pill click → dispatch its command. The list holds the top bar's controls and
+            // the tool row's view toggles.
             for (int i = 0; i < g_toolbarPillCount; ++i) {
                 const D2D1_RECT_F& r = g_toolbarPills[i].r;
                 if (g_toolbarPills[i].cmd > 0 &&
@@ -4052,14 +3704,44 @@ bool Editor_OnLButtonDown(HWND hwnd, LPARAM lParam)
                     const int pillCmd = g_toolbarPills[i].cmd;
                     // menu bar pills (File / Edit / View / Help) intercept here BEFORE the
                     // dispatcher and route through Editor_OpenMenuBarDropdown.
-                    if (pillCmd >= 14 && pillCmd <= 17) {
+                    if (pillCmd >= kToolbarCmdMenuFirst && pillCmd <= kToolbarCmdMenuLast) {
                         Editor_OpenMenuBarDropdown(hwnd, r, pillCmd);
+                        return true;
+                    }
+                    // Zoom pill: the three zoom choices the View menu and Shift+0/1/2 offer.
+                    if (pillCmd == kToolbarCmdZoomMenu) {
+                        // Same words as the View menu's zoom items.
+                        std::vector<PopupItem> items;
+                        const bool hasSel = g_editorSelectIdx >= 0;
+                        const struct { const wchar_t* label; int cmd; bool on; } zoomItems[] = {
+                            { L"Fit to window (Shift+1)",     42, true   },
+                            { L"Actual size (Shift+0)",       43, true   },
+                            { L"Zoom to selection (Shift+2)", 44, hasSel },
+                        };
+                        for (const auto& z : zoomItems) {
+                            PopupItem it;
+                            it.kind     = PopupItemKind::Action;
+                            it.label    = z.label;
+                            it.cmd      = z.cmd;
+                            it.disabled = !z.on;
+                            items.push_back(std::move(it));
+                        }
+                        const D2D1_RECT_F anchor = {r.left, r.top, r.right,
+                                                    r.bottom + EditorSemantic::gapInline};
+                        Editor_ShowPopup(hwnd, anchor, PopupAnchor::BelowRect,
+                                         std::move(items),
+                                         [hwnd](int cmd) {
+                                             if (cmd > 0) Editor_DispatchMenuCmd(hwnd, cmd);
+                                         });
                         return true;
                     }
                     Editor_DispatchMenuCmd(hwnd, pillCmd);
                     return true;
                 }
             }
+        }
+        if (inToolbar)
+        {
             // Profile dropdown click → open the custom Direct2D popup anchored to the
             // chip's bottom edge. CMD ids are unchanged (CMD_PROFILE_BASE + i) — only the
             // visual surface moved.
@@ -4098,10 +3780,9 @@ bool Editor_OnLButtonDown(HWND hwnd, LPARAM lParam)
             // Click in toolbar gutter (between pills) — just consume.
             return true;
         }
-        if (Editor_PointInsideToolRail(winW, winH,
-                                        (float)pt.x, (float)pt.y))
+        if (inToolRow)
         {
-            // Rail button click → dispatch via rail-specific dispatcher.
+            // Tool click → dispatch via the tool row's dispatcher.
             for (int i = 0; i < g_toolRailHitCount; ++i) {
                 const D2D1_RECT_F& r = g_toolRailHits[i].r;
                 if (pt.x >= r.left && pt.x <= r.right &&
@@ -4114,7 +3795,11 @@ bool Editor_OnLButtonDown(HWND hwnd, LPARAM lParam)
                     return true;
                 }
             }
-            return true;  // consume rail-area clicks even outside buttons
+            return true;  // consume tool-row clicks even outside buttons
+        }
+        if (Editor_PointInsideLeftPanel(winW, winH, (float)pt.x, (float)pt.y)) {
+            Editor_LeftPanel_HandleClick(hwnd, (float)pt.x, (float)pt.y);
+            return true;  // consume left-panel clicks even outside its controls
         }
         if (Editor_PointInsideInspector(winW, winH,
                                         (float)pt.x, (float)pt.y)) {
@@ -4130,19 +3815,11 @@ bool Editor_OnLButtonDown(HWND hwnd, LPARAM lParam)
             }
             return true;
         }
-        // status-strip Save button. The strip itself is chrome (HTCAPTION → drag) but the
-        // Save button rect is reclassified by WM_NCHITTEST so this click lands here.
-        // Dispatch to cmd 9 (save-active-profile).
-        {
-            const D2D1_RECT_F& sr = g_statusSaveBtnRect;
-            if (sr.right > sr.left &&
-                pt.x >= sr.left && pt.x <= sr.right &&
-                pt.y >= sr.top  && pt.y <= sr.bottom) {
-                Editor_DispatchMenuCmd(hwnd, 9);
-                return true;
-            }
-        }
     }
+
+    // Quick bar above the selected zone: before every canvas hit, so a click on it never
+    // selects or drags the zone under it.
+    if (Editor_QuickBar_HandleClick(hwnd, (float)pt.x, (float)pt.y)) return true;
 
     // Container tab hit-test. Inserts BEFORE the shell-interior outside
     // check below because the root tab anchors in the stage pad above
@@ -4256,133 +3933,53 @@ bool Editor_OnLButtonDown(HWND hwnd, LPARAM lParam)
     const float cxDown = _ccdown.x;
     const float cyDown = _ccdown.y;
 
-    // Handle wins: if the cursor is over a handle of the selected rect,
-    // start a resize drag.
-    if (g_editorSelectIdx >= 0 && g_editorSelectIdx < (int)dr.size()) {
-        const auto& sd = dr[(size_t)g_editorSelectIdx];
-        const D2D1_RECT_F r = Editor_DebugRectBounds(sd);
-        // pass effectiveScale so the screen-pixel hit zone stays constant regardless of
-        // viewport fit-scale. pass parent type + child align so the hit-test skips hidden
-        // handles. Without this gate the user can grab an invisible handle at its
-        // last-known position and trigger the broken commit path (the very thing the
-        // visibility hide protects against).
+    // The open Space popover takes its own clicks first (a click elsewhere closes it), then a
+    // Space band that shows opens its popover, before any handle.
+    if (Editor_SpaceBefore_OnPopClick(hwnd, pt)) return true;
+    if (Editor_SpaceBefore_OnBandClick(hwnd, cxDown, cyDown)) return true;
+
+    // A press on a resize handle (the selected brand's or clock's, the strip's, the selected
+    // rect's) starts that resize.
+    {
         RECT rcDown; GetClientRect(hwnd, &rcDown);
-        const EditorViewport _vpDown = Editor_ResolveViewport(
-            (float)(rcDown.right - rcDown.left));
-        const LayoutType  ptDn = sd.editParent ? sd.editParent->type : LayoutType::Unset;
-        const LayoutAlign alDn = sd.editChild  ? sd.editChild->align : LayoutAlign::Start;
-        // childIdx gates main-leading hit-test (split-pane enabled at slot ≥ 1).
-        EditorHandle h = Editor_HandleAt(r, cxDown, cyDown, _vpDown.effectiveScale, ptDn, alDn,
-                                         sd.editChildIdx);
-        if (h != EditorHandle::None && sd.editChild != nullptr) {
-            g_editorDragKind         = EditorDragKind::Resize;
-            g_editorDragHandle       = h;
-            g_editorDragStart        = pt;
-            g_editorDragRectIdx      = g_editorSelectIdx;
-            // capture pre-snapshot for undo. Resize is a separate drag machine from
-            // s_dragMode (handle-grab vs body-drag); each gets its own Begin. Commit fires
-            // inside Editor_CommitDrag after the mutation lands; the early-bail guards
-            // there abort the pending snapshot via Editor_Undo_Abort.
-            Editor_Undo_Begin(g_activeProfileIdx);
-            g_editorDragStartOuterX  = sd.outerX;
-            g_editorDragStartOuterY  = sd.outerY;
-            g_editorDragStartOuterW  = sd.outerW;
-            g_editorDragStartOuterH  = sd.outerH;
-            g_editorDragStartSize    = sd.editChild->size;
-            g_editorDragStartWidth   = sd.editChild->width;
-            g_editorDragStartHeight  = sd.editChild->height;
-            g_editorDragStartHadSize    = sd.editChild->hasSize;
-            g_editorDragStartHadWidth   = sd.editChild->hasWidth;
-            g_editorDragStartHadHeight  = sd.editChild->hasHeight;
-            // capture parent's interior cross-axis dim for the preview-side clamp.
-            // parentIdx may be -1 (root container); guarded in preview. ALSO capture the
-            // main-axis slot-available budget (parent.innerMain − sumOtherFixed −
-            // totalGap). 3b's clamp was correct cross-axis but too permissive on main —
-            // ignoring sibling fixed sizes lets a drag push lc->size past what the solver
-            // can absorb, producing visible overflow past the parent's far edge.
-            if (sd.parentIdx >= 0 && sd.parentIdx < (int)dr.size() &&
-                sd.editParent && sd.editChild) {
-                const auto& pdr = dr[(size_t)sd.parentIdx];
-                g_editorDragStartParentInnerW = pdr.innerW;
-                g_editorDragStartParentInnerH = pdr.innerH;
-                const bool isColumn = sd.editParent->type == LayoutType::Column;
-                const bool isRow    = sd.editParent->type == LayoutType::Row;
-                const bool leadingEdge =
-                    (isColumn && (h == EditorHandle::N || h == EditorHandle::NE || h == EditorHandle::NW)) ||
-                    (isRow    && (h == EditorHandle::W || h == EditorHandle::NW || h == EditorHandle::SW));
-                float sumOtherFixed = 0.0f;
-                for (const auto& ch : sd.editParent->children) {
-                    if (&ch == sd.editChild) continue;
-                    // Dragging the edge shared with the previous sibling moves
-                    // space between the two, so that sibling isn't fixed here.
-                    if (leadingEdge && sd.editChildIdx >= 1 &&
-                        &ch == &sd.editParent->children[(size_t)sd.editChildIdx - 1]) {
-                        sumOtherFixed += 24.0f;   // its minimum size
-                        continue;
-                    }
-                    if (ch.hasSize) sumOtherFixed += ch.size;
-                }
-                const int nKids   = (int)sd.editParent->children.size();
-                // Row stride is columnGap; Column stride is rowGap.
-                const LayoutType pt = sd.editParent->type;
-                const int axisGap = (pt == LayoutType::Row)    ? sd.editParent->columnGap :
-                                    (pt == LayoutType::Column) ? sd.editParent->rowGap    : 0;
-                const float tGap  = (nKids > 0)
-                    ? (float)(axisGap * (nKids - 1)) : 0.0f;
-                if (pt == LayoutType::Column) {
-                    g_editorDragStartSlotAvailH =
-                        std::max(0.0f, pdr.innerH - sumOtherFixed - tGap);
-                    g_editorDragStartSlotAvailW = 0.0f;
-                } else if (pt == LayoutType::Row) {
-                    g_editorDragStartSlotAvailW =
-                        std::max(0.0f, pdr.innerW - sumOtherFixed - tGap);
-                    g_editorDragStartSlotAvailH = 0.0f;
-                } else {
-                    g_editorDragStartSlotAvailW = 0.0f;
-                    g_editorDragStartSlotAvailH = 0.0f;
-                }
-                // Item 1b — previous sibling's compiled main-axis size for the split-pane
-                // preview floor. Source = the sibling's outerH (Column) or outerW (Row)
-                // from debugRects, located by (same parent, slotIdx − 1). Falls back to 0
-                // for slot 0 (no previous sibling — N/W family is gated hidden anyway) and
-                // for Grid/manual parents (no main axis).
-                g_editorDragStartPrevSiblingMajorSize = 0.0f;
-                if (sd.editChildIdx >= 1 &&
-                    (pt == LayoutType::Column || pt == LayoutType::Row)) {
-                    for (const auto& kr : dr) {
-                        if (kr.parentIdx == sd.parentIdx &&
-                            kr.editChildIdx == sd.editChildIdx - 1) {
-                            g_editorDragStartPrevSiblingMajorSize =
-                                (pt == LayoutType::Column) ? kr.outerH : kr.outerW;
-                            break;
-                        }
-                    }
-                }
-            } else {
-                g_editorDragStartParentInnerW = 0.0f;
-                g_editorDragStartParentInnerH = 0.0f;
-                g_editorDragStartSlotAvailW   = 0.0f;
-                g_editorDragStartSlotAvailH   = 0.0f;
-                g_editorDragStartPrevSiblingMajorSize = 0.0f;
-            }
-            g_editorPreviewX = sd.outerX;
-            g_editorPreviewY = sd.outerY;
-            g_editorPreviewW = sd.outerW;
-            g_editorPreviewH = sd.outerH;
-            SetCapture(hwnd);
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return true;
-        }
+        const EditorViewport _vpDown = Editor_ResolveViewport((float)(rcDown.right - rcDown.left));
+        if (Editor_PressResizeHandle(hwnd, pt, cxDown, cyDown, _vpDown.effectiveScale)) return true;
     }
 
-    // Otherwise: select the deepest rect under the cursor (or clear if none).
-    int hit = FindDeepestRectAt(dr, cxDown, cyDown);
+    // What the click selects: the top of the stack at the point (brand / clock, then the
+    // deepest zone, then its containers). A repeat click on the same spot keeps the
+    // current selection for this press, so it can still start a drag, and queues the next
+    // item down for button-up.
+    ClickPick stack[kClickStackMax];
+    const int  nStack   = BuildClickStack(dr, cxDown, cyDown, stack);
+    const bool sameSpot = std::abs(pt.x - s_lastClickPt.x) <= kSameSpotPx &&
+                          std::abs(pt.y - s_lastClickPt.y) <= kSameSpotPx;
+    s_lastClickPt  = pt;
+    s_cyclePending = false;
+    const int cur  = ClickStackIndexOfSelection(stack, nStack);
+    ClickPick pick = nStack > 0 ? stack[0] : ClickPick{EditorChromeSel::None, -1};
+    if (sameSpot && cur >= 0 && nStack > 1) {
+        pick           = stack[cur];
+        s_cyclePending = true;
+        s_cycleNext    = stack[(cur + 1) % nStack];
+    }
+    if (pick.chrome != EditorChromeSel::None) {
+        if (g_editorChromeSel != pick.chrome || g_editorSelectIdx >= 0)
+            Editor_SelectChrome(hwnd, pick.chrome);
+        WidgetDrag_Arm(hwnd, pick.chrome, pt);
+        return true;
+    }
+    g_editorChromeSel = EditorChromeSel::None;
+
+    int hit = pick.rectIdx;
+    // The strip itself (root, no editChild) has no parent to move within: never a drag.
+    const bool draggable = hit >= 0 && hit < (int)dr.size() && dr[(size_t)hit].editChild;
     // register a drag-candidate when LBDOWN lands on a zone body. Mutually exclusive with
     // the handle-resize path above (which returns); a cursor-on-handle LBDOWN never reaches
     // here. Mutually exclusive with empty-canvas LBDOWN (hit < 0). The candidate is purely
     // additive — the existing click-select branch below runs unchanged, preserving
     // LBDOWN-commit semantics.
-    if (hit >= 0) {
+    if (draggable) {
         SetCapture(hwnd);   // keep the drag alive outside the window
         s_dragCandidate.active     = true;
         s_dragCandidate.rectIdx    = hit;
@@ -4424,7 +4021,6 @@ bool Editor_OnLButtonDown(HWND hwnd, LPARAM lParam)
 
 bool Editor_OnLButtonUp(HWND hwnd, LPARAM lParam)
 {
-    if (Editor_DockWindow_IsOpen()) return true;   // see Editor_OnKeyDown gate comment
     // modal gate. Modal swallows button-up to match the button-down it consumed. lParam is
     // now threaded through — the modal's arm-then-commit semantics need the mouseup coords
     // to hit-test "did the mouseup land on the same pill the mousedown armed?". Without
@@ -4460,12 +4056,19 @@ bool Editor_OnLButtonUp(HWND hwnd, LPARAM lParam)
                                            (float)(rcFP.bottom - rcFP.top)))
             return true;
     }
-    // content-panel fifth-gate RETIRED (dock-hosted). inspector drag-select terminator.
+    // inspector drag-select terminator.
     // Mirror of the mouse-move dispatch above; ends the drag and releases capture. Must run
     // BEFORE the canvas-pan / scrollbar / drag-mode end paths so a drag-select release
     // doesn't fall into any of those.
     if (Editor_Inspector_HandleMouseUp(hwnd)) return true;
     if (g_editorMode != EditorMode::LayoutEdit) return false;
+    // A repeat click queued the next item down (see "What a click selects"). It applies at
+    // the end of this handler, unless the press became a drag.
+    const bool cyclePending = s_cyclePending;
+    s_cyclePending = false;
+    const bool pressDragged = s_dragMode.active || WidgetDrag_Moved() ||
+                              g_editorDragKind == EditorDragKind::Resize ||
+                              Editor_ChromeDragActive() || Editor_StripDragAxis() != 0;
     // end a Space+LMB pan. MMB-source pans wait for WM_MBUTTONUP — different button-up
     // handles each. Cleared BEFORE the scrollbar / body-drag / click-select machinery so a
     // pan release doesn't fall into selection.
@@ -4492,100 +4095,84 @@ bool Editor_OnLButtonUp(HWND hwnd, LPARAM lParam)
         // when LBUP lands on a hover-rejected container (hoverRejectedContainer set) OR in
         // NoHit transit (cursor was outside every valid target). MM-NoHit persists during
         // drag — only at LBUP does NoHit commit-attempt become a rejection.
-        if (s_dragMode.hoverRejectedContainer != nullptr ||
-            s_dragMode.inNoHitTransit) {
-            Editor_CancelDrag(L"drop-rejected",
-                              s_dragMode.cursorCanvas.x,
-                              s_dragMode.cursorCanvas.y,
+        // Release: move the item to where the marker showed, as one Undo step (the
+        // snapshot was taken at threshold-cross). No landing, or one that can't take it,
+        // cancels; so does a drop back in its own place.
+        POINT _ptUp = {(int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam)};
+        ProfileLayout* src  = s_dragMode.originalParent;
+        ProfileLayout* dest = s_dragMode.landParent;
+        const int      from = s_dragMode.originalSlotIdx;
+        int            to   = s_dragMode.landIndex;
+        if (dest == src && to > from) --to;   // the item leaves its old place first
+        const bool canMove = s_dragMode.landOk && src && dest && from >= 0 &&
+                             from < (int)src->children.size() && to >= 0;
+        if (!canMove || (dest == src && to == from)) {
+            Editor_CancelDrag(!canMove ? (s_dragMode.landFound ? L"drop-rejected" : L"no-landing")
+                                       : L"same-place",
+                              s_dragMode.cursorCanvas.x, s_dragMode.cursorCanvas.y,
                               s_dragMode.zoneId.c_str());
             if (GetCapture() == hwnd) ReleaseCapture();
             InvalidateRect(hwnd, nullptr, FALSE);
             return true;
         }
-        POINT _ptUp = {(int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam)};
-        // B: free-drag commit retired with the absolute layout type. Reorder commit (below)
-        // is the surviving LBUP commit path. commit semantics. The prospective recompiles
-        // during the drag already mutated parent->children to the current
-        // prospectiveSlotIdx position — commit is just clearing drag state.
-        // Persist_IsProfileDirty resumes computing fresh against the mutated zones[] (the
-        // suppression cache tears down with s_dragMode). Fall-through cases (manual / Grid
-        // / root) leave originalSlotIdx unchanged so the trace line reports no-op
-        // slot=I->I.
+        LayoutChild moved = std::move(src->children[(size_t)from]);
+        src->children.erase(src->children.begin() + from);
+        if (dest->type != LayoutType::Grid) {
+            // A grid place means nothing outside a grid; Width and Height stay as they were.
+            moved.hasCol = moved.hasRow = false;
+            moved.col = moved.row = 0;
+            moved.colSpan = moved.rowSpan = 1;
+        }
+        to = std::min(to, (int)dest->children.size());
+        dest->children.insert(dest->children.begin() + to, std::move(moved));
+        const std::wstring   movedZone      = s_dragMode.zoneId;
+        ProfileLayout* const movedContainer = s_dragMode.draggedContainerPtr;
         if (Editor_DragTraceEnabled()) {
             wchar_t tb[320];
-            // Grid emits a distinct event name so traces can be filtered by parent type.
-            // originalIdx/newIdx for Grid mirror originalSlot/newSlot semantically — both
-            // are indices into parent->children; the mutation primitive is the same erase +
-            // insert.
-            //
-            // third commit shape: commit-reshape fires when originalParent !=
-            // parentContainer (cross-container reshape happened during the gesture). Trace
-            // includes container=A->B suffix so consumers can distinguish a within-parent
-            // reorder (same A, same B) from a cross-parent reshape (A != B). Mutually
-            // exclusive with the grid-reorder format by construction — a cross-container
-            // reshape ends in destParent which may itself be any layout type; the
-            // grid-vs-row/column distinction is orthogonal to cross-container and the
-            // commit-reshape trace covers both.
-            const bool _isReshape = s_dragMode.originalParent &&
-                s_dragMode.parentContainer &&
-                s_dragMode.originalParent != s_dragMode.parentContainer;
-            const bool _isGridCommit = s_dragMode.parentContainer &&
-                s_dragMode.parentContainer->type == LayoutType::Grid;
-            if (_isReshape) {
-                // V15-1 — grew suffix mirrors the cancel-trace shape so commit and revert
-                // traces are structurally symmetric. Empty when no grow fired.
-                wchar_t growBuf[80] = L"";
-                if (s_dragMode.didAutoGrow && s_dragMode.autoGrowParent) {
-                    const int growFrom = (s_dragMode.autoGrowAxis == L'R')
-                        ? s_dragMode.autoGrowOrigRows
-                        : s_dragMode.autoGrowOrigColumns;
-                    const int growTo = (s_dragMode.autoGrowAxis == L'R')
-                        ? s_dragMode.autoGrowParent->rows
-                        : s_dragMode.autoGrowParent->columns;
-                    swprintf_s(growBuf, L" grew axis=%lc from=%d to=%d",
-                               s_dragMode.autoGrowAxis, growFrom, growTo);
-                }
+            if (src != dest)
                 _snwprintf_s(tb, _TRUNCATE,
                     L"[glazeline] drag: commit-reshape cursor=(%d,%d) "
-                    L"zone='%ls' container=%p->%p originalSlot=%d newSlot=%d%ls\n",
-                    (int)_ptUp.x, (int)_ptUp.y, s_dragMode.zoneId.c_str(),
-                    (void*)s_dragMode.originalParent,
-                    (void*)s_dragMode.parentContainer,
-                    s_dragMode.originalSlotIdx, s_dragMode.prospectiveSlotIdx,
-                    growBuf);
-            } else {
-                const wchar_t* fmt = _isGridCommit
-                    ? L"[glazeline] drag: commit-grid-reorder cursor=(%d,%d) "
-                      L"zone='%ls' originalIdx=%d newIdx=%d\n"
-                    : L"[glazeline] drag: commit-reorder cursor=(%d,%d) "
-                      L"zone='%ls' originalSlot=%d newSlot=%d\n";
-                _snwprintf_s(tb, _TRUNCATE, fmt,
-                    (int)_ptUp.x, (int)_ptUp.y, s_dragMode.zoneId.c_str(),
-                    s_dragMode.originalSlotIdx, s_dragMode.prospectiveSlotIdx);
-            }
+                    L"zone='%ls' container=%p->%p originalSlot=%d newSlot=%d\n",
+                    (int)_ptUp.x, (int)_ptUp.y, movedZone.c_str(), (void*)src, (void*)dest,
+                    from, to);
+            else
+                _snwprintf_s(tb, _TRUNCATE,
+                    dest->type == LayoutType::Grid
+                        ? L"[glazeline] drag: commit-grid-reorder cursor=(%d,%d) "
+                          L"zone='%ls' originalIdx=%d newIdx=%d\n"
+                        : L"[glazeline] drag: commit-reorder cursor=(%d,%d) "
+                          L"zone='%ls' originalSlot=%d newSlot=%d\n",
+                    (int)_ptUp.x, (int)_ptUp.y, movedZone.c_str(), from, to);
             Editor_DragTrace(tb);
         }
-        // push undo entry for the layout-managed gesture (within-container reorder /
-        // cross-container reshape / container drag). The prospective mutations during
-        // WM_MOUSEMOVE already wrote parent->children to the final state; current g_cfg is
-        // therefore the post-state. Pre was snapshotted at drag-mode entry. zoneId is empty
-        // for container drags — Undo_Commit accepts an empty selZone and clears selection
-        // on restore, matching the existing post-recompile invalidation contract for
-        // container debugRects.
-        Editor_Undo_Commit(g_activeProfileIdx, s_dragMode.zoneId);
         s_dragCandidate           = EditorDragCandidate{};
         s_dragMode                = EditorDragMode{};
         s_dragPreDirtyProfileIdx  = -1;
         s_dragPreDirty            = false;
+        ApplyFullLayoutPipeline();
+        // The moved item stays selected.
+        if (DisplayProfile* pu = Editor_ActiveProfileMut()) {
+            for (int i = 0; i < (int)pu->debugRects.size(); ++i) {
+                const LayoutDebugRect& d = pu->debugRects[(size_t)i];
+                const bool match = !movedZone.empty()
+                    ? (!d.isContainer && d.zoneId == movedZone)
+                    : (d.editChild && d.editChild->nested.get() == movedContainer);
+                if (!match) continue;
+                g_editorSelectIdx = i;
+                g_selectedRectIdx = i;
+                g_editorSelectT   = 1.0f;
+                break;
+            }
+        }
+        Editor_Undo_Commit(g_activeProfileIdx, movedZone);
     } else if (s_dragCandidate.active) {
         Editor_CancelDrag(L"below-threshold-up");
     }
-    if (g_editorDragKind == EditorDragKind::Resize) {
-        Editor_CommitDrag(hwnd);
-        // Mirror selection to legacy idx after the rebuild.
-        g_selectedRectIdx = g_editorSelectIdx;
-    }
+    // A widget move and a resize never run at once, so their ends don't depend on order.
+    Editor_SideDragEnd(hwnd);
+    WidgetDrag_OnLButtonUp(hwnd);
     if (GetCapture() == hwnd) ReleaseCapture();
+    if (cyclePending && !pressDragged) SelectClickPick(hwnd, s_cycleNext);
     return true;
 }
 
@@ -4596,7 +4183,6 @@ bool Editor_OnLButtonUp(HWND hwnd, LPARAM lParam)
 // since the user can shift it freely in the (now non-clamping) fits case.
 bool Editor_OnMButtonDown(HWND hwnd, LPARAM lParam)
 {
-    if (Editor_DockWindow_IsOpen()) return true;   // see Editor_OnKeyDown gate comment
     if (Editor_Modal_IsActive()) return true;   // swallow
     if (Editor_Popup_IsActive()) return false;
     if (g_editorMode != EditorMode::LayoutEdit) return false;
@@ -4620,7 +4206,6 @@ bool Editor_OnMButtonDown(HWND hwnd, LPARAM lParam)
 bool Editor_OnMButtonUp(HWND hwnd, LPARAM lParam)
 {
     (void)lParam;
-    if (Editor_DockWindow_IsOpen()) return true;   // see Editor_OnKeyDown gate comment
     if (s_canvasPanSource == CanvasPanSource::MiddleButton) {
         EndCanvasPan(hwnd);
         return true;
@@ -4678,7 +4263,6 @@ bool Editor_OnCaptureChanged(HWND hwnd)
 // active. Modal-first / popup-second order mirrors the other input gates above.
 bool Editor_OnMouseWheel(HWND hwnd, WPARAM wParam, LPARAM lParam)
 {
-    if (Editor_DockWindow_IsOpen()) return true;   // see Editor_OnKeyDown gate comment
     if (Editor_Modal_IsActive()) return true;  // swallow
     if (Editor_Popup_IsActive()) {
         return Editor_Popup_OnMouseWheel(hwnd, wParam, lParam);
@@ -4687,10 +4271,6 @@ bool Editor_OnMouseWheel(HWND hwnd, WPARAM wParam, LPARAM lParam)
     if (Editor_FontPicker_IsActive()) {
         return Editor_FontPicker_OnMouseWheel(hwnd, wParam, lParam);
     }
-    // wheel swallow while the dock is open. The dock-owner-modal pause disables main's
-    // input, but wheel events still fire here when the cursor hovers main; swallow so
-    // canvas-pan / inspector-scroll don't react while the user is editing in the dock.
-    if (Editor_DockWindow_IsOpen()) return true;
     // F34a: inspector content scroll. WM_MOUSEWHEEL lParam is SCREEN coords; convert to
     // client + check cursor-over-inspector inside the forwarder. Only fires in editor mode
     // (the inspector only renders there).
@@ -4831,30 +4411,28 @@ const wchar_t* Editor_ProfileName(int idx)
 // re-parse round trip because the validator is the only authority over uniqueness and the
 // generator produces values that satisfy it by construction.
 
-std::wstring Editor_MakeUniqueZoneId(const DisplayProfile& p)
+std::wstring Editor_MakeNewZoneName(const DisplayProfile& p)
 {
-    // Linear scan + suffix increment. Caps at 9999 because a profile that
-    // accumulated four-digit auto-IDs is far beyond any practical authoring
-    // scope; the cap is a defensive bound, not a designed limit.
-    for (int i = 1; i <= 9999; ++i) {
-        wchar_t buf[32];
-        swprintf_s(buf, L"new_zone_%d", i);
-        const std::wstring candidate = buf;
-        bool collision = false;
-        for (const auto& z : p.zones) {
-            if (z.id == candidate) { collision = true; break; }
-        }
-        if (!collision) return candidate;
+    // Caps at kMaxZoneNumber: a profile with that many zones is far beyond any practical
+    // layout; the cap is a defensive bound, not a designed limit.
+    constexpr int kMaxZoneNumber = 9999;
+    auto used = [&](const std::wstring& s) {
+        for (const auto& z : p.zones)
+            if (z.id == s || z.role == s) return true;
+        return false;
+    };
+    for (int i = 1; i <= kMaxZoneNumber; ++i) {
+        wchar_t name[32];
+        swprintf_s(name, L"zone %d", i);
+        if (!used(name)) return name;
     }
-    // Pathological fallback — should never fire in normal authoring. The
-    // generator returns a name that's still unique-by-construction via the
-    // pointer-encoded suffix, in case 9999 collisions somehow occurred.
+    // Pathological fallback: unique by the pointer-encoded suffix.
     wchar_t fallback[64];
-    swprintf_s(fallback, L"new_zone_%p", (const void*)&p);
+    swprintf_s(fallback, L"zone %p", (const void*)&p);
     return fallback;
 }
 
-// Extends Editor_MakeUniqueZoneId to mint N collision-free ids in one pass. Each candidate
+// Extends the single-id generator to mint N collision-free ids in one pass. Each candidate
 // is checked against profile.zones[].id AND against the in-flight result vector — without
 // the second check, count > 1 would return [new_zone_1, new_zone_1, ...] because none of
 // the in-flight ids are in profile.zones[] yet.
@@ -4922,114 +4500,45 @@ std::vector<std::wstring> Editor_MakeUniqueZoneIds(
     return out;
 }
 
-// Resolve the target ProfileLayout for an "add" action against the current
-// selection. Three cases per the audit:
-//   • selected container → its nested ProfileLayout (or editParent for root)
-//   • selected leaf      → the leaf's parent ProfileLayout (editParent)
-//   • nothing selected   → the profile's root ProfileLayout
-// Returns nullptr only if the active profile has no root (defensive — every
-// loaded profile has a root after compile).
-static ProfileLayout* Editor_ResolveAddTargetContainer(DisplayProfile& p)
-{
-    if (g_editorSelectIdx >= 0 &&
-        g_editorSelectIdx < (int)p.debugRects.size())
-    {
-        const LayoutDebugRect& d = p.debugRects[(size_t)g_editorSelectIdx];
-        if (d.isContainer) {
-            // Root container: editChild is null, editParent points to the
-            // profile's ProfileLayout (which is the root). Nested container:
-            // editChild->nested is the container's own ProfileLayout.
-            if (d.editChild && d.editChild->nested)
-                return d.editChild->nested.get();
-            return d.editParent;
-        }
-        // Leaf — append as sibling, i.e., into the leaf's parent.
-        if (d.editParent) return d.editParent;
-    }
-    // Nothing selected (or selection is stale): fall back to root.
-    return &p.layout;
-}
-
+// Add Zone and Add Container put the new item where Editor_Structure_AddPlacement says:
+// inside the selected container, right after the selected zone, container or widget, else
+// at the end of the strip. Nothing is ever wrapped in a new container.
 void Editor_AddZoneIntoSelected(HWND hwnd)
 {
+    if (Editor_RefuseReadOnly(g_activeProfileIdx, L"add-zone")) return;
     DisplayProfile* pp = Editor_ActiveProfileMut();
     if (!pp) return;
     DisplayProfile& p = *pp;
-    ProfileLayout* target = Editor_ResolveAddTargetContainer(p);
-    if (!target) return;
 
-    // Inspector flush before structural mutation. Same convention every
-    // disruptive cmd handler follows (cmd 9 Save / cmd 12 Undo): a typed
-    // but uncommitted inspector edit gets committed-or-canceled at its
-    // current site before the structural change kicks in.
+    // A typed but uncommitted inspector edit is committed or canceled first, and any drag
+    // dropped: both can rebuild the rects the selection points into.
     if (Editor_Inspector_HasFocus()) {
         Editor_Inspector_FlushOnFocusChange(hwnd);
     }
     Editor_CancelDrag(L"add-zone");
 
-    const std::wstring newId = Editor_MakeUniqueZoneId(p);
+    const AddPlacement at = Editor_Structure_AddPlacement(p);
+    if (!at.parent) return;
+    // Id and name the same, as the parser fills one from the other.
+    const std::wstring newId = Editor_MakeNewZoneName(p);
 
-    // Memento Begin BEFORE the mutation. Symmetric with the drag flow (editor_input.cpp
-    // calls Begin at threshold-cross; this site is the action equivalent — Begin at action
-    // start, Commit after ApplyFullLayoutPipeline lands).
     Editor_Undo_Begin(g_activeProfileIdx);
 
-    // Append the ZoneConfig. Role defaults to id so a Save→re-parse keeps role and id
-    // aligned (parser falls back role↔id when either is empty at config_parse.cpp; setting
-    // both prevents that fallback from substituting unexpected values).
     ZoneConfig zc;
     zc.id          = newId;
     zc.role        = newId;
     zc.mode        = ZoneMode::Static;
     zc.hAlign      = TextAlign::Left;
-    // All other ZoneConfig fields use their defaults (scrollSpeed=0,
-    // fontSize=0, syncGroup="", renderMode=Bounded, edges{}).
     p.zones.push_back(std::move(zc));
 
-    // Grid auto-grow — mirrors the DnD cross-container primitive at editor_input.cpp. A
-    // Grid at capacity needs one extra row (or column for single-row layouts) before the
-    // push_back so the new cell has somewhere to land; without this, the layout solver
-    // places the overflowed child at cell=(0,rows) which renders past the grid's outer rect
-    // and visually appears OUTSIDE the artboard. The DnD path uses this for cross-container
-    // drops into Grid dests; Add Zone follows the same shape.
-    //
-    // Axis selection matches DnD: default to growing ROWS, except a 1xN single-row grid
-    // grows COLUMNS instead (preserves the "single horizontal strip" aesthetic). N x 1
-    // single-column grids grow rows (the default).
-    //
-    // No min-size rejection here — DnD's PredictGridGrowMinSizeOk gates whether the grow
-    // would squeeze existing cells below kMinLeafReadableHeightPx and ABORTS the drop.
-    if (target->type == LayoutType::Grid) {
-        int used = 0;
-        for (const auto& ch : target->children) {
-            used += std::max(1, ch.colSpan) * std::max(1, ch.rowSpan);
-        }
-        const int capacity = std::max(1, target->rows) *
-                             std::max(1, target->columns);
-        const int incoming = 1;  // new zone is 1x1
-        if (used + incoming > capacity) {
-            const bool singleRow =
-                (target->rows == 1 && target->columns >= 1);
-            if (singleRow) target->columns += 1;
-            else           target->rows    += 1;
-        }
-    }
-
-    // Append the LayoutChild that references the new zone. The reauthor helper isn't called
-    // directly because it's keyed to a particular dest type; setting flex=1 explicitly here
-    // matches its Row/Column branch and is harmless under Grid (Grid ignores leaf flex).
+    // Width and height Fill (weight 1): flex 1 in a container, the whole cell in a grid.
     LayoutChild lc;
-    lc.zoneId   = newId;
-    lc.flex     = 1.0f;
-    lc.hasFlex  = true;
-    target->children.push_back(std::move(lc));
+    lc.zoneId = newId;
+    Editor_Structure_Insert(at, std::move(lc));
 
     ApplyFullLayoutPipeline();
 
-    // Selection: scan rebuilt debugRects for the new zone by id. The
-    // LayoutChild pointer is stable but debugRects rebuilt, so id is the
-    // identity to follow. g_editorSelectT = 1.0f skips the fade-in (same
-    // discrete-input convention as the tab-click handler at :4621).
+    // The new zone is the selection (found by id: the rects were rebuilt).
     g_editorSelectIdx = -1;
     for (int i = 0; i < (int)p.debugRects.size(); ++i) {
         if (p.debugRects[(size_t)i].zoneId == newId) {
@@ -5038,101 +4547,58 @@ void Editor_AddZoneIntoSelected(HWND hwnd)
     }
     g_selectedRectIdx = g_editorSelectIdx;
     g_editorSelectT   = (g_editorSelectIdx >= 0) ? 1.0f : 0.0f;
+    g_editorChromeSel = EditorChromeSel::None;
 
-    // Commit the memento. selectionZoneId = newId so Ctrl+Z restores the
-    // pre-add state AND clears the selection (the pre-add clone has no
-    // rect matching this id; Editor_Undo's selection-restore path falls
-    // through to "no match → clear selection," matching the existing
-    // contract for ids that vanish on revert).
     Editor_Undo_Commit(g_activeProfileIdx, newId);
 
     if (Editor_HoverTraceEnabled()) {
         wchar_t tb[256];
         _snwprintf_s(tb, _TRUNCATE,
-            L"[glazeline] add-zone id='%ls' parent=%p selectIdx=%d\n",
-            newId.c_str(), (void*)target, g_editorSelectIdx);
+            L"[glazeline] add-zone id='%ls' parent=%p selectIdx=%d index=%d\n",
+            newId.c_str(), (void*)at.parent, g_editorSelectIdx, at.index);
         Editor_HoverTrace(tb);
     }
+
+    // Ready to be named: the Name field focused, the name selected. Focus alone is no edit,
+    // so Undo still takes the Add back in one step.
+    if (g_editorSelectIdx >= 0) Editor_Inspector_EditZoneName(hwnd, newId);
 
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void Editor_AddContainerIntoSelected(HWND hwnd)
 {
+    if (Editor_RefuseReadOnly(g_activeProfileIdx, L"add-container")) return;
     DisplayProfile* pp = Editor_ActiveProfileMut();
     if (!pp) return;
     DisplayProfile& p = *pp;
-    ProfileLayout* target = Editor_ResolveAddTargetContainer(p);
-    if (!target) return;
 
     if (Editor_Inspector_HasFocus()) {
         Editor_Inspector_FlushOnFocusChange(hwnd);
     }
     Editor_CancelDrag(L"add-container");
 
+    const AddPlacement at = Editor_Structure_AddPlacement(p);
+    if (!at.parent) return;
+
     Editor_Undo_Begin(g_activeProfileIdx);
 
-    // Grid auto-grow — same primitive Add Zone uses. A container added into a full Grid
-    // needs an extra row (or column for single-row layouts) before push_back, else the
-    // solver places the overflowed cell past the grid's outer rect. Identical math to
-    // Editor_AddZoneIntoSelected; kept as inline duplication rather than extracted because
-    // (a) it's 14 lines, (b) the DnD path's version already lives at editor_input.cpp with
-    // a different signature (returns descriptor for the drag-rejection pipeline), and (c)
-    // factoring three sites into one helper would add an indirection that obscures
-    // grep-discovery without saving meaningful code. Trade-off accepted: single-rhythm
-    // vocabulary through identical inline math beats clever centralization for a three-site
-    // pattern.
-    if (target->type == LayoutType::Grid) {
-        int used = 0;
-        for (const auto& ch : target->children) {
-            used += std::max(1, ch.colSpan) * std::max(1, ch.rowSpan);
-        }
-        const int capacity = std::max(1, target->rows) *
-                             std::max(1, target->columns);
-        const int incoming = 1;
-        if (used + incoming > capacity) {
-            const bool singleRow =
-                (target->rows == 1 && target->columns >= 1);
-            if (singleRow) target->columns += 1;
-            else           target->rows    += 1;
-        }
-    }
-
-    // Construct the container LayoutChild. zoneId stays empty — containers have no zone
-    // identity. nested is a fresh ProfileLayout owned via unique_ptr per the LayoutChild
-    // contract at scene_types.h. Defaults match the audit's container-template
-    // recommendation: Row (permissive single-axis, easy to flip via inspector), gap=4
-    // (modest), empty children vector (audit-confirmed valid intermediate state — validator
-    // only checks leaf-id resolution, zero leaves = no validation fires). hadBlock=true so
-    // the diagnostic surface treats this as an authored container (not the "no
-    // profile_layout key" sentinel ProfileLayout::hadBlock=false documents).
+    // An empty container (a valid state: it shows "Empty container" with its own Add
+    // buttons), Fill both ways, running the opposite way to its parent, gap
+    // kNewContainerGapPx. hadBlock marks it as authored.
+    constexpr int kNewContainerGapPx = 4;
     LayoutChild lc;
-    lc.zoneId  = std::wstring{};
-    lc.flex    = 1.0f;
-    lc.hasFlex = true;
-    lc.nested  = std::make_unique<ProfileLayout>();
-    lc.nested->type       = LayoutType::Row;
-    // Both gaps to 4 (matches the pre-split default).
-    lc.nested->rowGap     = 4;
-    lc.nested->columnGap  = 4;
+    lc.nested = std::make_unique<ProfileLayout>();
+    lc.nested->type       = Editor_Structure_NewContainerType(*at.parent);
+    lc.nested->rowGap     = kNewContainerGapPx;
+    lc.nested->columnGap  = kNewContainerGapPx;
     lc.nested->hadBlock   = true;
     lc.nested->validateOk = true;
-    // Capture the LayoutChild's destination address BEFORE push_back so
-    // the post-recompile debugRects scan has a stable pointer to match
-    // against. push_back returns void, so we have to read the address
-    // back from children.back() after the move. Vector reallocation
-    // would invalidate this — but the address we want is the address
-    // of the new element WITHIN children[], which is what the back-
-    // pointer mechanism in LayoutDebugRect::editChild stores.
-    target->children.push_back(std::move(lc));
-    const LayoutChild* newChildPtr = &target->children.back();
+    // The child's address in its parent is what the rebuilt rects point back to.
+    const LayoutChild* newChildPtr = Editor_Structure_Insert(at, std::move(lc));
 
     ApplyFullLayoutPipeline();
 
-    // Selection by pointer identity. ApplyFullLayoutPipeline rebuilt debugRects; the
-    // LayoutChild pointer is stable because it lives in target->children (unique_ptr-owned
-    // vector, not touched by the rebuild — only debugRects rebuild). Scan for the rect
-    // whose editChild == newChildPtr.
     g_editorSelectIdx = -1;
     for (int i = 0; i < (int)p.debugRects.size(); ++i) {
         if (p.debugRects[(size_t)i].editChild == newChildPtr) {
@@ -5141,19 +4607,16 @@ void Editor_AddContainerIntoSelected(HWND hwnd)
     }
     g_selectedRectIdx = g_editorSelectIdx;
     g_editorSelectT   = (g_editorSelectIdx >= 0) ? 1.0f : 0.0f;
+    g_editorChromeSel = EditorChromeSel::None;
 
-    // selectionZoneId empty — containers have no zone id, matching
-    // the DnD container drag's Editor_Undo_Commit contract. Ctrl+Z
-    // clears the selection naturally because the pre-add clone has
-    // no rect with this editChild ptr; the empty-zoneId restore
-    // path falls through to "no match → clear selection."
+    // A container has no zone id: Undo finds no match and clears the selection.
     Editor_Undo_Commit(g_activeProfileIdx, std::wstring{});
 
     if (Editor_HoverTraceEnabled()) {
         wchar_t tb[256];
         swprintf_s(tb,
-            L"[glazeline] add-container parent=%p newChild=%p selectIdx=%d\n",
-            (void*)target, (const void*)newChildPtr, g_editorSelectIdx);
+            L"[glazeline] add-container parent=%p newChild=%p selectIdx=%d index=%d\n",
+            (void*)at.parent, (const void*)newChildPtr, g_editorSelectIdx, at.index);
         Editor_HoverTrace(tb);
     }
 
@@ -5293,18 +4756,22 @@ static void Editor_PerformDeleteMutation(
     // freeing the whole subtree.
     parent->children.erase(parent->children.begin() + childIdx);
 
-    // Remove orphaned ZoneConfigs from p.zones[].
+    // Remove orphaned ZoneConfigs from p.zones[], then everything filed under them: their
+    // effects.regions entries and animation overrides (unless a remaining zone shares the
+    // key). Their slides in the content file stay: other layouts may use the same role.
     if (!orphanedZoneIds.empty()) {
         auto& zones = p.zones;
-        zones.erase(
-            std::remove_if(zones.begin(), zones.end(),
-                [&](const ZoneConfig& z) {
-                    for (const auto& id : orphanedZoneIds) {
-                        if (z.id == id) return true;
-                    }
-                    return false;
-                }),
-            zones.end());
+        std::vector<ZoneConfig> removed;
+        auto isOrphan = [&](const ZoneConfig& z) {
+            for (const auto& id : orphanedZoneIds) {
+                if (z.id == id) return true;
+            }
+            return false;
+        };
+        for (const ZoneConfig& z : zones)
+            if (isOrphan(z)) removed.push_back(z);
+        zones.erase(std::remove_if(zones.begin(), zones.end(), isOrphan), zones.end());
+        Editor_Structure_ForgetZones(p, removed);
     }
 
     ApplyFullLayoutPipeline();
@@ -5346,6 +4813,7 @@ static void Editor_PerformDeleteMutation(
 
 void Editor_DeleteSelected(HWND hwnd)
 {
+    if (Editor_RefuseReadOnly(g_activeProfileIdx, L"delete")) return;
     // Finish typing and drop any drag first: both can rebuild the rects that
     // the selection below points into.
     if (Editor_Inspector_HasFocus()) Editor_Inspector_FlushOnFocusChange(hwnd);
@@ -5354,6 +4822,13 @@ void Editor_DeleteSelected(HWND hwnd)
     DisplayProfile* pp = Editor_ActiveProfileMut();
     if (!pp) return;
     DisplayProfile& p = *pp;
+
+    // A selected brand or clock is deleted like a zone: one undo step, settings kept.
+    WidgetKind widget;
+    if (g_editorSelectIdx < 0 && Editor_Widget_FromSel(g_editorChromeSel, &widget)) {
+        Editor_Widget_Delete(hwnd, widget);
+        return;
+    }
 
     if (g_editorSelectIdx < 0 ||
         g_editorSelectIdx >= (int)p.debugRects.size()) return;
@@ -5378,63 +4853,13 @@ void Editor_DeleteSelected(HWND hwnd)
         return;  // Defensive — shouldn't happen for a non-root debugRect.
     }
 
-    // Capture identity BEFORE any mutation OR modal show. For the
-    // populated-container path, this identity rides the modal callback's
-    // closure by value (modal is async — callback fires after the 260ms
-    // close-out tween). Modals gate input so external mutation during the
-    // tween isn't possible, but passing by value makes the contract
-    // explicit and matches how the audit framed the data flow.
+    // No prompt, even for a container with items (decision 7): the delete takes the whole
+    // subtree with it and one Undo brings it all back.
     const bool         isLeaf        = !sd.isContainer;
     const std::wstring deletedZoneId = isLeaf ? sd.zoneId : std::wstring{};
     ProfileLayout* const parentPL    = parent;
     const bool isPopulatedContainer =
         sd.isContainer && lc->nested && !lc->nested->children.empty();
-
-    if (isPopulatedContainer) {
-        // gate populated-container deletes behind the Editor_ShowModal_DeleteConfirm
-        // prompt.
-        //
-        // Container name for the message — containers have no zoneId, so the message uses
-        // the container's LAYOUT TYPE keyword ("row" / "column" / "grid") as the readable
-        // identifier. Same identifier the tab labels surface in the canvas. Direct-children
-        // count per the audit decision (clearer mental model than full-descendant count).
-        std::wstring nameStr;
-        switch (lc->nested->type) {
-            case LayoutType::Row:    nameStr = L"row";    break;
-            case LayoutType::Column: nameStr = L"column"; break;
-            case LayoutType::Grid:   nameStr = L"grid";   break;
-            default:                  nameStr = L"container"; break;
-        }
-        const int childCount = (int)lc->nested->children.size();
-
-        if (Editor_HoverTraceEnabled()) {
-            wchar_t tb[192];
-            _snwprintf_s(tb, _TRUNCATE,
-                L"[glazeline] modal: delete-confirm container='%ls' "
-                L"childCount=%d\n",
-                nameStr.c_str(), childCount);
-            Editor_HoverTrace(tb);
-        }
-
-        Editor_ShowModal_DeleteConfirm(hwnd, nameStr, childCount,
-            [hwnd, lc, parent, childIdx, isLeaf, isPopulatedContainer,
-             deletedZoneId, parentPL](bool confirmed)
-            {
-                if (Editor_HoverTraceEnabled()) {
-                    Editor_HoverTrace(
-                        confirmed
-                            ? L"[glazeline] modal: delete-confirm result=Delete\n"
-                            : L"[glazeline] modal: delete-confirm result=Cancel\n");
-                }
-                if (!confirmed) return;  // Cancel / dismiss — no mutation.
-                Editor_PerformDeleteMutation(hwnd, lc, parent, childIdx,
-                                              isLeaf, isPopulatedContainer,
-                                              deletedZoneId, parentPL);
-            });
-        return;
-    }
-
-    // Empty / leaf path — no modal; direct mutation.
     Editor_PerformDeleteMutation(hwnd, lc, parent, childIdx,
                                   isLeaf, isPopulatedContainer,
                                   deletedZoneId, parentPL);
@@ -5571,6 +4996,7 @@ void Editor_CopySelected(HWND hwnd)
 
 void Editor_PasteFromClipboard(HWND hwnd)
 {
+    if (Editor_RefuseReadOnly(g_activeProfileIdx, L"paste")) return;
     DisplayProfile* pp = Editor_ActiveProfileMut();
     if (!pp) return;
     DisplayProfile& p = *pp;
@@ -5584,10 +5010,10 @@ void Editor_PasteFromClipboard(HWND hwnd)
         return;
     }
 
-    // Resolve target via Add's resolver — same mental model as Add Zone /
-    // Add Container. Selected container → inside it; selected leaf →
-    // sibling; nothing → root.
-    ProfileLayout* target = Editor_ResolveAddTargetContainer(p);
+    // Where it goes: Add's placement (inside the selected container, right after the
+    // selected item, else at the end of the strip).
+    const AddPlacement at = Editor_Structure_AddPlacement(p);
+    ProfileLayout* target = at.parent;
     if (!target) return;
 
     if (Editor_Inspector_HasFocus()) {
@@ -5650,25 +5076,6 @@ void Editor_PasteFromClipboard(HWND hwnd)
 
     Editor_Undo_Begin(g_activeProfileIdx);
 
-    // Grid auto-grow — fourth caller of the inlined primitive (Add Zone,
-    // Add Container, DnD cross-container being the others). One extra
-    // child slot needed for the pasted leaf.
-    if (target->type == LayoutType::Grid) {
-        int used = 0;
-        for (const auto& ch : target->children) {
-            used += std::max(1, ch.colSpan) * std::max(1, ch.rowSpan);
-        }
-        const int capacity = std::max(1, target->rows) *
-                             std::max(1, target->columns);
-        const int incoming = 1;
-        if (used + incoming > capacity) {
-            const bool singleRow =
-                (target->rows == 1 && target->columns >= 1);
-            if (singleRow) target->columns += 1;
-            else           target->rows    += 1;
-        }
-    }
-
     // Insert the cloned ZoneConfigs into p.zones[] BEFORE the LayoutChild
     // (so the post-ApplyFullLayoutPipeline validator sees the closed
     // mapping when it runs — the leaf's zoneId is already resolvable).
@@ -5678,8 +5085,7 @@ void Editor_PasteFromClipboard(HWND hwnd)
     // before the layout tree.
     for (auto& zc : cloneZones) p.zones.push_back(std::move(zc));
 
-    target->children.push_back(std::move(cloneNode));
-    const LayoutChild* newChildPtr = &target->children.back();
+    const LayoutChild* newChildPtr = Editor_Structure_Insert(at, std::move(cloneNode));
     const std::wstring newLeafId   = newIds.empty() ? std::wstring{} : newIds[0];
 
     ApplyFullLayoutPipeline();
@@ -5724,8 +5130,508 @@ void Editor_PasteFromClipboard(HWND hwnd)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// ─── Move left / Move right / Duplicate (tool row, phase 2b) ──────────────
+
+// The selected rect's parent container and its slot there, or false for the root, no
+// selection, or a stale index.
+static bool SelectedSlot(DisplayProfile& p, ProfileLayout*& parent, int& slot)
+{
+    if (g_editorSelectIdx < 0 || g_editorSelectIdx >= (int)p.debugRects.size()) return false;
+    const LayoutDebugRect& sd = p.debugRects[(size_t)g_editorSelectIdx];
+    if (!sd.editChild || !sd.editParent) return false;
+    parent = sd.editParent;
+    slot   = sd.editChildIdx;
+    return slot >= 0 && slot < (int)parent->children.size();
+}
+
+// Reselect the child now at (parent, slot) after a rebuild.
+static void SelectSlotAfterRebuild(DisplayProfile& p, const ProfileLayout* parent, int slot)
+{
+    g_editorSelectIdx = -1;
+    for (int i = 0; i < (int)p.debugRects.size(); ++i) {
+        const LayoutDebugRect& d = p.debugRects[(size_t)i];
+        if (d.editParent == parent && d.editChildIdx == slot) { g_editorSelectIdx = i; break; }
+    }
+    g_selectedRectIdx = g_editorSelectIdx;
+    g_editorSelectT   = (g_editorSelectIdx >= 0) ? 1.0f : 0.0f;
+}
+
+bool Editor_CanMoveSelected(int dir)
+{
+    DisplayProfile* pp = Editor_ActiveProfileMut();
+    ProfileLayout* parent = nullptr; int slot = -1;
+    if (!pp || !SelectedSlot(*pp, parent, slot)) return false;
+    const int to = slot + (dir < 0 ? -1 : 1);
+    return to >= 0 && to < (int)parent->children.size();
+}
+
+bool Editor_SelectedMovesVertically()
+{
+    DisplayProfile* pp = Editor_ActiveProfileMut();
+    ProfileLayout* parent = nullptr; int slot = -1;
+    return pp && SelectedSlot(*pp, parent, slot) && parent->type == LayoutType::Column;
+}
+
+bool Editor_CanDuplicateSelected()
+{
+    DisplayProfile* pp = Editor_ActiveProfileMut();
+    ProfileLayout* parent = nullptr; int slot = -1;
+    return pp && SelectedSlot(*pp, parent, slot);
+}
+
+bool Editor_CanDeleteSelected()
+{
+    if (g_editorSelectIdx < 0 && g_editorChromeSel != EditorChromeSel::None) return true;
+    return Editor_CanDuplicateSelected();
+}
+
+// The part of a layout rect that shows. A leaf zone: the visible rect the renderer drew it
+// at this frame, when r is where it was drawn. Otherwise r cut at the inner edge of every
+// container above it (the root's inner edge is the band between the brand and clock),
+// which is where the renderer cuts a zone that overflows.
+D2D1_RECT_F Editor_ShownRect(const DisplayProfile& p, int idx, D2D1_RECT_F r)
+{
+    if (idx < 0 || idx >= (int)p.debugRects.size()) return r;
+    const LayoutDebugRect& d = p.debugRects[(size_t)idx];
+    constexpr float kSameRectPx = 0.5f;   // "drawn where r is": within half a pixel
+    if (!d.isContainer && !d.zoneId.empty()) {
+        for (size_t zi = 0; zi < g_zones.size() && zi < g_zoneDrawnRects.size() &&
+                            zi < g_zoneVisibleRects.size(); ++zi) {
+            if (g_zones[zi].id != d.zoneId) continue;
+            const D2D1_RECT_F& dw = g_zoneDrawnRects[zi];
+            if (std::fabs(dw.left - r.left) <= kSameRectPx && std::fabs(dw.top - r.top) <= kSameRectPx &&
+                std::fabs(dw.right - r.right) <= kSameRectPx &&
+                std::fabs(dw.bottom - r.bottom) <= kSameRectPx)
+                return g_zoneVisibleRects[zi];
+            break;
+        }
+    }
+    int steps = 0;
+    const int n = (int)p.debugRects.size();
+    for (int j = d.parentIdx; j >= 0 && j < n && steps < n; j = p.debugRects[(size_t)j].parentIdx, ++steps) {
+        const LayoutDebugRect& c = p.debugRects[(size_t)j];
+        r.left   = std::max(r.left,   c.innerX);
+        r.top    = std::max(r.top,    c.innerY);
+        r.right  = std::min(r.right,  c.innerX + c.innerW);
+        r.bottom = std::min(r.bottom, c.innerY + c.innerH);
+    }
+    if (r.right < r.left) r.right = r.left;
+    if (r.bottom < r.top) r.bottom = r.top;
+    return r;
+}
+
+// Move the selection one place earlier (dir < 0) or later among its siblings: the same
+// reorder a drag makes, as one undo step. Selection follows the moved child.
+void Editor_MoveSelected(HWND hwnd, int dir)
+{
+    if (Editor_RefuseReadOnly(g_activeProfileIdx, L"move")) return;
+    DisplayProfile* pp = Editor_ActiveProfileMut();
+    if (!pp) return;
+    DisplayProfile& p = *pp;
+    // Flush and cancel first: either can re-run the layout and change the selection.
+    if (Editor_Inspector_HasFocus()) Editor_Inspector_FlushOnFocusChange(hwnd);
+    Editor_CancelDrag(L"move");
+    ProfileLayout* parent = nullptr; int slot = -1;
+    if (!SelectedSlot(p, parent, slot)) return;
+    const int to = slot + (dir < 0 ? -1 : 1);
+    if (to < 0 || to >= (int)parent->children.size()) return;
+
+    const std::wstring zoneId = p.debugRects[(size_t)g_editorSelectIdx].zoneId;
+
+    Editor_Undo_Begin(g_activeProfileIdx);
+    std::swap(parent->children[(size_t)slot], parent->children[(size_t)to]);
+    ApplyFullLayoutPipeline();
+    SelectSlotAfterRebuild(p, parent, to);
+    Editor_Undo_Commit(g_activeProfileIdx, zoneId);
+
+    if (Editor_HoverTraceEnabled()) {
+        wchar_t tb[160];
+        _snwprintf_s(tb, _TRUNCATE, L"[glazeline] move-selected id='%ls' from=%d to=%d\n",
+                     zoneId.c_str(), slot, to);
+        Editor_HoverTrace(tb);
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Duplicate the selection (a zone, or a group with everything in it) right after itself
+// in the same parent, with fresh ids; the copy keeps its roles, so it shows the same
+// content. Leaves the clipboard alone. One undo step; the copy becomes the selection.
+void Editor_DuplicateSelected(HWND hwnd)
+{
+    if (Editor_RefuseReadOnly(g_activeProfileIdx, L"duplicate")) return;
+    DisplayProfile* pp = Editor_ActiveProfileMut();
+    if (!pp) return;
+    DisplayProfile& p = *pp;
+    // Flush and cancel first: either can re-run the layout and change the selection.
+    if (Editor_Inspector_HasFocus()) Editor_Inspector_FlushOnFocusChange(hwnd);
+    Editor_CancelDrag(L"duplicate");
+    ProfileLayout* parent = nullptr; int slot = -1;
+    if (!SelectedSlot(p, parent, slot)) return;
+
+    const LayoutDebugRect& sd = p.debugRects[(size_t)g_editorSelectIdx];
+    LayoutChild clone = Persist_CloneLayoutChild(*sd.editChild);
+    std::vector<std::wstring> oldIds;
+    if (sd.isContainer) {
+        if (sd.editChild->nested) Editor_CollectSubtreeZoneIds(sd.editChild->nested.get(), oldIds);
+    } else if (!sd.editChild->zoneId.empty()) {
+        oldIds.push_back(sd.editChild->zoneId);
+    }
+    std::vector<ZoneConfig> zones;
+    for (const auto& id : oldIds) {
+        for (const auto& z : p.zones) if (z.id == id) { zones.push_back(z); break; }
+    }
+    const std::vector<std::wstring> newIds =
+        Editor_MakeUniqueZoneIds(p, (int)oldIds.size(), std::vector<std::wstring>{});
+    Editor_RewriteLeafZoneIdsInSubtree(clone, oldIds, newIds);
+    for (auto& zc : zones) {
+        for (size_t i = 0; i < oldIds.size(); ++i) if (zc.id == oldIds[i]) { zc.id = newIds[i]; break; }
+    }
+
+    Editor_Undo_Begin(g_activeProfileIdx);
+    // A full grid grows by a row (a single-row grid by a column), as Paste does.
+    if (parent->type == LayoutType::Grid) {
+        int used = 0;
+        for (const auto& ch : parent->children)
+            used += std::max(1, ch.colSpan) * std::max(1, ch.rowSpan);
+        const int need = std::max(1, clone.colSpan) * std::max(1, clone.rowSpan);
+        if (used + need > std::max(1, parent->rows) * std::max(1, parent->columns)) {
+            if (parent->rows == 1 && parent->columns >= 1) parent->columns += 1;
+            else                                           parent->rows    += 1;
+        }
+    }
+    for (auto& zc : zones) p.zones.push_back(std::move(zc));
+    parent->children.insert(parent->children.begin() + (slot + 1), std::move(clone));
+    const std::wstring newLeafId = newIds.empty() ? std::wstring{} : newIds[0];
+    ApplyFullLayoutPipeline();
+    SelectSlotAfterRebuild(p, parent, slot + 1);
+    Editor_Undo_Commit(g_activeProfileIdx, newLeafId);
+
+    if (Editor_HoverTraceEnabled()) {
+        wchar_t tb[192];
+        _snwprintf_s(tb, _TRUNCATE, L"[glazeline] duplicate-selected from=%d newId='%ls' count=%d\n",
+                     slot, newLeafId.c_str(), (int)newIds.size());
+        Editor_HoverTrace(tb);
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// ─── Strip handles ──────────────────────────────────────────────────────────
+// With the whole strip (the root) selected, its left and right edges write container_width
+// and its top and bottom edges container_height: the same keys and the same commit path as
+// the root's W / H fields in the inspector. The handles and their grab areas sit just
+// outside the strip, so nothing on it (the clock) covers them. A left or top drag keeps
+// the opposite edge where it is on screen: the view scrolls by the change. The strip never
+// gets smaller than its items at their smallest (Editor_Size_StripMin, the typed size's
+// rule). A click with no movement changes nothing; one undo step per drag.
+
+bool Editor_ApplyWindowSize(HWND hwnd);   // main.cpp
+
+static constexpr float kEditorMaxStripPx = 16384.0f;   // the largest Direct2D target side
+static int   s_stripDragAxis  = 0;    // 0 none, 1 right, 2 bottom, 3 left, 4 top
+static POINT s_stripDragStart = {0, 0};
+static float s_stripDragStartV = 0.0f;
+static float s_stripPreviewV   = 0.0f;
+static float s_stripMinV       = 0.0f;
+
+static bool StripAxisIsWidth(int axis) { return axis == 1 || axis == 3; }
+
+bool Editor_RootSelected()
+{
+    const DisplayProfile* p = Editor_ActiveProfileMut();
+    if (!p || g_editorSelectIdx < 0 || g_editorSelectIdx >= (int)p->debugRects.size()) return false;
+    const LayoutDebugRect& d = p->debugRects[(size_t)g_editorSelectIdx];
+    return d.isContainer && !d.editChild && d.parentIdx < 0;
+}
+
+static float CanvasScaleNow()
+{
+    if (!g_rt) return 1.0f;
+    const EditorViewport vp = Editor_ResolveViewport(g_rt->GetSize().width);
+    return (vp.effectiveScale > 0.0f) ? vp.effectiveScale : 1.0f;
+}
+
+int Editor_Strip_HandleUnder(float cx, float cy)
+{
+    if (!Editor_RootSelected()) return 0;
+    const float tol = kEditorHandleHit / CanvasScaleNow();
+    const float w = ArtboardWidth(), h = ArtboardHeight();
+    // The band just outside each edge, along its whole length.
+    const bool alongY = cy >= 0.0f && cy <= h;
+    const bool alongX = cx >= 0.0f && cx <= w;
+    if (alongY && cx >= w && cx <= w + tol) return 1;
+    if (alongX && cy >= h && cy <= h + tol) return 2;
+    if (alongY && cx <= 0.0f && cx >= -tol) return 3;
+    if (alongX && cy <= 0.0f && cy >= -tol) return 4;
+    return 0;
+}
+
+int   Editor_StripDragAxis()      { return s_stripDragAxis; }
+float Editor_StripPreviewValue()  { return s_stripPreviewV; }
+
+D2D1_RECT_F Editor_StripPreviewRect()
+{
+    const float w = ArtboardWidth(), h = ArtboardHeight(), v = s_stripPreviewV;
+    switch (s_stripDragAxis) {
+        case 1:  return {0.0f, 0.0f, v, h};
+        case 2:  return {0.0f, 0.0f, w, v};
+        case 3:  return {w - v, 0.0f, w, h};
+        case 4:  return {0.0f, h - v, w, h};
+        default: return {0.0f, 0.0f, w, h};
+    }
+}
+
+bool Editor_Strip_OnLButtonDownHandle(HWND hwnd, POINT pt, float cx, float cy)
+{
+    const int axis = Editor_Strip_HandleUnder(cx, cy);
+    if (axis == 0) return false;
+    if (Editor_RefuseReadOnly(g_activeProfileIdx, L"strip-resize")) return true;
+    const DisplayProfile* p = Editor_ActiveProfileMut();
+    s_stripDragAxis   = axis;
+    s_stripDragStart  = pt;
+    s_stripDragStartV = StripAxisIsWidth(axis) ? ArtboardWidth() : ArtboardHeight();
+    s_stripPreviewV   = s_stripDragStartV;
+    s_stripMinV       = p ? Editor_Size_StripMin(*p, StripAxisIsWidth(axis), StripWidget::None)
+                          : kEditorMinZonePx;
+    Editor_Undo_Begin(g_activeProfileIdx);
+    if (hwnd) SetCapture(hwnd);
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+bool Editor_Strip_OnMouseMove(HWND hwnd, POINT pt)
+{
+    if (s_stripDragAxis == 0) return false;
+    const float s = CanvasScaleNow();
+    const bool  width = StripAxisIsWidth(s_stripDragAxis);
+    const float d = width ? (float)(pt.x - s_stripDragStart.x) / s
+                          : (float)(pt.y - s_stripDragStart.y) / s;
+    // Right and bottom grow with the pointer; left and top grow against it.
+    const float v = (s_stripDragAxis <= 2) ? s_stripDragStartV + d : s_stripDragStartV - d;
+    // Never below what is on the strip; a strip already smaller than that can't shrink.
+    const float lo = std::min(s_stripDragStartV, std::ceil(s_stripMinV));
+    s_stripPreviewV = std::round(std::clamp(v, lo, kEditorMaxStripPx));
+    if (hwnd) SetCursor(LoadCursor(nullptr, width ? IDC_SIZEWE : IDC_SIZENS));
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+bool Editor_Strip_OnLButtonUp(HWND hwnd)
+{
+    if (s_stripDragAxis == 0) return false;
+    const int axis = s_stripDragAxis;
+    s_stripDragAxis = 0;
+    if (hwnd && GetCapture() == hwnd) ReleaseCapture();
+    DisplayProfile* p = Editor_ActiveProfileMut();
+    constexpr float kMovedPx = 0.5f;   // same "really moved" test as zone resizes
+    if (!p || std::fabs(s_stripPreviewV - s_stripDragStartV) < kMovedPx) {
+        Editor_Undo_Abort();
+        if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+        return true;
+    }
+    if (StripAxisIsWidth(axis)) p->containerWidth  = s_stripPreviewV;
+    else                        p->containerHeight = s_stripPreviewV;
+    // The left / top edge moved: scroll by the change so the right / bottom edge stays put.
+    const float grew = s_stripPreviewV - s_stripDragStartV;
+    if (axis == 3) g_editorScrollX += grew;
+    if (axis == 4) g_editorScrollY += grew;
+    g_windowHeight = ResolveWindowHeight();
+    Editor_ApplyWindowSize(hwnd);
+    ApplyFullLayoutPipeline();
+    Editor_Undo_Commit(g_activeProfileIdx, std::wstring{});
+    // Keep the strip selected (the root is always rect 0).
+    if (!p->debugRects.empty()) { g_editorSelectIdx = 0; g_selectedRectIdx = 0; }
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+// ─── Brand and clock on the canvas ──────────────────────────────────────────
+// Every side drags as any item's (Editor_Side_Plan): the inner edge moves the space between
+// the widget and its neighbor, the outer, top and bottom edges its size or a margin. The
+// width is written Fixed. Sides are 1 + ItemSide here (0 = none).
+
+EditorChromeSel g_editorChromeSel = EditorChromeSel::None;
+static EditorChromeSel s_chromeDrag       = EditorChromeSel::None;  // being resized
+static int             s_chromeDragSide   = 0;
+static POINT           s_chromeDragStart  = {0, 0};
+static SideDrag        s_chromePlan;
+static D2D1_RECT_F     s_chromeStartRect  = {0, 0, 0, 0};
+static D2D1_RECT_F     s_chromePreview    = {0, 0, 0, 0};
+static float           s_chromeEdge       = 0.0f;
+
+D2D1_RECT_F Editor_ChromeRect(EditorChromeSel which)
+{
+    D2D1_RECT_F r = {0, 0, 0, 0};
+    if (which == EditorChromeSel::Brand) r = EffectiveBrandRect();
+    if (which == EditorChromeSel::Clock) r = EffectiveClockRect();
+    if (r.right - r.left <= 0.0f || r.bottom - r.top <= 0.0f) return {0, 0, 0, 0};
+    return r;
+}
+
+static StripWidget WidgetOf(EditorChromeSel which)
+{
+    return which == EditorChromeSel::Brand ? StripWidget::Brand : StripWidget::Clock;
+}
+
+bool Editor_ChromeResizable(EditorChromeSel which)
+{
+    const DisplayProfile* p = Editor_ActiveProfileMut();
+    if (!p || which == EditorChromeSel::None) return false;
+    const D2D1_RECT_F r = Editor_ChromeRect(which);
+    if (r.right <= r.left) return false;
+    return FindStripWidget(*p, WidgetOf(which)) != nullptr;
+}
+
+bool        Editor_ChromeDragActive()  { return s_chromeDrag != EditorChromeSel::None; }
+D2D1_RECT_F Editor_ChromePreviewRect() { return s_chromePreview; }
+int         Editor_ChromeDragSide()    { return s_chromeDrag != EditorChromeSel::None ? s_chromeDragSide : 0; }
+
+static SideDrag PlanWidgetSide(EditorChromeSel which, int side)
+{
+    SideDrag d;
+    DisplayProfile* p = Editor_ActiveProfileMut();
+    if (!p || side < 1 || side > 4 || which == EditorChromeSel::None) return d;
+    if (LayoutChild* item = FindStripWidget(*p, WidgetOf(which)))
+        Editor_Side_Plan(*p, item, (ItemSide)(side - 1), d);
+    return d;
+}
+
+bool Editor_Chrome_SideCanMove(EditorChromeSel which, int side)
+{
+    return Editor_ChromeResizable(which) && PlanWidgetSide(which, side).ok;
+}
+
+void Editor_SelectChrome(HWND hwnd, EditorChromeSel which)
+{
+    if (Editor_Inspector_HasFocus()) Editor_Inspector_FlushOnFocusChange(hwnd);
+    g_editorSelectIdx = -1;
+    g_selectedRectIdx = -1;
+    g_editorChromeSel = which;
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+bool Editor_ChromeAtRightEnd(EditorChromeSel which)
+{
+    const D2D1_RECT_F r = Editor_ChromeRect(which);
+    if (r.right <= r.left) return which == EditorChromeSel::Clock;
+    return 0.5f * (r.left + r.right) > 0.5f * ArtboardWidth();
+}
+
+EditorChromeSel Editor_WidgetAt(float cx, float cy)
+{
+    for (EditorChromeSel which : {EditorChromeSel::Clock, EditorChromeSel::Brand}) {
+        const D2D1_RECT_F r = Editor_ChromeRect(which);
+        if (r.right > r.left && cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
+            return which;
+    }
+    return EditorChromeSel::None;
+}
+
+int Editor_Chrome_HandleUnder(float cx, float cy)
+{
+    if (!Editor_ChromeResizable(g_editorChromeSel)) return 0;
+    const float tol = kEditorHandleHit / CanvasScaleNow();
+    const D2D1_RECT_F r = Editor_ChromeRect(g_editorChromeSel);
+    const bool alongY = cy >= r.top && cy <= r.bottom;
+    const bool alongX = cx >= r.left && cx <= r.right;
+    // Nearest edge first, so a narrow widget's sides don't shadow each other.
+    struct Cand { int side; float dist; bool along; };
+    Cand c[4] = {
+        {1 + (int)ItemSide::Left,   std::fabs(cx - r.left),   alongY},
+        {1 + (int)ItemSide::Top,    std::fabs(cy - r.top),    alongX},
+        {1 + (int)ItemSide::Right,  std::fabs(cx - r.right),  alongY},
+        {1 + (int)ItemSide::Bottom, std::fabs(cy - r.bottom), alongX},
+    };
+    std::sort(std::begin(c), std::end(c), [](const Cand& a, const Cand& b) { return a.dist < b.dist; });
+    for (const Cand& k : c) {
+        if (!k.along || k.dist > tol) continue;
+        if (Editor_Chrome_SideCanMove(g_editorChromeSel, k.side)) return k.side;
+    }
+    return 0;
+}
+
+bool Editor_Chrome_OnLButtonDownHandle(HWND hwnd, POINT pt, float cx, float cy)
+{
+    const int side = Editor_Chrome_HandleUnder(cx, cy);
+    if (side == 0) return false;
+    if (Editor_RefuseReadOnly(g_activeProfileIdx, L"widget-resize")) return true;
+    s_chromePlan = PlanWidgetSide(g_editorChromeSel, side);
+    if (!s_chromePlan.ok) return false;
+    s_chromeDrag      = g_editorChromeSel;
+    s_chromeDragSide  = side;
+    s_chromeDragStart = pt;
+    s_chromeStartRect = Editor_ChromeRect(g_editorChromeSel);
+    s_chromePreview   = s_chromeStartRect;
+    s_chromeEdge      = s_chromePlan.start;
+    Editor_Undo_Begin(g_activeProfileIdx);
+    if (hwnd) SetCapture(hwnd);
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+bool Editor_Chrome_OnLButtonDownBody(HWND hwnd, float cx, float cy)
+{
+    // They never overlap, and both sit above the zones on the strip, so they win the click.
+    const EditorChromeSel which = Editor_WidgetAt(cx, cy);
+    if (which == EditorChromeSel::None) return false;
+    Editor_SelectChrome(hwnd, which);
+    return true;
+}
+
+bool Editor_Chrome_OnMouseMove(HWND hwnd, POINT pt)
+{
+    if (s_chromeDrag == EditorChromeSel::None) return false;
+    const float s = CanvasScaleNow();
+    const float d = s_chromePlan.axisX ? (float)(pt.x - s_chromeDragStart.x) / s
+                                       : (float)(pt.y - s_chromeDragStart.y) / s;
+    s_chromeEdge = Editor_Side_Clamp(s_chromePlan, s_chromePlan.start + d);
+    D2D1_RECT_F r = s_chromeStartRect;
+    switch ((ItemSide)(s_chromeDragSide - 1)) {
+        case ItemSide::Left:   r.left   = s_chromeEdge; break;
+        case ItemSide::Right:  r.right  = s_chromeEdge; break;
+        case ItemSide::Top:    r.top    = s_chromeEdge; break;
+        case ItemSide::Bottom: r.bottom = s_chromeEdge; break;
+    }
+    s_chromePreview = r;
+    if (hwnd) SetCursor(LoadCursor(nullptr, s_chromePlan.axisX ? IDC_SIZEWE : IDC_SIZENS));
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+void Editor_RefreshAfterEdit(HWND hwnd)
+{
+    const float stripH = g_windowHeight;
+    RefreshActiveProfileResourcesKeepWindow();
+    if (g_windowHeight != stripH) Editor_ApplyWindowSize(hwnd);   // the strip's own height changed
+}
+
+bool Editor_Chrome_OnLButtonUp(HWND hwnd)
+{
+    if (s_chromeDrag == EditorChromeSel::None) return false;
+    const EditorChromeSel which = s_chromeDrag;
+    s_chromeDrag = EditorChromeSel::None;
+    if (hwnd && GetCapture() == hwnd) ReleaseCapture();
+    DisplayProfile* p = Editor_ActiveProfileMut();
+    constexpr float kMovedPx = 0.5f;   // same "really moved" test as zone resizes
+    if (!p || std::fabs(s_chromeEdge - s_chromePlan.start) < kMovedPx) {
+        Editor_Undo_Abort();
+        s_chromePlan = SideDrag{};
+        if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+        return true;
+    }
+    Editor_Side_Apply(s_chromePlan, s_chromeEdge);
+    s_chromePlan = SideDrag{};
+    ApplyFullLayoutPipeline();
+    // The logo is rasterized at the brand width; the strip and window keep their size.
+    Editor_RefreshAfterEdit(hwnd);
+    Editor_Undo_Commit(g_activeProfileIdx, std::wstring{});
+    g_editorChromeSel = which;             // the rebuild leaves zone selection empty
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
 void Editor_CutSelected(HWND hwnd)
 {
+    if (Editor_RefuseReadOnly(g_activeProfileIdx, L"cut")) return;
     // Finish typing and drop any drag first: both can rebuild the rects that
     // the selection below points into.
     if (Editor_Inspector_HasFocus()) Editor_Inspector_FlushOnFocusChange(hwnd);
@@ -5833,6 +5739,27 @@ void Editor_OpenMenuBarDropdown(HWND hwnd, D2D1_RECT_F pillRect, int cmd) {
         items.push_back(std::move(it));
     };
     const bool hasSelection = g_editorSelectIdx >= 0;
+    // Content mode: the same menus over the content file (its View menu is disabled).
+    if (Editor_ContentMode_IsActive() && (cmd == 14 || cmd == 15)) {
+        const bool contentDirty = Editor_ContentPanel_HasUnsavedChanges();
+        if (cmd == 14) {
+            add(L"Save (Ctrl+S)", 9, contentDirty || Persist_IsProfileDirty(g_activeProfileIdx));
+            add(L"Save all", 40, contentDirty || Persist_DirtyCount() > 0);
+            add(L"Discard changes", kCmdContentDiscard, Editor_ContentPanel_HasSessionChanges());
+            Editor_ContentMode_TraceFileMenu();
+            separator();
+            add(L"Open assets folder", 41);
+            separator();
+            add(L"Close editor (F3)", 8);
+            add(L"Quit", 1);
+        } else {
+            add(L"Undo (Ctrl+Z)", 12, Editor_ContentPanel_CanUndo());
+            add(L"Redo (Ctrl+Y)", 13, Editor_ContentPanel_CanRedo());
+            separator();
+            add(L"Delete item (Del)", 32, Editor_ContentPanel_HasSelection());
+        }
+        cmd = -cmd;   // handled: skip the Design menus below
+    }
     switch (cmd) {
         case 14:   // File
             add(L"Save (Ctrl+S)", 9, Persist_IsProfileDirty(g_activeProfileIdx));
@@ -5854,18 +5781,29 @@ void Editor_OpenMenuBarDropdown(HWND hwnd, D2D1_RECT_F pillRect, int cmd) {
             separator();
             add(L"Add zone", 30);
             add(L"Add container", 31);
+            separator();   // apart from the rest: it empties the whole strip
+            add(L"Clear strip", kCmdClearStrip,
+                g_activeProfileIdx >= 0 && g_activeProfileIdx < (int)g_cfg.profiles.size() &&
+                !Editor_Structure_StripIsEmpty(g_cfg.profiles[(size_t)g_activeProfileIdx]));
             break;
         case 16:   // View
-            add(L"Overlay (F2)", 4, true, g_debugOverlay);
+            add(L"Labels (F2)", 4, true, g_debugOverlay);
             add(L"Grid", 10, true, g_editorGrid);
             add(L"Gaps", 11, true, g_editorGaps);
-            separator();
-            add(L"Take snapshot", 6);
-            add(L"Compare with snapshot", 7, !g_snapshotPinned.empty(), g_snapshotShow);
+            add(L"Developer view", kCmdDeveloperView, true, g_developerView);
+            if (g_developerView) {   // snapshot and diff are developer tools
+                separator();
+                add(L"Take snapshot", 6);
+                add(L"Compare with snapshot", 7, !g_snapshotPinned.empty(), g_snapshotShow);
+            }
             separator();
             add(L"Fit to window (Shift+1)", 42);
             add(L"Actual size (Shift+0)", 43);
             add(L"Zoom to selection (Shift+2)", 44, hasSelection);
+            break;
+        case -14:
+        case -15:
+            cmd = -cmd;
             break;
         default:   // Help
             add(L"Keyboard shortcuts", 45);
@@ -5903,29 +5841,15 @@ void Editor_OpenMenuBarDropdown(HWND hwnd, D2D1_RECT_F pillRect, int cmd) {
                      });
 }
 
-// ─── Canvas double-click → dock-hosted content edit ────────
+// ─── Canvas double-click → Content mode ───────────────────
 //
-// Editor mode only. Resolves the deepest debugRect under the click via FindDeepestRectAt
-// (same path layout-edit hover/select uses), filters to leafs, captures the rect's
-// view-space extent as the warp source. Attaches the content edit state to the panel TU,
-// then opens the dock with the descriptor wiring this attachment's lifecycle:
-//   onApply         → ContentPanel_CommitEdits  (OK pill / Enter)
-//   onCloseDecision → ContentPanel_RollbackEdits (Cancel/Esc/X/WM_CLOSE
-//                       AND defensive WM_DESTROY tail; idempotent via
-//                       s_dirty)
-//   onClosed        → Editor_ContentPanel_DetachFromDock (idempotent
-//                       via s_contentEditAttached)
-//
-// Amendment C — drop-on-busy: Editor_DockWindow_IsOpen check BEFORE AttachToDock. Without
-// it, repeated dblclks during a close-warp would seed the panel's state, then onClosed
-// would clear it before the new Open completed — a churn that would briefly desync the dock
-// title vs. the staged content. The dropping is silent (no flash, no user-visible fail);
-// the dock is already up doing something, the user can finish it first.
+// Editor mode only. A double-click on a leaf zone selects it and enters Content mode with
+// that zone, the same entry the quick bar's Edit content uses.
 bool Editor_OnLButtonDblClk(HWND hwnd, float px, float py) {
     if (g_editorMode != EditorMode::LayoutEdit) return false;
-    if (Editor_DockWindow_IsOpen()) return false;   // Amendment C
     if (Editor_Modal_IsActive() || Editor_Popup_IsActive() ||
         Editor_ColorPicker_IsActive() || Editor_FontPicker_IsActive()) return false;
+    if (Editor_QuickBar_Inside(px, py)) return false;   // the bar's second click is a click
     {
         RECT rc; GetClientRect(hwnd, &rc);
         const D2D1_RECT_F in = Editor_ResolveShell((float)rc.right, (float)rc.bottom).interior;
@@ -5938,47 +5862,119 @@ bool Editor_OnLButtonDblClk(HWND hwnd, float px, float py) {
 
     // Mouse → canvas hit-test.
     const D2D1_POINT_2F canvas = Editor_ViewToCanvas(px, py);
+    // The brand or clock is what shows there: no zone content to open. The widget stays
+    // selected and the editor stays in Design (the second click does not step down the
+    // click stack).
+    {
+        ClickPick top[kClickStackMax];
+        if (BuildClickStack(p.debugRects, canvas.x, canvas.y, top) > 0 &&
+            top[0].chrome != EditorChromeSel::None) {
+            s_cyclePending = false;
+            if (g_editorChromeSel != top[0].chrome || g_editorSelectIdx >= 0)
+                Editor_SelectChrome(hwnd, top[0].chrome);
+            return true;
+        }
+    }
     const int picked = FindDeepestRectAt(p.debugRects, canvas.x, canvas.y);
     if (picked < 0) return false;
     const LayoutDebugRect& d = p.debugRects[(size_t)picked];
     if (d.isContainer || d.zoneId.empty()) return false;  // leaf-only filter
+    // The zone being opened is the selection (the double-click's first click may have
+    // stepped the selection down the click stack).
+    SelectClickPick(hwnd, ClickPick{EditorChromeSel::None, picked});
+    return Editor_ContentMode_Enter(hwnd);
+}
 
-    // Convert the leaf's canvas-space outer rect → view (window pixel)
-    // coords for the warp source. The viewport mapping is identity in
-    // runtime mode; in editor mode we apply the same scale + translate
-    // the Render() path uses (forward direction = canvas * scale +
-    // contentOrigin).
-    RECT cr; GetClientRect(hwnd, &cr);
-    const float winW = (float)(cr.right - cr.left);
-    const EditorViewport vp = Editor_ResolveViewport(winW);
-    const float s = (vp.effectiveScale > 0.0f) ? vp.effectiveScale : 1.0f;
-    const float vx0 = d.outerX * s + vp.contentOrigin.x;
-    const float vy0 = d.outerY * s + vp.contentOrigin.y;
-    const float vx1 = (d.outerX + d.outerW) * s + vp.contentOrigin.x;
-    const float vy1 = (d.outerY + d.outerH) * s + vp.contentOrigin.y;
-    const D2D1_RECT_F sourceRect = { vx0, vy0, vx1, vy1 };
+// ─── Dragging the brand or the clock ───────────────────────────────────────
+// For now they sit only at the strip's ends (format 2 step 4 keeps that limit), so a drag
+// shows the widget's name under the pointer and, away from its own place, says so on the
+// status line; releasing changes nothing.
+static const wchar_t kWidgetEndsOnly[] =
+    L"For now the brand and the clock can only sit at the start or the end of the strip.";
+static EditorChromeSel s_widgetDrag       = EditorChromeSel::None;   // pressed
+static bool            s_widgetDragMoved  = false;                   // past the threshold
+static POINT           s_widgetDragDown   = {0, 0};
+static D2D1_POINT_2F   s_widgetDragCursor = {0, 0};                  // canvas
 
-    // PIN — Attach BEFORE Open so DockOnOpenStart's CaptureDockWarp Bitmap renders the
-    // attached content into the warp bitmap. Render DockInto reads
-    // Editor_ContentPanel_IsAttached() and calls the RenderInto path which uses
-    // s_zoneSnapshot seeded by AttachToDock.
-    //
-    // BUG-4 AMENDMENT — Attach RETURNS BOOL. On false (zone unresolvable between this click
-    // and attach — vanished or unbound to content), bail clean: no dock open, no crash. The
-    // alternative used to be Attach forcing s_contentEditAttached=true with stale state,
-    // then RenderInto's defensive Close → Apply FullLayoutPipeline INSIDE the warp's sub-RT
-    // BeginDraw → corrupt bitmap → main's EndDraw crash. Returning false here lets the
-    // dblclk become a pure no-op for the unresolvable case.
-    if (!Editor_ContentPanel_AttachToDock(d.zoneId)) {
-        return false;
+static bool WidgetDrag_Moved() { return s_widgetDrag != EditorChromeSel::None && s_widgetDragMoved; }
+static void WidgetDrag_Cancel() { s_widgetDrag = EditorChromeSel::None; s_widgetDragMoved = false; }
+
+static void WidgetDrag_Arm(HWND hwnd, EditorChromeSel which, POINT pt)
+{
+    s_widgetDrag      = which;
+    s_widgetDragMoved = false;
+    s_widgetDragDown  = pt;
+    SetCapture(hwnd);
+}
+
+static bool WidgetDrag_OverOwnPlace()
+{
+    const D2D1_RECT_F r = Editor_ChromeRect(s_widgetDrag);
+    return s_widgetDragCursor.x >= r.left && s_widgetDragCursor.x < r.right &&
+           s_widgetDragCursor.y >= r.top  && s_widgetDragCursor.y < r.bottom;
+}
+
+static bool WidgetDrag_OnMouseMove(HWND hwnd, POINT pt)
+{
+    if (s_widgetDrag == EditorChromeSel::None) return false;
+    if (!s_widgetDragMoved) {
+        const int moved = std::abs(pt.x - s_widgetDragDown.x) + std::abs(pt.y - s_widgetDragDown.y);
+        if ((float)moved <= kEditorDragThresholdPx) return true;
+        s_widgetDragMoved = true;
+        if (Editor_DragTraceEnabled()) {
+            wchar_t tb[96];
+            swprintf_s(tb, L"[glazeline] drag: widget-begin widget=%ls\n",
+                       s_widgetDrag == EditorChromeSel::Brand ? L"brand" : L"clock");
+            Editor_DragTrace(tb);
+        }
     }
-
-    DockWindowDescriptor desc;
-    desc.title           = L"Edit content — " + d.zoneId;
-    desc.sourceRect      = sourceRect;
-    desc.onApply         = [] { return ContentPanel_CommitEdits(); };
-    desc.onCloseDecision = [] { ContentPanel_RollbackEdits(); };
-    desc.onClosed        = [] { Editor_ContentPanel_DetachFromDock(); };
-    Editor_DockWindow_Open(hwnd, desc);
+    s_widgetDragCursor = Editor_ViewToCanvas((float)pt.x, (float)pt.y);
+    InvalidateRect(hwnd, nullptr, FALSE);
     return true;
+}
+
+static bool WidgetDrag_OnLButtonUp(HWND hwnd)
+{
+    if (s_widgetDrag == EditorChromeSel::None) return false;
+    if (s_widgetDragMoved && Editor_DragTraceEnabled()) {
+        wchar_t tb[128];
+        swprintf_s(tb, L"[glazeline] drag: widget-%ls widget=%ls\n",
+                   WidgetDrag_OverOwnPlace() ? L"same-place" : L"refused",
+                   s_widgetDrag == EditorChromeSel::Brand ? L"brand" : L"clock");
+        Editor_DragTrace(tb);
+    }
+    WidgetDrag_Cancel();
+    if (GetCapture() == hwnd) ReleaseCapture();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+bool Editor_GetDropVisual(EditorDropVisual& out)
+{
+    out = EditorDropVisual{};
+    if (g_editorMode != EditorMode::LayoutEdit) return false;
+    if (WidgetDrag_Moved()) {
+        out.active   = true;
+        out.oldPlace = Editor_ChromeRect(s_widgetDrag);
+        out.cursor   = s_widgetDragCursor;
+        out.label    = s_widgetDrag == EditorChromeSel::Brand ? L"Brand" : L"Clock";
+        return true;
+    }
+    if (!s_dragMode.active || s_dragMode.flashActive || s_dragMode.snapBackActive) return false;
+    out.active      = true;
+    out.ok          = s_dragMode.landOk;
+    out.markerIsBox = s_dragMode.landIsBox;
+    out.marker      = s_dragMode.landMarker;
+    out.destIdx     = s_dragMode.landOk ? s_dragMode.landDestIdx : -1;
+    out.oldPlace    = s_dragMode.anchorOuterRect;
+    out.cursor      = s_dragMode.cursorCanvas;
+    out.label       = s_dragMode.label.c_str();
+    return true;
+}
+
+const wchar_t* Editor_DragRefusalText()
+{
+    if (WidgetDrag_Moved()) return WidgetDrag_OverOwnPlace() ? nullptr : kWidgetEndsOnly;
+    if (s_dragMode.active && s_dragMode.landFound && !s_dragMode.landOk) return s_dragMode.landReason;
+    return nullptr;
 }
